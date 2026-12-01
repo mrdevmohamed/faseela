@@ -27,15 +27,17 @@ mk() { # name version rel
 }
 mk libz 1.3 1; mk libpng 1.6 2; mk app 2.0 ""; mk bad 1.0 1; mk needs-bad 1.0 1; mk solo 3.1 1
 mk service 1.0 1; mk provider 1.0 1; mk consumer 1.0 1
+mk base 1.0 2; mk svc 1.0 1; mk ui 1.0 1
 mkdir -p "$WORK/repo/profiles"
 
 # topological order and dependencies of the fake tree
-printf '%s\n' libz libpng app bad needs-bad solo service provider consumer > "$WORK/order"
+printf '%s\n' libz libpng app bad needs-bad solo service provider consumer base svc ui > "$WORK/order"
 cat > "$WORK/deps" <<'D'
 libpng: libz
 app: libpng libz
 needs-bad: bad
 consumer: service provider
+ui: svc
 D
 
 # ---- stub nawa ---------------------------------------------------------------
@@ -71,7 +73,14 @@ case "$cmd" in
     [[ -e $W/trusted && " $* " != *" --allow-unsigned "* ]] && { echo "unsigned but a trusted key is configured" >&2; exit 1; }
     if [[ $t == *.nawa.tar.zst ]]; then
         echo "install-archive $(basename "$t")" >> "$W/calls"
-        b=$(basename "$t" .nawa.tar.zst); echo "${b%-*-*}" >> "$W/installed"
+        b=$(basename "$t" .nawa.tar.zst); n="${b%-*-*}"
+        # runtime requirement on a package the build root has only in an older release
+        req="$(grep "^$n:" "$W/rtreq" 2>/dev/null | cut -d: -f2)"
+        if [[ -n $req ]] && grep -qxF "$req" "$W/outdated" 2>/dev/null; then
+            echo "nawa: error: installed packages do not satisfy runtime requirement $req>=1.0-2" >&2; exit 1
+        fi
+        sed -i "/^$n\$/d" "$W/outdated" 2>/dev/null
+        echo "$n" >> "$W/installed"
     else
         echo "install-build $t" >> "$W/calls"
         for d in $(grep "^$t:" "$W/deps" | cut -d: -f2) $t; do
@@ -88,7 +97,7 @@ run() { # PKGS [extra env...]  (fresh installed/calls/out unless the caller seed
     ( cd "$WORK" && env PKGS="$1" REPO="$WORK/repo" BUILD="$WORK" NAWA_BIN="$WORK/nawa" \
         ISOLATION=env NAWA_JOBS=1 "${@:2}" bash "$SRC" > "$WORK/log" 2>&1 )
 }
-reset() { rm -rf "$WORK"/*-[0-9]*-[0-9]*/ "$WORK/out" "$WORK/installed" "$WORK/calls" "$WORK/fail" "$WORK/status" "$WORK/report.txt" "$WORK/trusted"; mkdir -p "$WORK/out"; }
+reset() { rm -rf "$WORK"/*-[0-9]*-[0-9]*/ "$WORK/out" "$WORK/installed" "$WORK/calls" "$WORK/fail" "$WORK/status" "$WORK/report.txt" "$WORK/trusted" "$WORK/rtreq" "$WORK/outdated"; mkdir -p "$WORK/out"; }
 
 # 1 ---------------------------------------------------------------------------
 echo "== TEST: builds in dependency order whatever order PKGS has"
@@ -156,6 +165,21 @@ check "new package was not self-imported immediately after its build" "[[ $(grep
 reset; touch "$WORK/trusted"
 run "app"; rc=$?
 check "install --build fallback still works" "[[ $rc -eq 0 ]] && grep -qx 'install-build app' $WORK/calls"
+
+# 6c --------------------------------------------------------------------------
+echo "== TEST: a stale runtime requirement is fixed from the published archive, not by compiling"
+reset
+echo "svc:base" > "$WORK/rtreq"; echo base > "$WORK/outdated"; echo base > "$WORK/installed"
+touch "$WORK/out/base-1.0-2.nawa.tar.zst" "$WORK/out/svc-1.0-1.nawa.tar.zst"
+run "ui"; rc=$?
+check "exit 0" "[[ $rc -eq 0 ]]"
+check "nothing is compiled except ui" "! grep -q '^install-build' $WORK/calls && [[ \$(grep -c '^build' $WORK/calls) -eq 1 ]] && grep -qx 'build ui' $WORK/calls"
+check "base archive installed, then svc" "[[ \$(grep -n 'install-archive base-' $WORK/calls | head -1 | cut -d: -f1) -lt \$(grep -n 'install-archive svc-' $WORK/calls | tail -1 | cut -d: -f1) ]]"
+reset
+echo "svc:base" > "$WORK/rtreq"; echo base > "$WORK/outdated"; echo base > "$WORK/installed"
+touch "$WORK/out/svc-1.0-1.nawa.tar.zst"
+run "ui"; rc=$?
+check "no published base archive: falls back to compiling (old behaviour)" "[[ $rc -eq 0 ]] && grep -qx 'install-build ui' $WORK/calls"
 
 # 7 ---------------------------------------------------------------------------
 echo "== TEST: unknown package name is rejected before anything is built"

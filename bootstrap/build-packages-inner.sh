@@ -69,6 +69,37 @@ rid() {
               print n "-" v["version"] "-" (v["rel"] == "" ? 1 : v["rel"]) }' "$f"
 }
 
+# Install the published archive of <id> into the build root. When nawa refuses
+# it because "installed packages do not satisfy runtime requirement X", X is
+# usually a package the build root already has in an OLDER release (the seed
+# rootfs predates the published repository, so `nawa deps` considers X
+# installed and never lists it). Install X's published archive first, then
+# retry. Without this the failure cascades: every dependent archive is
+# "missing" and `nawa install --build` compiles the whole dependency tree
+# from source although all of it is already published.
+declare -A req_tried=()
+install_published() {      # <id> [depth]
+    local id="$1" depth="${2:-0}" out req rq
+    (( depth > 0 )) || req_tried=()
+    if out="$(nawa install --yes --allow-unsigned "$OUT/$id.nawa.tar.zst" 2>&1)"; then
+        [[ -z $out ]] || printf '%s\n' "$out"
+        return 0
+    fi
+    [[ -z $out ]] || printf '%s\n' "$out"
+    (( depth < 4 )) || return 1
+    local fixed=0
+    while IFS= read -r req; do
+        [[ -n $req && -z ${req_tried[$req]:-} ]] || continue
+        req_tried[$req]=1
+        rq="$(rid "$req")" || continue
+        [[ -f $OUT/$rq.nawa.tar.zst ]] || continue
+        echo "-- $id needs $req: installing the published archive $rq first"
+        install_published "$rq" $((depth + 1)) && fixed=1
+    done < <(grep -oE 'runtime requirement [A-Za-z0-9][A-Za-z0-9._+-]*' <<< "$out" | awk '{print $3}')
+    (( fixed )) || return 1
+    nawa install --yes --allow-unsigned "$OUT/$id.nawa.tar.zst"
+}
+
 mkdir -p "$OUT"
 START=$SECONDS
 : > "$BUILD/report.txt"
@@ -147,8 +178,8 @@ for p in $ORDER; do
         if [[ -n ${failed[$d]:-} ]]; then depfail="$d"; break; fi
         if [[ -f $OUT/$d.nawa.tar.zst ]]; then
             echo "-- dependency $d: installing the published archive"
-            nawa install --yes --allow-unsigned "$OUT/$d.nawa.tar.zst" \
-                || missing+=("$d")
+            install_published "$d" \
+                || { echo "-- dependency $d: the published archive cannot be installed; it will be compiled"; missing+=("$d"); }
         else
             missing+=("$d")
         fi
