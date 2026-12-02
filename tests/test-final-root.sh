@@ -49,6 +49,30 @@ mkdir -p "$F/usr/bin" "$F/usr/lib"; : > "$F/usr/bin/bash"; : > "$F/usr/bin/nawa"
 check "finalize ok on a clean root"     "finalize_final_root"
 check "skeleton dirs created"           "[[ -d $F/proc && -d $F/dev && -d $F/sys && -d $F/run ]]"
 check "/tmp is 1777"                    "[[ \$(stat -c %a $F/tmp) == 1777 ]]"
+
+# finalize rebuilds the generated caches once, after every package is
+# present (round-8 retest: post_install hooks run once at THEIR install
+# time, so schemas/MIME types installed later are missing from the
+# compiled caches). The build root has neither tool, so finalize runs the
+# final root's own binaries via chroot.
+mkdir -p "$W/bin"
+cat > "$W/bin/chroot" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$CHROOT_CALLS"
+STUB
+chmod +x "$W/bin/chroot"
+export CHROOT_CALLS="$W/chroot-calls" PATH="$W/bin:$PATH"
+mkdir -p "$F/usr/share/glib-2.0/schemas" "$F/usr/share/mime"
+: > "$F/usr/bin/glib-compile-schemas"; : > "$F/usr/bin/update-mime-database"
+chmod +x "$F/usr/bin/glib-compile-schemas" "$F/usr/bin/update-mime-database"
+: > "$W/chroot-calls"
+check "finalize rebuilds the GSettings cache" "finalize_final_root && grep -qx \"$F /usr/bin/glib-compile-schemas $F/usr/share/glib-2.0/schemas\" $W/chroot-calls"
+check "finalize rebuilds the MIME database" "grep -qx \"$F /usr/bin/update-mime-database $F/usr/share/mime\" $W/chroot-calls"
+# without the tools (or the dirs) finalize skips the rebuilds silently
+rm -rf "$F/usr/share/glib-2.0/schemas" "$F/usr/share/mime" "$F/usr/bin/glib-compile-schemas" "$F/usr/bin/update-mime-database"
+: > "$W/chroot-calls"
+check "finalize skips missing cache tools" "finalize_final_root && [[ ! -s $W/chroot-calls ]]"
+
 mkdir -p "$F/opt/seed"
 check "finalize rejects a seed leak"    "! finalize_final_root"
 rm -rf "$F/opt/seed"; rm -f "$F/usr/bin/bash"
