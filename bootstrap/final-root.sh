@@ -162,6 +162,28 @@ finalize_final_root() {
     if command -v ldconfig >/dev/null 2>&1; then
         ldconfig -r "$FINAL_ROOT" || echo "final-root: WARNING ldconfig -r failed" >&2
     fi
+    # The same skip applies to the other generated caches. A recipe's
+    # post_install hook rebuilds them once, at ITS install time — gtk3 and
+    # mate-session run glib-compile-schemas, shared-mime-info runs
+    # update-mime-database — so schemas and MIME types installed AFTER the
+    # last hook ran are missing from the compiled caches. The round-8 QEMU
+    # retest proved it: eom/atril/engrampa crash with "Settings schema
+    # 'org.mate...' is not installed" in Cinnamon/XFCE/Sway (only MATE
+    # survives, because mate-session's hook runs last there), and xdg-open
+    # fails for every type in Cinnamon/MATE because the MIME database was
+    # never rebuilt. The build root itself has neither tool (glib and
+    # shared-mime-info are not in base-devel), so run the final root's own
+    # binaries via chroot — once, here, after every package is present.
+    if [ -x "$FINAL_ROOT/usr/bin/glib-compile-schemas" ] \
+        && [ -d "$FINAL_ROOT/usr/share/glib-2.0/schemas" ]; then
+        chroot "$FINAL_ROOT" /usr/bin/glib-compile-schemas /usr/share/glib-2.0/schemas \
+            || echo "final-root: WARNING glib-compile-schemas failed" >&2
+    fi
+    if [ -x "$FINAL_ROOT/usr/bin/update-mime-database" ] \
+        && [ -d "$FINAL_ROOT/usr/share/mime" ]; then
+        chroot "$FINAL_ROOT" /usr/bin/update-mime-database /usr/share/mime \
+            || echo "final-root: WARNING update-mime-database failed" >&2
+    fi
     install_recipes_snapshot
     # the final root must stand on its own: nothing of the seed or of the build
     # may have leaked in
