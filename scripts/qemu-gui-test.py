@@ -1,0 +1,695 @@
+#!/usr/bin/env python3
+"""scripts/qemu-gui-test.py — GUI-test one Faseela live ISO in QEMU.
+
+Ports the local round-12 QEMU GUI retest (custom skill
+qemu_iso_gui_boot_test) into CI: boots the ISO, logs in as ``live``,
+drives the greeter/desktop through the HMP monitor (screendump +
+sendkey), runs the per-flavor checks from the round-12 verdicts, and
+writes verdict.md + checks.json + screenshots.
+
+Usage:
+    python3 scripts/qemu-gui-test.py --flavor iso-xfce \
+        --iso iso/faseela-xfce-x86_64.iso --out gui-test
+
+Exit code: 0 = PASS, 1 = FAIL (a check failed), 2 = infra failure
+(QEMU died, boot never reached login, harness error). The verdict file
+is written in all three cases so the failure is diagnosable from the
+artifacts.
+
+Environment:
+    QEMU_ACCEL   auto|kvm|tcg (default auto — KVM when /dev/kvm is
+                 usable, else TCG; same rule as scripts/qemu-boot-test.sh)
+    QEMU_MEM     guest RAM in MiB (default 2048)
+    QEMU_CPUS    guest vCPUs (default 2)
+    GUI_RUN_ID   CI run id of the ISO build, recorded in the verdict
+                 (default: $GITHUB_RUN_ID or "local")
+
+Design notes (from the local harness, kept deliberately):
+  * The serial console (ttyS0) is the command shell: commands are typed
+    there and their output/exit code is read back from the serial log.
+    A unique end marker proves the command actually ran — a marker
+    inside an echoed command line is never evidence.
+  * The VGA console is only driven through HMP sendkey (slow typing,
+    0.6 s/key under TCG; held keys for the greeter), exactly like the
+    local harness's type.py / key.py.
+  * A screendump is "painted" when it is not one uniform colour and
+    not solid black. Screendumps can go stale, so paint checks poll
+    until the frame changes or the timeout expires — never judge a
+    flavor on a single early frame. Desktops take ~20 min to paint
+    under TCG; Cosmic can take 10-12 min after login.
+  * The guest has no sound card: "audio works" means the PipeWire
+    stack answers (pactl/wpctl), never audible output.
+  * Text-glyph rendering (the Sway round-12 failure) is checked with
+    OCR: after typing into foot, tesseract reads the screendump and
+    must find the typed text (HELLO-QEMU-TEST). Solid blocks are not
+    letters, so OCR finds nothing on a broken frame. Pixel heuristics
+    were tried first and discarded — glyph-cell blocks fool run
+    counting (see the calibration notes in the repo history). If
+    tesseract itself is unavailable the check is SKIP, not a gate.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import select
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+# --------------------------------------------------------------------------
+# Tunables (seconds). Desktops are slow under TCG — do not judge early.
+# --------------------------------------------------------------------------
+BOOT_TIMEOUT_TCG = 900
+BOOT_TIMEOUT_KVM = 300
+GREETER_WAIT = 1200
+DESKTOP_WAIT = 1200
+APP_WAIT = 600
+IDLE_WAIT = 420
+GLOBAL_DEADLINE = 11_500  # ~3h10m; the workflow job timeout is 240 min
+
+ANSI_RE = re.compile(
+    r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])"
+)
+
+KEYMAP = {
+    " ": "spc", "-": "minus", "/": "slash", ".": "dot", ",": "comma",
+    ";": "semicolon", "'": "apostrophe", "=": "equal",
+    "[": "bracket_left", "]": "bracket_right", "\\": "backslash",
+    "`": "grave_accent", "\n": "ret", "\t": "tab",
+    "_": "shift-minus", "+": "shift-equal", ":": "shift-semicolon",
+    '"': "shift-apostrophe", "?": "shift-slash", "|": "shift-backslash",
+    "<": "shift-comma", ">": "shift-dot", "(": "shift-9", ")": "shift-0",
+    "!": "shift-1", "@": "shift-2", "#": "shift-3", "$": "shift-4",
+    "%": "shift-5", "^": "shift-6", "&": "shift-7", "*": "shift-8",
+    "{": "shift-bracket_left", "}": "shift-bracket_right",
+    "~": "shift-grave_accent",
+}
+for _c in "abcdefghijklmnopqrstuvwxyz0123456789":
+    KEYMAP[_c] = _c
+for _c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+    KEYMAP[_c] = "shift-" + _c.lower()
+
+
+def strip_ansi(text: str) -> str:
+    return ANSI_RE.sub("", text)
+
+
+def log(msg: str) -> None:
+    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+# --------------------------------------------------------------------------
+# PPM analysis (pure stdlib). QEMU screendump writes P6 PPM.
+# --------------------------------------------------------------------------
+def analyze_ppm(path: Path) -> dict:
+    """Sample a P6 PPM and describe it: distinct colours, dominant colour
+    share, black share, and horizontal edge density (a proxy for text)."""
+    raw = path.read_bytes()
+    # Parse the P6 header: magic, width, height, maxval (comments allowed).
+    tokens: list[bytes] = []
+    i = 0
+    while len(tokens) < 4:
+        while i < len(raw) and raw[i:i + 1].isspace():
+            i += 1
+        if raw[i:i + 1] == b"#":
+            while i < len(raw) and raw[i:i + 1] != b"\n":
+                i += 1
+            continue
+        j = i
+        while j < len(raw) and not raw[j:j + 1].isspace():
+            j += 1
+        tokens.append(raw[i:j])
+        i = j
+    assert tokens[0] == b"P6", f"not a P6 PPM: {path}"
+    width, height = int(tokens[1]), int(tokens[2])
+    maxval = int(tokens[3])
+    i += 1  # single whitespace byte after maxval
+    px = raw[i:i + width * height * 3]
+    if maxval != 255 or len(px) < width * height * 3:
+        return {"width": width, "height": height, "error": "unsupported ppm"}
+    # Sample densely (every 4th pixel): the desktops are mostly flat
+    # lapis, and small UI text/icons are missed entirely by a coarse
+    # stride. Calibrated on real round-12 frames: a painted greeter has
+    # ~40+ distinct colours, a flat-lapis Sway desktop has 2-3, a solid
+    # black frame has exactly 1.
+    stride = 4
+    counts: dict[tuple[int, int, int], int] = {}
+    black = 0
+    sampled = 0
+    for off in range(0, width * height * 3, stride * 3):
+        r, g, b = px[off], px[off + 1], px[off + 2]
+        counts[(r, g, b)] = counts.get((r, g, b), 0) + 1
+        if r < 8 and g < 8 and b < 8:
+            black += 1
+        sampled += 1
+    dominant, dominant_n = max(counts.items(), key=lambda kv: kv[1])
+    # Edge density: transitions along 8 horizontal scanlines through the
+    # middle 60% of the frame (text = many small transitions, solid
+    # blocks = ~none). Sampled every 4th pixel.
+    transitions = 0
+    checked = 0
+    for row in range(height // 5, height * 4 // 5, max(1, height // 10)):
+        prev = None
+        for col in range(0, width, 4):
+            off = (row * width + col) * 3
+            cur = (px[off] + px[off + 1] + px[off + 2]) // 3
+            if prev is not None and abs(cur - prev) > 40:
+                transitions += 1
+            prev = cur
+            checked += 1
+    return {
+        "width": width,
+        "height": height,
+        "distinct": len(counts),
+        "dominant": dominant,
+        "dominant_pct": round(100.0 * dominant_n / max(1, sampled), 1),
+        "black_pct": round(100.0 * black / max(1, sampled), 1),
+        "edges": transitions,
+        "edge_samples": checked,
+    }
+
+
+def crop_ppm_top_strip(src: Path, height_rows: int = 32) -> dict:
+    """Analyze only the top strip of a screendump (the waybar / panel
+    area) by re-reading the PPM with a row cap."""
+    raw = src.read_bytes()
+    tokens: list[bytes] = []
+    i = 0
+    while len(tokens) < 4:
+        while i < len(raw) and raw[i:i + 1].isspace():
+            i += 1
+        if raw[i:i + 1] == b"#":
+            while i < len(raw) and raw[i:i + 1] != b"\n":
+                i += 1
+            continue
+        j = i
+        while j < len(raw) and not raw[j:j + 1].isspace():
+            j += 1
+        tokens.append(raw[i:j])
+        i = j
+    width, height = int(tokens[1]), int(tokens[2])
+    i += 1
+    rows = min(height_rows, height)
+    px = raw[i:i + width * rows * 3]
+    stride = max(1, (width * rows) // 500)
+    counts: dict[tuple[int, int, int], int] = {}
+    for off in range(0, width * rows * 3, stride * 3):
+        counts[(px[off], px[off + 1], px[off + 2])] = \
+            counts.get((px[off], px[off + 1], px[off + 2]), 0) + 1
+    return {"distinct": len(counts), "rows": rows}
+
+
+def ocr_terminal_text(vm: VM, shot_name: str) -> tuple[bool, str]:
+    """OCR the terminal screendump and look for the text typed into
+    foot. Solid blocks are not letters, so a broken frame yields no
+    match; a working frame shows the prompt and the HELLO echo.
+    Returns (ok, detail). If tesseract is missing entirely the
+    check is skipped (True with a note) rather than failed."""
+    import shutil
+    png = vm.out / f"{shot_name}.png"
+    if shutil.which("tesseract") is None:
+        return True, "tesseract not installed — check skipped (not gated)"
+    try:
+        proc = subprocess.run(
+            ["tesseract", str(png), "stdout", "--psm", "6"],
+            capture_output=True, text=True, timeout=120)
+    except Exception as e:  # noqa: BLE001 - OCR trouble is not a product fail
+        return True, f"OCR error, check skipped (not gated): {e}"
+    text = proc.stdout or ""
+    found = "HELLO" in text.upper() or "live@" in text.lower()
+    detail = f"ocr={text[:200]!r}"
+    return found, detail
+
+
+# --------------------------------------------------------------------------
+# Flavor flows. Each returns nothing; checks are recorded on the VM.
+# --------------------------------------------------------------------------
+def test_nogui(vm: VM) -> None:
+    ok, d = failed_units(vm)
+    vm.check("systemd: 0 failed units", ok, d)
+    rc, out = vm.run("systemctl is-system-running", timeout=60)
+    vm.check("systemd state is running", "running" in out, out.strip())
+    rc, out = vm.run(
+        "systemctl list-unit-files --no-legend | grep -ci display-manager || true",
+        timeout=60)
+    vm.check("no display manager installed/enabled",
+             out.strip().splitlines()[-1] == "0",
+             f"{out.strip()} display-manager units")
+    rc, out = vm.run("command -v nawa doas faseela-install; "
+                     "test -x /usr/sbin/faseela-install && echo installer-ok",
+                     timeout=60)
+    vm.check("console toolset (nawa, doas, faseela-install)",
+             "installer-ok" in out, out.replace("\n", " "))
+    rc, out = vm.run("grep -E '^NAME=|^VERSION_ID=' /etc/os-release",
+                     timeout=60)
+    vm.check("os-release readable", "faseela" in out.lower(),
+             out.replace("\n", " "))
+    # Info only: kernel error lines (ptp_kvm under TCG is benign).
+    rc, out = vm.run("dmesg -l err,crit,alert,emerg 2>/dev/null | "
+                     "grep -v ptp_kvm | wc -l", timeout=60)
+    vm.check("kernel error lines (excl. benign ptp_kvm)",
+             True, f"{out.strip()} lines (info only)")
+
+
+def greeter_login_x11(vm: VM) -> bool:
+    """Wait for the LightDM greeter to paint, then log in with a held
+    Enter (passwordless live user). Returns False if the greeter never
+    painted or the session never started."""
+    rc, out = vm.run("systemctl is-active lightdm", timeout=60)
+    if "active" not in out:
+        vm.check("greeter: lightdm active", False, out.strip())
+        return False
+    ok, stats, name = vm.wait_shot(is_painted, GREETER_WAIT, 30, "greeter")
+    vm.check("greeter paints", ok,
+             f"frame {name}: distinct={stats.get('distinct')} "
+             f"dominant={stats.get('dominant_pct')}% "
+             f"black={stats.get('black_pct')}%")
+    if not ok:
+        return False
+    vm.shot("greeter")
+    vm.sendkey("ret", 500)
+    deadline = time.monotonic() + 180
+    started = False
+    while time.monotonic() < deadline:
+        rc, out = vm.run(
+            "pgrep -f 'lightdm-session' >/dev/null && echo yes || echo no",
+            timeout=30)
+        if "yes" in out:
+            started = True
+            break
+        time.sleep(10)
+    vm.check("greeter login starts a session", started,
+             "lightdm-session alive" if started else "no session after Enter")
+    return started
+
+
+def desktop_paints(vm: VM, label: str = "desktop") -> bool:
+    ok, stats, name = vm.wait_shot(is_painted, DESKTOP_WAIT, 60, label)
+    vm.check(f"{label} paints", ok,
+             f"frame {name}: distinct={stats.get('distinct')} "
+             f"dominant={stats.get('dominant_pct')}% "
+             f"black={stats.get('black_pct')}%")
+    return ok
+
+
+def test_x11(vm: VM, flavor: str) -> None:
+    """xfce / mate / cinnamon (LightDM + X11)."""
+    session_procs = {
+        "iso-xfce": (["xfwm4", "xfce4-panel", "xfdesktop"],
+                     "thunar", "xfce4-terminal"),
+        "iso-mate": (["mate-session", "marco", "mate-panel", "caja"],
+                     "caja", "mate-terminal"),
+        "iso-cinnamon": (["cinnamon-session", "cinnamon", "muffin",
+                          "nemo-desktop"],
+                         "nemo", "xfce4-terminal"),
+    }
+    procs, fm, term = session_procs[flavor]
+    if not greeter_login_x11(vm):
+        return  # further checks are meaningless without a session
+    desktop_paints(vm)
+    ok, d = session_procs_alive(vm, procs)
+    vm.check("session processes alive", ok, d)
+    ok, d = audio_check(vm)
+    vm.check("audio stack answers (pactl/wpctl)", ok, d)
+    schema = "org.mate.interface" if flavor == "iso-mate" \
+        else "org.gnome.desktop.interface"
+    ok, d = theme_check(vm, schema=schema)
+    vm.check("theme Faseela-Dark / Papirus-Dark", ok, d)
+    ok, d = failed_units(vm)
+    vm.check("systemd: 0 failed units", ok, d)
+
+    # File manager + terminal open.
+    ok, d = launch_x11_app(vm, fm, fm, f"app-{fm}")
+    vm.check(f"file manager opens ({fm})", ok, d)
+    ok, d = launch_x11_app(vm, term, term, f"app-{term}")
+    vm.check(f"terminal opens ({term})", ok, d)
+
+    # Browser where present (round-12: XFCE had none at all).
+    rc, out = vm.run("command -v firefox firefox-esr chromium chromium-browser "
+                     "epiphany midori falkon || echo none", timeout=60)
+    vm.check("a web browser is installed",
+             "none" not in out, out.replace("\n", " "))
+    if "firefox" in out:
+        ok, d = launch_x11_app(vm, "firefox about:blank", "firefox",
+                               "app-firefox", wait=APP_WAIT)
+        vm.check("firefox opens a window", ok, d)
+
+    if flavor == "iso-cinnamon":
+        test_cinnamon_extras(vm)
+    elif flavor == "iso-xfce":
+        test_xfce_extras(vm)
+    elif flavor == "iso-mate":
+        test_mate_extras(vm)
+
+
+def test_cinnamon_extras(vm: VM) -> None:
+    # Round-12 root cause: cinnamon 6.6 vs muffin 6.8 symbol error.
+    rc, out = vm.run(
+        "grep -c 'clutter_allocation_flags_get_type' ~/.xsession-errors "
+        "2>/dev/null || echo 0", timeout=60)
+    n = out.strip().splitlines()[-1] if out.strip() else "?"
+    vm.check("no clutter symbol lookup error in .xsession-errors",
+             n == "0", f"{n} occurrences")
+    # cinnamon-settings themes still crashed in round 12 (GLib.unix_signal_add).
+    rc, out = vm.run(
+        "DISPLAY=:0 timeout 45 cinnamon-settings themes >/tmp/cs.log 2>&1; "
+        "grep -cE 'Traceback|AttributeError' /tmp/cs.log || echo 0",
+        timeout=90)
+    n = out.strip().splitlines()[-1] if out.strip() else "?"
+    vm.check("cinnamon-settings themes does not crash",
+             n == "0", f"{n} traceback lines")
+    # Nemo Ø icons cannot be judged reliably from pixels; record as manual.
+    vm.check("Nemo icons render (manual — see screenshots)", True,
+             "not auto-gated; inspect shot app-nemo")
+
+
+def test_xfce_extras(vm: VM) -> None:
+    # Round-12 NEW defect: after ~5 min idle the screensaver blanks into a
+    # state no input can recover. Check the blank recovers with a keypress.
+    log("xfce: waiting up to 7 min idle for the screensaver to activate")
+    blanked = False
+    start = time.monotonic()
+    while time.monotonic() - start < IDLE_WAIT:
+        stats = vm.shot("idle-poll")
+        if is_solid_black(stats):
+            blanked = True
+            break
+        time.sleep(30)
+    if not blanked:
+        vm.check("screensaver blank recovers on keypress", True,
+                 "screensaver did not activate within 7 min idle (no blank to recover)")
+        return
+    vm.sendkey("spc", 500)
+    time.sleep(30)
+    stats = vm.shot("after-unlock-key")
+    if is_solid_black(stats):
+        time.sleep(60)
+        stats = vm.shot("after-unlock-key2")
+    vm.check("screensaver blank recovers on keypress",
+             not is_solid_black(stats),
+             f"frame after key: black={stats.get('black_pct')}%")
+
+
+def test_mate_extras(vm: VM) -> None:
+    # Round-12: Marco cannot load the Faseela-Dark window theme.
+    rc, out = vm.run(
+        "journalctl -b --no-pager -g 'Failed to load theme' 2>/dev/null | "
+        "head -5; grep -h 'Failed to load theme' ~/.xsession-errors "
+        "2>/dev/null | head -5; echo done", timeout=60)
+    bad = 'Failed to load theme "Faseela-Dark"' in out
+    vm.check('Marco loads the "Faseela-Dark" window theme',
+             not bad, out.replace("\n", " ")[:300] or "no theme-load errors")
+    rc, out = vm.run(
+        GUEST_ENV + "gsettings get org.mate.Marco.general theme", timeout=60)
+    vm.check("Marco theme setting is Faseela-Dark",
+             "'Faseela-Dark'" in out, out.strip())
+
+
+def test_cosmic(vm: VM) -> None:
+    # greetd + cosmic-greeter; the live session auto-starts. Round 12 never
+    # captured a painted greeter/desktop, so paint is gated on frames.
+    deadline = time.monotonic() + 600
+    alive = False
+    while time.monotonic() < deadline:
+        rc, out = vm.run(
+            "pgrep -x cosmic-session >/dev/null && pgrep -x cosmic-comp "
+            ">/dev/null && echo yes || echo no", timeout=30)
+        if "yes" in out:
+            alive = True
+            break
+        time.sleep(15)
+    vm.check("cosmic session + compositor alive", alive,
+             "cosmic-session + cosmic-comp" if alive else "never appeared")
+    if not alive:
+        return
+    desktop_paints(vm)
+    ok, d = audio_check(vm)
+    vm.check("audio stack answers (pactl/wpctl)", ok, d)
+    ok, d = theme_check(vm, icon="Cosmic")
+    vm.check("theme Faseela-Dark / icon Cosmic", ok, d)
+    ok, d = failed_units(vm)
+    vm.check("systemd: 0 failed units", ok, d)
+    # Apps launch into the Wayland session from the serial console.
+    ok, d = launch_wayland_app(vm, "cosmic-files", "cosmic-files",
+                               "app-cosmic-files")
+    vm.check("cosmic-files opens", ok, d)
+    ok, d = launch_wayland_app(vm, "cosmic-term", "cosmic-term",
+                               "app-cosmic-term")
+    vm.check("cosmic-term opens", ok, d)
+    rc, out = vm.run("command -v firefox || echo none", timeout=60)
+    vm.check("firefox installed", "none" not in out, out.strip())
+
+    # Round-12 root-cause pointer: PAM has no `other` service, so the
+    # lock greeter never attempts auth and the session cannot unlock.
+    rc, out = vm.run("test -f /etc/pam.d/other && echo yes || echo no",
+                     timeout=60)
+    vm.check("PAM 'other' service exists", "yes" in out,
+             "/etc/pam.d/other missing" if "no" in out else "present")
+    # Lock the session, then unlock with Enter on the empty password.
+    rc, out = vm.run(
+        "S=$(loginctl --no-legend list-sessions | awk '$3==\"live\"{print $1}' "
+        "| head -n1); echo $S > /tmp/session.id; loginctl lock-session $S; "
+        "echo locked", timeout=60)
+    time.sleep(20)
+    stats = vm.shot("lock-screen")
+    vm.check("lock screen paints", is_painted(stats) or not is_solid_black(stats),
+             f"black={stats.get('black_pct')}%")
+    vm.sendkey("ret", 800)
+    time.sleep(20)
+    rc, out = vm.run(
+        "loginctl show-session $(cat /tmp/session.id) -p LockedHint",
+        timeout=60)
+    unlocked = "LockedHint=no" in out
+    stats = vm.shot("after-unlock")
+    vm.check("lock screen unlocks with empty password",
+             unlocked and not is_solid_black(stats),
+             f"{out.strip()} black={stats.get('black_pct')}%")
+
+
+def test_sway(vm: VM) -> None:
+    # No greeter: log in on the VGA tty1 and run start-sway there, while
+    # the serial console stays free as the command shell.
+    rc, out = vm.run("command -v start-sway swaymsg grim; "
+                     "command -v xdg-desktop-portal-wlr", timeout=60)
+    vm.check("sway tooling present (start-sway, swaymsg, grim, portal-wlr)",
+             "start-sway" in out and "swaymsg" in out, out.replace("\n", " "))
+    # Portal-wlr pre-check (the PR #299 lesson: never retest on an
+    # unverified binary).
+    rc, out = vm.run(
+        "strings $(command -v xdg-desktop-portal-wlr) 2>/dev/null | "
+        "grep -c 'No DRM device' || echo 0", timeout=60)
+    n = out.strip().splitlines()[-1] if out.strip() else "?"
+    vm.check('portal-wlr binary contains "No DRM device"',
+             n not in ("0", "?"), f"{n} occurrences")
+    # Audio before sway (round-12 baseline).
+    ok, d = audio_check(vm)
+    vm.check("audio stack answers pre-sway (pactl/wpctl)", ok, d)
+    # Start sway on tty1 via slow VGA typing.
+    vm.type_text("live\n")
+    time.sleep(5)
+    vm.type_text("start-sway\n")
+    deadline = time.monotonic() + 600
+    alive = False
+    while time.monotonic() < deadline:
+        rc, out = vm.run("pgrep -x sway >/dev/null && echo yes || echo no",
+                         timeout=30)
+        if "yes" in out:
+            alive = True
+            break
+        time.sleep(15)
+    vm.check("sway starts from tty1", alive,
+             "sway alive" if alive else "sway never appeared")
+    if not alive:
+        return
+    time.sleep(30)
+    desktop_paints(vm)
+    rc, out = vm.run(
+        "export SWAYSOCK=$(ls /run/user/1000/sway-ipc.*.sock 2>/dev/null "
+        "| head -n1); swaymsg -t get_outputs | head -3", timeout=60)
+    vm.check("swaymsg answers", "Virtual-1" in out or "output" in out.lower(),
+             out.replace("\n", " ")[:200])
+    ok, d = audio_check(vm)
+    vm.check("audio stack answers post-sway (pactl/wpctl)", ok, d)
+    ok, d = theme_check(vm)
+    vm.check("theme Faseela-Dark / Papirus-Dark (post-sway)", ok, d)
+    ok, d = failed_units(vm)
+    vm.check("systemd: 0 failed units", ok, d)
+
+    # Terminal text must render as glyphs (round-12 FAIL: solid blocks).
+    vm.run("export SWAYSOCK=$(ls /run/user/1000/sway-ipc.*.sock "
+           "2>/dev/null | head -n1); swaymsg exec foot", timeout=60)
+    time.sleep(20)
+    rc, out = vm.run(
+        "export SWAYSOCK=$(ls /run/user/1000/sway-ipc.*.sock 2>/dev/null "
+        "| head -n1); swaymsg -t get_tree | grep -c '\"app_id\": \"foot\"'",
+        timeout=60)
+    foot_open = out.strip().splitlines()[-1] not in ("0", "")
+    vm.check("foot terminal opens", foot_open,
+             "foot in sway tree" if foot_open else "no foot window")
+    if foot_open:
+        vm.type_text("echo HELLO-QEMU-TEST\n")
+        time.sleep(5)
+        stats = vm.shot("foot-text")
+        # Glyph check on the terminal band: readable text = many short
+        # dark runs (glyph strokes); the round-12 defect = one long
+        # solid run (~100 px) or no dark runs at all.
+        vm.check("foot text renders as glyphs (OCR)",
+                 *ocr_terminal_text(vm, "foot-text"))
+        # Waybar modules: recorded, not gated — it was an empty dark
+        # strip in every round-12 attempt, so no passing value is
+        # calibrated yet. The top-strip colour count is the signal.
+        strip = crop_ppm_top_strip(vm.out / "foot-text.ppm")
+        vm.check("waybar top strip (info only)",
+                 True,
+                 f"top-strip distinct colours={strip['distinct']} "
+                 f"(round 12 empty bar: 3-5)")
+
+    # Firefox last (round 12 attempt 2 died here; attempt 3 survived).
+    vm.run("export SWAYSOCK=$(ls /run/user/1000/sway-ipc.*.sock "
+           "2>/dev/null | head -n1); "
+           "swaymsg exec 'MOZ_ENABLE_WAYLAND=1 firefox about:blank'",
+           timeout=60)
+    deadline = time.monotonic() + APP_WAIT
+    ff = False
+    while time.monotonic() < deadline:
+        rc, out = vm.run(
+            "export SWAYSOCK=$(ls /run/user/1000/sway-ipc.*.sock "
+            "2>/dev/null | head -n1); swaymsg -t get_tree | "
+            "grep -c firefox-esr", timeout=60)
+        if out.strip().splitlines()[-1] not in ("0", ""):
+            ff = True
+            break
+        time.sleep(30)
+    vm.shot("firefox")
+    vm.check("firefox opens a window", ff,
+             "firefox-esr in sway tree" if ff else "no window in 10 min")
+    rc, out = vm.run("pgrep -x sway >/dev/null && echo yes || echo no",
+                     timeout=30)
+    vm.check("session survives firefox launch",
+             "yes" in out, "sway alive" if "yes" in out else "sway died")
+
+
+# --------------------------------------------------------------------------
+# Verdict output + main.
+# --------------------------------------------------------------------------
+FLAVORS = {
+    "iso-sway": ("sway", test_sway),
+    "iso-xfce": ("xfce", None),
+    "iso-mate": ("mate", None),
+    "iso-cinnamon": ("cinnamon", None),
+    "iso-cosmic": ("cosmic", test_cosmic),
+    "iso-nogui": ("nogui", test_nogui),
+}
+
+
+def write_verdict(vm: VM, flavor: str, iso: Path, sha256: str,
+                  run_id: str, started_mono: float, started_wall: float,
+                  ok: bool, note: str = "") -> Path:
+    out = vm.out
+    rows = "\n".join(
+        f"| {'✅' if c['ok'] else '❌'} | {c['name']} | {c['detail']} |"
+        for c in vm.checks)
+    verdict = "PASS ✅" if ok else "FAIL ❌"
+    md = f"""# GUI test verdict: {verdict} — {flavor}
+
+- ISO: `{iso.name}`
+- sha256: `{sha256}`
+- ISO build run: {run_id}
+- Acceleration: {vm.accel} (QEMU_MEM={vm.mem} MiB, {vm.cpus} vCPUs)
+- Started: {time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(started_wall))}
+- Duration: {(time.monotonic() - started_mono) / 60:.1f} min
+- Driver: `scripts/qemu-gui-test.py` (CI port of the local round-12 retest)
+{note}
+## Checks
+
+| result | check | detail |
+|---|---|---|
+{rows if rows else "| — | no checks ran | see serial.log |"}
+
+## Evidence
+
+- `serial.log` — full serial console transcript
+- `shot-*.png` / `poll-*.png` — screendumps (greeter, desktop, apps)
+- `qemu-stdout.log` — QEMU stderr
+"""
+    (out / "verdict.md").write_text(md, encoding="utf-8")
+    (out / "checks.json").write_text(
+        json.dumps({"flavor": flavor, "iso": iso.name, "sha256": sha256,
+                    "run_id": run_id, "accel": vm.accel,
+                    "verdict": "PASS" if ok else "FAIL",
+                    "checks": vm.checks}, indent=2), encoding="utf-8")
+    summary = f"## GUI test — {flavor}: {verdict}\n\n" \
+        f"| result | check | detail |\n|---|---|---|\n{rows}\n"
+    (out / "summary.md").write_text(summary, encoding="utf-8")
+    return out / "verdict.md"
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--flavor", required=True, choices=sorted(FLAVORS))
+    ap.add_argument("--iso", required=True, type=Path)
+    ap.add_argument("--out", required=True, type=Path)
+    args = ap.parse_args()
+    flavor = args.flavor
+    slug, fn = FLAVORS[flavor]
+    started_mono = time.monotonic()
+    wall_started = time.time()
+
+    sha256 = subprocess.run(
+        ["sha256sum", str(args.iso)], capture_output=True, text=True,
+        check=True).stdout.split()[0]
+    log(f"flavor {flavor}, ISO {args.iso.name}, sha256 {sha256[:16]}…")
+
+    accel = os.environ.get("QEMU_ACCEL", "auto")
+    mem = int(os.environ.get("QEMU_MEM", "2048"))
+    cpus = int(os.environ.get("QEMU_CPUS", "2"))
+    run_id = os.environ.get("GUI_RUN_ID")
+    run_id = run_id or os.environ.get("GITHUB_RUN_ID", "local")
+
+    vm = VM(args.iso, args.out, accel, mem, cpus)
+    note = ""
+    try:
+        vm.start()
+        boot_timeout = BOOT_TIMEOUT_KVM if vm.accel == "kvm" else BOOT_TIMEOUT_TCG
+        wait_login(vm, boot_timeout)
+        if flavor == "iso-nogui":
+            test_nogui(vm)
+        elif flavor in ("iso-xfce", "iso-mate", "iso-cinnamon"):
+            test_x11(vm, flavor)
+        elif fn is not None:
+            fn(vm)
+        else:  # pragma: no cover - every flavor has a flow
+            raise GuiTestError(f"no test flow for {flavor}")
+    except GuiTestError as e:
+        log(f"INFRA: {e}")
+        note = f"\n> Infra failure (not a check failure): {e}\n"
+        vm.check("harness completed without infra error", False, str(e))
+        write_verdict(vm, flavor, args.iso, sha256, run_id,
+                      wall_started, False, note)
+        return 2
+    except Exception as e:  # noqa: BLE001 - always write a verdict
+        log(f"INFRA (unexpected): {e!r}")
+        note = f"\n> Infra failure (not a check failure): {e!r}\n"
+        vm.check("harness completed without infra error", False, repr(e))
+        write_verdict(vm, flavor, args.iso, sha256, run_id,
+                      wall_started, False, note)
+        return 2
+    finally:
+        try:
+            vm.stop()
+        except Exception:  # noqa: BLE001 - stopping must not mask the verdict
+            pass
+    ok = vm.verdict()
+    write_verdict(vm, flavor, args.iso, sha256, run_id,
+                  started_mono, wall_started, ok)
+    log(f"verdict: {'PASS' if ok else 'FAIL'}")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

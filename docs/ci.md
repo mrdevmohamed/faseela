@@ -69,6 +69,21 @@ recipes ─ ci ─ plan (read flavors.toml) ─ core ─┬─ build[each select
   hardware behaves as before. On failure the serial log and a VGA screenshot
   are uploaded as `qemu-boot-<variant>`. Remove `boot-test` from the `needs`
   of the `release` job if you do not want it to gate releases.
+* `GUI test (QEMU)` (`.github/workflows/gui-test.yml`) is the GUI half of
+  `boot-test`: it boots each ISO in QEMU and checks the graphical session
+  the way the local round-12 retest did — greeter paints, login works,
+  desktop paints, Faseela-Dark/Papirus-Dark theme, audio stack answers,
+  file manager / terminal / browser open — plus the known per-flavor
+  issues (Cinnamon shell symbol error, XFCE missing browser and
+  screensaver blank, MATE Marco theme, Cosmic lock trap, Sway
+  portal-wlr and terminal text rendering). One job per flavor, all six
+  in parallel (`scripts/qemu-gui-test.py`, pure stdlib + tesseract for
+  the terminal-text OCR check). It runs automatically when Build ISO
+  (CD) finishes successfully on master, or on dispatch with an ISO
+  build run id (`iso_run_id`, empty = latest successful run) and an
+  optional flavor subset (`flavors`). It does NOT gate releases — each
+  flavor writes `verdict.md` + screendumps as `gui-test-<variant>`,
+  and the report job aggregates them into one table.
 * The core job always publishes `faseela-x86_64-rootfs.tar.zst`, the **seed**
   of the next self-hosting build; its name is fixed because
   `scripts/fetch-rootfs-seed.sh` looks for it. Selected `rootfs-*` flavors create

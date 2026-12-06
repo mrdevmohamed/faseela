@@ -1,0 +1,216 @@
+name: GUI test (QEMU)
+
+# Boots each ISO in QEMU and checks the graphical session the way the
+# local round-12 retest did — greeter paints, login works, desktop
+# paints, theme, audio, apps — instead of the boot-test smoke test
+# (which only proves a login prompt). One job per flavor, all six in
+# parallel, so a full round no longer runs one flavor at a time on the
+# local single-VM host.
+#
+#   * dispatch: Actions > GUI test (QEMU) > Run workflow. Give the
+#     Build ISO (CD) run id to test, or leave it empty for the latest
+#     successful run on master. `flavors` limits the round
+#     (e.g. "iso-xfce iso-sway"); empty tests all six.
+#   * automatic: runs when Build ISO (CD) finishes successfully on
+#     master, testing the ISOs it just built.
+#
+# The workflow file only takes effect from the default branch for the
+# automatic trigger; until this is merged, use dispatch with --ref.
+# The driver is scripts/qemu-gui-test.py (pure stdlib + tesseract).
+# It writes verdict.md + checks.json + screendumps per flavor; the
+# report job aggregates them into one table. A flavor's verdict is
+# scoped to the ISO build run id named in the verdict — never to a
+# different run.
+#
+# Timeouts: desktops take ~20 min to paint under TCG, Cosmic 10-12
+# min after login; the driver waits instead of judging early. Each
+# job allows 240 min (Actions caps a job at 6 h).
+
+on:
+  workflow_dispatch:
+    inputs:
+      iso_run_id:
+        description: "Build ISO (CD) run id to test (empty = latest successful run on master)"
+        type: string
+        default: ""
+      flavors:
+        description: "Flavors to test, space-separated (e.g. 'iso-xfce iso-sway'; empty = all six)"
+        type: string
+        default: ""
+  workflow_run:
+    workflows: ["Build ISO (CD)"]
+    types: [completed]
+    branches: [master]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  plan:
+    name: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    # Automatic runs only test a successful ISO build.
+    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
+    outputs:
+      run_id: ${{ steps.resolve.outputs.run_id }}
+      matrix: ${{ steps.resolve.outputs.matrix }}
+      has_iso: ${{ steps.resolve.outputs.has_iso }}
+    steps:
+      - name: Resolve the ISO build run and the flavor matrix
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_RUN_ID: ${{ github.event.workflow_run.id }}
+          INPUT_RUN_ID: ${{ inputs.iso_run_id }}
+          INPUT_FLAVORS: ${{ inputs.flavors }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == workflow_run ]]; then
+            RUN_ID="$EVENT_RUN_ID"
+          elif [[ -n "$INPUT_RUN_ID" ]]; then
+            RUN_ID="$INPUT_RUN_ID"
+          else
+            RUN_ID="$(gh run list --workflow release.yml --branch master \
+              --status success --limit 1 --json databaseId --jq '.[0].databaseId')"
+          fi
+          [[ -n "$RUN_ID" ]] || { echo "::error::no Build ISO (CD) run found"; exit 1; }
+          echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+          # The run must actually hold ISO artifacts (a core-only dispatch has none).
+          ARTIFACTS="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100" \
+            --jq '[.artifacts[] | select(.name | startswith("out-iso-")) | .name]')"
+          if [[ "$ARTIFACTS" == "[]" ]]; then
+            echo "has_iso=false" >> "$GITHUB_OUTPUT"
+            echo "matrix={\"include\":[]}" >> "$GITHUB_OUTPUT"
+            echo "::notice::run $RUN_ID holds no out-iso-* artifacts (core-only build?) — nothing to test"
+            exit 0
+          fi
+          echo "has_iso=true" >> "$GITHUB_OUTPUT"
+          python3 - "$INPUT_FLAVORS" >> "$GITHUB_OUTPUT" <<'PY'
+          import json, sys
+          flavors = {
+              "iso-sway": "faseela-sway-x86_64.iso",
+              "iso-xfce": "faseela-xfce-x86_64.iso",
+              "iso-mate": "faseela-mate-x86_64.iso",
+              "iso-cinnamon": "faseela-cinnamon-x86_64.iso",
+              "iso-cosmic": "faseela-cosmic-x86_64.iso",
+              "iso-nogui": "faseela-x86_64.iso",
+          }
+          wanted = sys.argv[1].split() if len(sys.argv) > 1 and sys.argv[1].strip() else sorted(flavors)
+          unknown = sorted(set(wanted) - set(flavors))
+          if unknown:
+              print(f"::error::unknown flavor(s): {', '.join(unknown)}; "
+                    f"known: {', '.join(sorted(flavors))}", file=sys.stderr)
+              sys.exit(1)
+          matrix = {"include": [
+              {"variant": name, "iso": flavors[name]}
+              for name in sorted(set(wanted))]}
+          print("matrix=" + json.dumps(matrix, separators=(",", ":")))
+          PY
+
+  gui-test:
+    name: gui ${{ matrix.variant }}
+    needs: [plan]
+    if: ${{ needs.plan.outputs.has_iso == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: out-${{ matrix.variant }}
+          path: iso
+          run-id: ${{ needs.plan.outputs.run_id }}
+          github-token: ${{ github.token }}
+      - name: Verify the ISO checksum
+        env:
+          ISO_NAME: ${{ matrix.iso }}
+        run: cd iso && sha256sum -c "$ISO_NAME.sha256"
+      - name: Install QEMU, ffmpeg, tesseract
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 qemu-utils ovmf socat ffmpeg tesseract-ocr
+          # hosted Linux runners expose /dev/kvm, but only root may use it
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm || true
+          ls -l /dev/kvm || true
+      - name: GUI test ${{ matrix.variant }}
+        env:
+          GUI_RUN_ID: ${{ needs.plan.outputs.run_id }}
+        run: |
+          python3 scripts/qemu-gui-test.py \
+            --flavor "${{ matrix.variant }}" \
+            --iso "iso/${{ matrix.iso }}" --out gui-test
+      - name: Verdict in the job summary
+        if: always()
+        run: |
+          if [[ -f gui-test/summary.md ]]; then
+            cat gui-test/summary.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "## GUI test — ${{ matrix.variant }}: no verdict file" >> "$GITHUB_STEP_SUMMARY"
+            echo "The driver never wrote gui-test/summary.md; see the uploaded artifacts." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gui-test-${{ matrix.variant }}
+          path: gui-test
+          retention-days: 14
+
+  report:
+    name: report
+    needs: [plan, gui-test]
+    if: ${{ always() && needs.plan.outputs.has_iso == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: gui-test-*
+          path: results
+      - name: Aggregate the flavor verdicts
+        run: |
+          python3 - >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json, os
+          from pathlib import Path
+          rows = []
+          for d in sorted(Path("results").iterdir()):
+              cj = d / "checks.json"
+              if not cj.exists():
+                  rows.append((d.name.replace("gui-test-", ""), "INFRA",
+                               "no checks.json — driver never finished"))
+                  continue
+              data = json.loads(cj.read_text(encoding="utf-8"))
+              failed = [c["name"] for c in data["checks"] if not c["ok"]]
+              rows.append((data["flavor"], data["verdict"],
+                           "; ".join(failed) if failed else
+                           f"{len(data['checks'])} checks pass"))
+          print("## GUI test round — all flavors")
+          print()
+          print(f"ISO build run: {os.environ.get('RUN_ID', '?')}")
+          print()
+          print("| flavor | verdict | detail |")
+          print("|---|---|---|")
+          for flavor, verdict, detail in rows:
+              mark = "✅" if verdict == "PASS" else ("❌" if verdict == "FAIL" else "⚠️")
+              print(f"| {flavor} | {mark} {verdict} | {detail} |")
+          print()
+          print("Per-flavor evidence (verdict.md, screendumps, serial.log): "
+                "the `gui-test-<flavor>` artifacts of this run.")
+          PY
+        env:
+          RUN_ID: ${{ needs.plan.outputs.run_id }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gui-test-report
+          path: results
+          retention-days: 14
