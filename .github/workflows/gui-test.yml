@@ -142,6 +142,10 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm || true
           ls -l /dev/kvm || true
+      - name: Compile-check the GUI test driver
+        # Fails fast on a syntax/name error instead of after a VM boot
+        # (run 47661417708 died on `NameError: name 'VM' is not defined`).
+        run: python3 -m py_compile scripts/qemu-gui-test.py
       - name: GUI test ${{ matrix.variant }}
         env:
           GUI_RUN_ID: ${{ needs.plan.outputs.run_id }}
@@ -173,6 +177,9 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/download-artifact@v4
+        # No artifacts match when every flavor job failed before
+        # uploading (run 47661417708) — that must not fail the report.
+        continue-on-error: true
         with:
           pattern: gui-test-*
           path: results
@@ -181,8 +188,17 @@ jobs:
           python3 - >> "$GITHUB_STEP_SUMMARY" <<'PY'
           import json, os
           from pathlib import Path
+          results = Path("results")
+          results.mkdir(exist_ok=True)  # keep the upload step below happy
           rows = []
-          for d in sorted(Path("results").iterdir()):
+          if not any(results.iterdir()):
+              print("## GUI test round — no flavor results")
+              print()
+              print("No `gui-test-*` artifacts were found: every flavor "
+                    "job failed before producing results (or the matrix "
+                    "was empty). See the individual flavor jobs.")
+              raise SystemExit(0)
+          for d in sorted(results.iterdir()):
               cj = d / "checks.json"
               if not cj.exists():
                   rows.append((d.name.replace("gui-test-", ""), "INFRA",

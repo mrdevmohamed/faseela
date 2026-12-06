@@ -54,10 +54,12 @@ import argparse
 import json
 import os
 import re
+import secrets
 import select
 import socket
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -224,6 +226,471 @@ def ocr_terminal_text(vm: VM, shot_name: str) -> tuple[bool, str]:
     found = "HELLO" in text.upper() or "live@" in text.lower()
     detail = f"ocr={text[:200]!r}"
     return found, detail
+
+
+class GuiTestError(Exception):
+    """Infra failure: QEMU died, boot never reached login, harness error.
+    A check failure is never raised — it is recorded with vm.check()."""
+
+
+# Environment the guest's graphical session runs under. Commands typed on
+# the serial console run as `live` but without the session env, so every
+# in-session command (gsettings, pactl, app launches) needs these three
+# variables — the same incantation the local round-12 retest used.
+GUEST_ENV = ("export XDG_RUNTIME_DIR=/run/user/1000 "
+             "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus "
+             "DISPLAY=:0; ")
+
+
+class VM:
+    """One Faseela live ISO in QEMU.
+
+    Mirrors the local harness (~/iso-test-retest12/harness/): QEMU with a
+    unix-socket serial console (ttyS0) and an HMP monitor socket. The
+    serial console is the command shell — commands are typed there and
+    their output/exit code is read back from the serial transcript. The
+    VGA console is only driven through HMP sendkey (slow typing, held
+    keys for the greeter), exactly like the local type.py / key.py.
+
+    Attributes the check functions use: out (Path), accel ("kvm"/"tcg"
+    after resolution), mem, cpus, checks (list of {"name", "ok",
+    "detail"}).
+    """
+
+    def __init__(self, iso: Path, out: Path, accel: str, mem: int,
+                 cpus: int) -> None:
+        self.iso = Path(iso)
+        self.out = Path(out)
+        self.accel = accel
+        self.mem = mem
+        self.cpus = cpus
+        self.checks: list[dict] = []
+        self._proc: subprocess.Popen | None = None
+        self._qemu_logf = None
+        self._serial_sock: socket.socket | None = None
+        self._reader: threading.Thread | None = None
+        self._stop_reader = threading.Event()
+        self._buf_lock = threading.Lock()
+        self._send_lock = threading.Lock()
+        # Decoded serial transcript, appended incrementally by the reader
+        # thread (raw bytes go to serial.log on disk as well).
+        self._serial_text = ""
+
+    # -- lifecycle ------------------------------------------------------
+    def _resolve_accel(self) -> str:
+        if self.accel != "auto":
+            return self.accel
+        kvm = Path("/dev/kvm")
+        try:
+            return "kvm" if os.access(kvm, os.R_OK | os.W_OK) else "tcg"
+        except OSError:
+            return "tcg"
+
+    def start(self) -> None:
+        self.accel = self._resolve_accel()
+        self.out.mkdir(parents=True, exist_ok=True)
+        for name in ("serial.sock", "monitor.sock"):
+            try:
+                (self.out / name).unlink()
+            except FileNotFoundError:
+                pass
+        cpu = "host" if self.accel == "kvm" else "max"
+        cmd = [
+            "qemu-system-x86_64",
+            "-accel", self.accel, "-cpu", cpu,
+            "-m", str(self.mem), "-smp", str(self.cpus),
+            "-cdrom", str(self.iso), "-boot", "d",
+            "-display", "none", "-vga", "std",
+            "-serial", f"unix:{self.out / 'serial.sock'},server,nowait",
+            "-monitor", f"unix:{self.out / 'monitor.sock'},server,nowait",
+            "-nic", "none", "-no-reboot",
+        ]
+        logf = open(self.out / "qemu-stdout.log", "wb")
+        self._proc = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT)
+        self._qemu_logf = logf
+        log(f"QEMU started (pid {self._proc.pid}, accel={self.accel}, "
+            f"mem={self.mem}, cpus={self.cpus})")
+        self._reader = threading.Thread(target=self._serial_reader,
+                                        name="serial-reader", daemon=True)
+        self._reader.start()
+        # Wait for the monitor socket so the first HMP call cannot race
+        # QEMU startup; the serial reader retries its own connect.
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            if (self.out / "monitor.sock").exists():
+                return
+            if self._proc.poll() is not None:
+                raise GuiTestError(
+                    f"QEMU exited early (rc={self._proc.returncode}); "
+                    "see qemu-stdout.log")
+            time.sleep(0.5)
+        raise GuiTestError("monitor.sock never appeared after QEMU start")
+
+    def stop(self) -> None:
+        try:
+            self._hmp("quit")
+        except Exception:  # noqa: BLE001 - QEMU may already be gone
+            pass
+        if self._proc is not None:
+            try:
+                self._proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                self._proc.kill()
+                self._proc.wait(timeout=10)
+        self._stop_reader.set()
+        if self._serial_sock is not None:
+            try:
+                self._serial_sock.close()
+            except OSError:
+                pass
+        if self._reader is not None:
+            self._reader.join(timeout=5)
+        if self._qemu_logf is not None:
+            try:
+                self._qemu_logf.close()
+            except Exception:  # noqa: BLE001 - closing must not mask verdict
+                pass
+
+    # -- serial console -------------------------------------------------
+    def _serial_reader(self) -> None:
+        """Connect to the serial socket and append everything to
+        serial.log and the in-memory transcript. Retries like the local
+        serial-proxy.py (up to 60 s for the socket to appear)."""
+        sock: socket.socket | None = None
+        for _ in range(120):
+            if self._stop_reader.is_set():
+                return
+            try:
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                sock.settimeout(0.2)
+                sock.connect(str(self.out / "serial.sock"))
+                break
+            except OSError:
+                if sock is not None:
+                    sock.close()
+                    sock = None
+                time.sleep(0.5)
+        if sock is None:
+            log("serial reader: serial.sock never appeared")
+            return
+        self._serial_sock = sock
+        try:
+            with open(self.out / "serial.log", "ab", buffering=0) as logf:
+                while not self._stop_reader.is_set():
+                    try:
+                        data = sock.recv(4096)
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    if not data:
+                        break
+                    logf.write(data)
+                    with self._buf_lock:
+                        self._serial_text += data.decode(
+                            "utf-8", errors="replace")
+        except OSError:
+            pass
+
+    def _send_serial(self, text: str) -> None:
+        deadline = time.monotonic() + 30
+        while self._serial_sock is None:
+            if time.monotonic() > deadline:
+                raise GuiTestError("serial console not connected")
+            if self._proc is not None and self._proc.poll() is not None:
+                raise GuiTestError(
+                    f"QEMU died (rc={self._proc.returncode}) while waiting "
+                    "for the serial console")
+            time.sleep(0.2)
+        with self._send_lock:
+            self._serial_sock.sendall(text.encode())
+
+    def _serial_since(self, offset: int) -> str:
+        with self._buf_lock:
+            return self._serial_text[offset:]
+
+    def _serial_len(self) -> int:
+        with self._buf_lock:
+            return len(self._serial_text)
+
+    def run(self, cmd: str, timeout: int = 60) -> tuple[int, str]:
+        """Run one shell command on the serial console and return
+        (exit code, stripped stdout). A unique end marker proves the
+        command actually ran: the marker is only accepted as a whole
+        line of its own output, never as part of the echoed command
+        line (which contains the same text)."""
+        marker = "QGT" + secrets.token_hex(4).upper()
+        end = f"__END__{marker}"
+        offset = self._serial_len()
+        self._send_serial(f"{cmd}; echo __RC__=$?; echo {end}\n")
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            text = strip_ansi(self._serial_since(offset))
+            # splitlines() (not split("\n")) — the serial console ends
+            # lines with \r\n, and a trailing \r would leak into output.
+            lines = text.splitlines()
+            for i, line in enumerate(lines):
+                if line.strip() == end:
+                    rc = -1
+                    out_lines: list[str] = []
+                    for j, ln in enumerate(lines[:i]):
+                        s = ln.strip()
+                        if s.startswith("__RC__="):
+                            try:
+                                rc = int(s[len("__RC__="):])
+                            except ValueError:
+                                rc = -1
+                            continue
+                        # The first line is the echoed command (it
+                        # contains the marker text) — never output.
+                        if j == 0 and end in ln:
+                            continue
+                        out_lines.append(ln)
+                    return rc, "\n".join(out_lines).strip("\n")
+            if self._proc is not None and self._proc.poll() is not None:
+                raise GuiTestError(
+                    f"QEMU died (rc={self._proc.returncode}) while running: "
+                    f"{cmd[:100]}")
+            time.sleep(0.5)
+        raise GuiTestError(f"command timed out after {timeout}s: {cmd[:100]}")
+
+    # -- HMP monitor ----------------------------------------------------
+    def _hmp(self, command: str, read_timeout: float = 10.0) -> str:
+        """Send one HMP command and return its reply (without the
+        trailing prompt). Raises GuiTestError when the monitor is gone."""
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(read_timeout)
+        try:
+            sock.connect(str(self.out / "monitor.sock"))
+            f = sock.makefile("rwb", buffering=0)
+            f.readline()  # QEMU banner
+            f.write(command.encode() + b"\n")
+            reply = b""
+            try:
+                while True:
+                    chunk = f.readline()
+                    if not chunk:
+                        break
+                    reply += chunk
+                    if chunk.strip() == b"(qemu)":
+                        break
+            except (socket.timeout, OSError):
+                pass
+            return reply.decode("utf-8", errors="replace")
+        except OSError as e:
+            raise GuiTestError(f"HMP command failed ({command!r}): {e}")
+        finally:
+            sock.close()
+
+    def sendkey(self, key: str, hold_ms: int = 500) -> None:
+        """Send one (held) key to the VGA console, like key.py."""
+        self._hmp(f"sendkey {key} {hold_ms}")
+        time.sleep(0.5)
+
+    def type_text(self, text: str) -> None:
+        """Type a string into the VGA console, one HMP sendkey per
+        character — 0.6 s/key under TCG, 0.2 s/key under KVM (the local
+        type.py default; a quick tap can do nothing under TCG)."""
+        delay = 0.6 if self.accel == "tcg" else 0.2
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(10)
+        try:
+            sock.connect(str(self.out / "monitor.sock"))
+            f = sock.makefile("rwb", buffering=0)
+            f.readline()  # banner
+            for ch in text:
+                key = KEYMAP.get(ch)
+                if key is None:
+                    log(f"type_text: no key for {ch!r}, skipping")
+                    continue
+                f.write(f"sendkey {key}\n".encode())
+                f.readline()
+                time.sleep(delay)
+        except OSError as e:
+            raise GuiTestError(f"type_text failed: {e}")
+        finally:
+            sock.close()
+
+    # -- screendumps ----------------------------------------------------
+    def shot(self, name: str) -> dict:
+        """Screendump the VGA console to {name}.ppm (+ .png via
+        ffmpeg) and return the analyze_ppm() stats dict."""
+        ppm = self.out / f"{name}.ppm"
+        png = self.out / f"{name}.png"
+        last: Exception | None = None
+        for _ in range(10):
+            try:
+                self._hmp(f"screendump {ppm}")
+                time.sleep(1.5)
+                if ppm.exists() and ppm.stat().st_size > 0:
+                    break
+            except GuiTestError as e:
+                last = e
+                time.sleep(2)
+        else:
+            raise GuiTestError(
+                f"screendump {name} failed: no {ppm.name} after 10 tries"
+                + (f" ({last})" if last else ""))
+        try:
+            subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(ppm),
+                            str(png)], check=True, timeout=120)
+        except Exception as e:  # noqa: BLE001 - PNG is a convenience copy
+            log(f"shot {name}: ffmpeg conversion failed ({e}); PPM kept")
+        return analyze_ppm(ppm)
+
+    def wait_shot(self, predicate, timeout: int, interval: int,
+                  label: str) -> tuple[bool, dict, str]:
+        """Poll screendumps until predicate(stats) is true or the
+        timeout expires. Returns (ok, stats, shot-name) — never judges
+        a flavor on a single early frame (screendumps can go stale)."""
+        n = 0
+        stats: dict = {}
+        name = ""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            n += 1
+            name = f"poll-{label}-{n}"
+            stats = self.shot(name)
+            if predicate(stats):
+                return True, stats, name
+            if self._proc is not None and self._proc.poll() is not None:
+                raise GuiTestError(
+                    f"QEMU died (rc={self._proc.returncode}) while waiting "
+                    f"for {label} to paint")
+            time.sleep(interval)
+        return False, stats, name
+
+    # -- checks ---------------------------------------------------------
+    def check(self, name: str, ok: bool, detail: str = "") -> None:
+        self.checks.append({"name": name, "ok": bool(ok), "detail": detail})
+        log(f"{'PASS' if ok else 'FAIL'}  {name} — {detail}")
+
+    def verdict(self) -> bool:
+        return all(c["ok"] for c in self.checks)
+
+
+# --------------------------------------------------------------------------
+# Paint predicates (from analyze_ppm stats). Calibrated on real round-12
+# frames: a painted greeter has ~40+ distinct colours, a flat-lapis
+# Sway desktop 2-3, a solid black frame exactly 1. "Painted" therefore
+# means more than one colour and not (near-)solid black — never a
+# single-colour frame, which is just the background with no UI yet.
+# --------------------------------------------------------------------------
+def is_painted(stats: dict) -> bool:
+    return (stats.get("distinct", 0) >= 2
+            and stats.get("black_pct", 100.0) < 99.0)
+
+
+def is_solid_black(stats: dict) -> bool:
+    return stats.get("black_pct", 0.0) >= 99.0
+
+
+def wait_login(vm: VM, timeout: int) -> None:
+    """Wait for the serial login prompt, log in as `live` (passwordless),
+    and wait for the shell prompt. Raises GuiTestError on timeout."""
+    deadline = time.monotonic() + timeout
+    prompt_seen = False
+    while time.monotonic() < deadline:
+        with vm._buf_lock:
+            text = vm._serial_text
+        if "faseela login:" in text:
+            prompt_seen = True
+            break
+        if vm._proc is not None and vm._proc.poll() is not None:
+            raise GuiTestError(
+                f"QEMU died (rc={vm._proc.returncode}) before login prompt")
+        time.sleep(5)
+    if not prompt_seen:
+        raise GuiTestError(
+            f"serial login prompt never appeared within {timeout}s")
+    vm._send_serial("live\n")
+    deadline = time.monotonic() + 180
+    while time.monotonic() < deadline:
+        with vm._buf_lock:
+            text = vm._serial_text
+        if "live@faseela:~$" in text:
+            log("serial login as live OK")
+            return
+        if vm._proc is not None and vm._proc.poll() is not None:
+            raise GuiTestError(
+                f"QEMU died (rc={vm._proc.returncode}) during login")
+        time.sleep(5)
+    raise GuiTestError("shell prompt never appeared after serial login")
+
+
+def failed_units(vm: VM) -> tuple[bool, str]:
+    rc, out = vm.run("systemctl --failed --no-legend --no-pager",
+                     timeout=60)
+    lines = [ln for ln in out.splitlines() if ln.strip()]
+    if not lines:
+        return True, "0 failed units"
+    return False, f"{len(lines)} failed: " + "; ".join(lines[:5])
+
+
+def audio_check(vm: VM) -> tuple[bool, str]:
+    """The guest has no sound card: "audio works" means the PipeWire
+    stack answers (pactl/wpctl), never audible output."""
+    rc, out = vm.run(
+        GUEST_ENV + "pactl info >/dev/null 2>&1 && "
+        "wpctl status >/dev/null 2>&1 && echo AUDIO-OK || echo AUDIO-FAIL",
+        timeout=60)
+    return ("AUDIO-OK" in out,
+            "pactl + wpctl answer" if "AUDIO-OK" in out
+            else f"audio stack did not answer: {out.strip()[:200]}")
+
+
+def theme_check(vm: VM, schema: str = "org.gnome.desktop.interface",
+               icon: str = "Papirus-Dark") -> tuple[bool, str]:
+    rc, out = vm.run(
+        GUEST_ENV + f"gsettings get {schema} gtk-theme; "
+        f"gsettings get {schema} icon-theme", timeout=60)
+    lines = [ln.strip().strip("'\"") for ln in out.splitlines()
+             if ln.strip()]
+    gtk = lines[0] if lines else "?"
+    ico = lines[1] if len(lines) > 1 else "?"
+    ok = gtk == "Faseela-Dark" and ico == icon
+    return ok, f"gtk-theme={gtk!r} icon-theme={ico!r}"
+
+
+def session_procs_alive(vm: VM, procs: list[str]) -> tuple[bool, str]:
+    missing: list[str] = []
+    for proc in procs:
+        rc, out = vm.run(f"pgrep -x {proc} >/dev/null && echo yes || echo no",
+                         timeout=60)
+        if "yes" not in out:
+            missing.append(proc)
+    if missing:
+        return False, "missing: " + ", ".join(missing)
+    return True, f"all {len(procs)} session processes alive"
+
+
+def _launch_app(vm: VM, env: str, cmd: str, proc: str, label: str,
+                wait: int) -> tuple[bool, str]:
+    vm.run(env + f"({cmd} >/tmp/{label}.log 2>&1 &); echo launched",
+           timeout=60)
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        rc, out = vm.run(f"pgrep -x {proc} >/dev/null && echo yes || echo no",
+                         timeout=60)
+        if "yes" in out:
+            vm.shot(label)
+            return True, f"{proc} alive"
+        time.sleep(15)
+    vm.shot(label)
+    return False, f"{proc} never appeared within {wait}s (see shot {label})"
+
+
+def launch_x11_app(vm: VM, cmd: str, proc: str, label: str,
+                   wait: int = APP_WAIT) -> tuple[bool, str]:
+    return _launch_app(vm, GUEST_ENV, cmd, proc, label, wait)
+
+
+def launch_wayland_app(vm: VM, cmd: str, proc: str, label: str,
+                       wait: int = APP_WAIT) -> tuple[bool, str]:
+    env = ("export XDG_RUNTIME_DIR=/run/user/1000 "
+           "WAYLAND_DISPLAY=wayland-1 "
+           "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus; ")
+    return _launch_app(vm, env, cmd, proc, label, wait)
 
 
 # --------------------------------------------------------------------------
