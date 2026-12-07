@@ -880,6 +880,43 @@ def audio_check(vm: VM) -> tuple[bool, str]:
             else f"audio stack did not answer: {out.strip()[:200]}")
 
 
+def network_check(vm: VM, flavor: str = "iso-xfce") -> tuple[bool, str]:
+    """NetworkManager must be up on desktop flavors; networkd is the
+    DHCP path on nogui only.
+
+    Jana, live QEMU 2026-12-07: "networkmanger مش شغال لكن الانرنت
+    شغال" — NetworkManager down while the internet works. The presets
+    are correct (recipes/desktop/network-manager ships
+    70-network-manager.preset: NM on, networkd off; systemd-units
+    ships 80-faseela.preset: networkd on; per systemd.preset semantics
+    the earliest file wins, so 70 wins), so this is a runtime/startup
+    fault — and failed_units() never caught it: it only flags units in
+    a *failed* state, so a disabled/inactive NetworkManager passed
+    silently (round-14 retest went 13/14 with NM broken). This check
+    asserts the intended stack explicitly; it does NOT fix NM itself.
+    On nogui there is no NetworkManager, so networkd active is the
+    pass state instead."""
+    if flavor == "iso-nogui":
+        rc, out = vm.run("systemctl is-active systemd-networkd", timeout=60)
+        active = out.strip() == "active"
+        return active, ("systemd-networkd active" if active
+                        else f"systemd-networkd not active: "
+                             f"{out.strip()[:200]}")
+    rc, out = vm.run(
+        "NM=$(systemctl is-active NetworkManager); "
+        "EN=$(systemctl is-enabled NetworkManager); "
+        "ND=$(systemctl is-active systemd-networkd); "
+        "echo \"NM=$NM EN=$EN ND=$ND\"", timeout=60)
+    m = re.search(r"NM=(\S+) EN=(\S+) ND=(\S+)", out)
+    if not m:
+        return False, f"could not read network state: {out.strip()[:200]}"
+    nm, en, nd = m.groups()
+    ok = nm == "active" and en == "enabled" and nd == "inactive"
+    return ok, (f"NetworkManager {nm}/{en}, networkd {nd}" if ok else
+                f"NetworkManager {nm}/{en} (want active/enabled), "
+                f"networkd {nd} (want inactive)")
+
+
 def theme_check(vm: VM, schema: str = "org.gnome.desktop.interface",
                icon: str = "Papirus-Dark") -> tuple[bool, str]:
     rc, out = vm.run(
@@ -1239,6 +1276,8 @@ def firefox_x11_check(vm: VM, flavor: str, wait: int = APP_WAIT,
 def test_nogui(vm: VM) -> None:
     ok, d = failed_units(vm)
     vm.check("systemd: 0 failed units", ok, d)
+    ok, d = network_check(vm, "iso-nogui")
+    vm.check("systemd-networkd active (nogui DHCP path)", ok, d)
     rc, out = vm.run("systemctl is-system-running", timeout=60)
     vm.check("systemd state is running", "running" in out, out.strip())
     rc, out = vm.run(
@@ -1394,6 +1433,8 @@ def test_x11(vm: VM, flavor: str) -> None:
     vm.check("theme Faseela-Dark / Papirus-Dark", ok, d)
     ok, d = failed_units(vm)
     vm.check("systemd: 0 failed units", ok, d)
+    ok, d = network_check(vm, flavor)
+    vm.check("NetworkManager active + enabled, networkd inactive", ok, d)
 
     # File manager + terminal open.
     ok, d = launch_x11_app(vm, fm, fm, f"app-{fm}")
@@ -1509,6 +1550,8 @@ def test_cosmic(vm: VM) -> None:
     vm.check("theme Faseela-Dark / icon Cosmic", ok, d)
     ok, d = failed_units(vm)
     vm.check("systemd: 0 failed units", ok, d)
+    ok, d = network_check(vm, "iso-cosmic")
+    vm.check("NetworkManager active + enabled, networkd inactive", ok, d)
     # Apps launch into the Wayland session from the serial console.
     ok, d = launch_wayland_app(vm, "cosmic-files", "cosmic-files",
                                "app-cosmic-files")
@@ -1632,6 +1675,8 @@ def test_sway(vm: VM) -> None:
     vm.check("theme Faseela-Dark / Papirus-Dark (post-sway)", ok, d)
     ok, d = failed_units(vm)
     vm.check("systemd: 0 failed units", ok, d)
+    ok, d = network_check(vm, "iso-sway")
+    vm.check("NetworkManager active + enabled, networkd inactive", ok, d)
 
     # Terminal text must render as glyphs (round-12 FAIL: solid blocks).
     vm.run("export SWAYSOCK=$(ls /run/user/1000/sway-ipc.*.sock "

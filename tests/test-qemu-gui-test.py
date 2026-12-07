@@ -55,6 +55,13 @@ Covers the two things that failed silently in real runs:
   ~7 min, startup never completes in 27 min); at 1280 MiB the
   thrash collapses (map ~4.5 min, startup completes) — the driver
   floors guest RAM at 1280 MiB (CI already runs at 2048).
+* Bug 7 (live QEMU 2026-12-07): NetworkManager down while the
+  internet works, and the GUI test passed anyway — failed_units()
+  only flags units in a *failed* state, so a disabled/inactive NM
+  is invisible to it (round-14 retest went 13/14 with NM broken).
+  network_check() now asserts the intended stack per flavor: NM
+  active + enabled and networkd inactive on desktops, networkd
+  active on nogui.
 """
 from __future__ import annotations
 
@@ -332,6 +339,62 @@ class SwayCheckTests(unittest.TestCase):
         vm = FakeVM(run_script=[self.GET_OUTPUTS_FULL])
         ok, _ = driver.swaymsg_answers(vm)
         self.assertTrue(ok)
+
+
+class NetworkCheckTests(unittest.TestCase):
+    """Jana, live QEMU 2026-12-07: NetworkManager down while the
+    internet works — and failed_units() never caught it, because it
+    only flags units in a *failed* state, so a disabled/inactive NM
+    passed silently (round-14 retest went 13/14 with NM broken). The
+    check asserts the intended network stack per flavor: NM active +
+    enabled and networkd inactive on desktops; networkd active on
+    nogui, which has no NetworkManager."""
+
+    def test_desktop_pass(self):
+        vm = FakeVM(run_script=["NM=active EN=enabled ND=inactive"])
+        ok, detail = driver.network_check(vm)
+        self.assertTrue(ok)
+        self.assertEqual(detail, "NetworkManager active/enabled, "
+                                 "networkd inactive")
+        self.assertIn("systemctl is-active NetworkManager", vm.commands[0])
+        self.assertIn("systemctl is-enabled NetworkManager",
+                      vm.commands[0])
+        self.assertIn("systemctl is-active systemd-networkd",
+                      vm.commands[0])
+
+    def test_desktop_nm_inactive_fails(self):
+        vm = FakeVM(run_script=["NM=inactive EN=enabled ND=inactive"])
+        ok, _ = driver.network_check(vm)
+        self.assertFalse(ok)
+
+    def test_desktop_nm_disabled_fails(self):
+        vm = FakeVM(run_script=["NM=active EN=disabled ND=inactive"])
+        ok, _ = driver.network_check(vm)
+        self.assertFalse(ok)
+
+    def test_desktop_networkd_active_fails(self):
+        vm = FakeVM(run_script=["NM=active EN=enabled ND=active"])
+        ok, _ = driver.network_check(vm)
+        self.assertFalse(ok)
+
+    def test_desktop_unreadable_output_fails(self):
+        vm = FakeVM(run_script=["garbage"])
+        ok, detail = driver.network_check(vm)
+        self.assertFalse(ok)
+        self.assertIn("could not read network state", detail)
+
+    def test_nogui_networkd_active_passes(self):
+        vm = FakeVM(run_script=["active"])
+        ok, _ = driver.network_check(vm, "iso-nogui")
+        self.assertTrue(ok)
+        self.assertIn("systemctl is-active systemd-networkd",
+                      vm.commands[0])
+        self.assertNotIn("NetworkManager", vm.commands[0])
+
+    def test_nogui_networkd_inactive_fails(self):
+        vm = FakeVM(run_script=["inactive"])
+        ok, _ = driver.network_check(vm, "iso-nogui")
+        self.assertFalse(ok)
 
 
 class FirefoxCheckTests(unittest.TestCase):
