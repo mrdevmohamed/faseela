@@ -723,6 +723,42 @@ def test_nogui(vm: VM) -> None:
              True, f"{out.strip()} lines (info only)")
 
 
+def dump_login_diagnostics(vm: VM) -> None:
+    """Why did the greeter login not start a session? The answer lives in
+    the guest (lightdm.log, greeter log, ~/.xsession-errors) and, until
+    now, only in the uploaded artifact. Print it to the job log too, and
+    save it as login-diagnostics.txt, so a failed run explains itself."""
+    probes = [
+        ("sessions", "loginctl list-sessions --no-legend 2>&1"),
+        ("processes",
+         "ps -eo pid,etimes,user,args | grep -E "
+         "'lightdm|cinnamon|muffin|xfce|mate-session|marco|Xorg|greeter' "
+         "| grep -v grep | cut -c1-160"),
+        ("lightdm.service", "journalctl -u lightdm -b --no-pager 2>&1 | tail -25"),
+        ("/var/log/lightdm", "ls -l /var/log/lightdm 2>&1"),
+        ("lightdm.log", "tail -n 60 /var/log/lightdm/lightdm.log 2>&1"),
+        ("seat0-greeter.log",
+         "tail -n 30 /var/log/lightdm/seat0-greeter.log 2>&1"),
+        ("live ~/.xsession-errors", "tail -n 30 /home/live/.xsession-errors 2>&1"),
+        ("pam/audit", "journalctl -b --no-pager -g 'pam_|lightdm.*(auth|session)' "
+                      "2>&1 | tail -20"),
+    ]
+    chunks = []
+    for title, cmd in probes:
+        try:
+            rc, out = vm.run(cmd, timeout=60)
+        except Exception as exc:  # noqa: BLE001 - diagnostics must not mask the verdict
+            rc, out = -1, f"(probe failed: {exc})"
+        text = strip_ansi(out).strip() or "(empty)"
+        chunks.append(f"===== {title} (rc={rc}) =====\n{text}\n")
+        log(f"diag [{title}]: {text[:2000]}")
+    try:
+        (vm.out / "login-diagnostics.txt").write_text(
+            "\n".join(chunks), encoding="utf-8")
+    except OSError:
+        pass
+
+
 def greeter_login_x11(vm: VM) -> bool:
     """Wait for the LightDM greeter to paint, then log in with a held
     Enter (passwordless live user). Returns False if the greeter never
@@ -752,6 +788,9 @@ def greeter_login_x11(vm: VM) -> bool:
         time.sleep(10)
     vm.check("greeter login starts a session", started,
              "lightdm-session alive" if started else "no session after Enter")
+    if not started:
+        vm.shot("greeter-after-enter")
+        dump_login_diagnostics(vm)
     return started
 
 
