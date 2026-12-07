@@ -184,6 +184,23 @@ finalize_final_root() {
         chroot "$FINAL_ROOT" /usr/bin/update-mime-database /usr/share/mime \
             || echo "final-root: WARNING update-mime-database failed" >&2
     fi
+    # System-bus activation (UPower and any other on-demand system service)
+    # goes through dbus-daemon-launch-helper. dbus-daemon refuses it with
+    # "The permission of the setuid helper is not correct" unless it is
+    # root:messagebus and setuid (4750). The dbus-system recipe's
+    # post_install hook does this, but the hook runs before the file exists
+    # / the package is re-extracted afterwards, so it never survives into
+    # the final image (live-proven 2026-12-07: helper was 0755 root:root,
+    # UPower activation failed 6x, mate-power-manager segfaulted on a NULL
+    # proxy). Fix it here, once, after every package is present. The chown
+    # runs inside the chroot so the messagebus group resolves from the
+    # final root's own /etc/group (the build host may not have it).
+    if [ -e "$FINAL_ROOT/usr/libexec/dbus-daemon-launch-helper" ]; then
+        chroot "$FINAL_ROOT" /usr/bin/chown root:messagebus /usr/libexec/dbus-daemon-launch-helper \
+            || echo "final-root: WARNING chown dbus-daemon-launch-helper failed" >&2
+        chroot "$FINAL_ROOT" /usr/bin/chmod 4750 /usr/libexec/dbus-daemon-launch-helper \
+            || echo "final-root: WARNING chmod dbus-daemon-launch-helper failed" >&2
+    fi
     install_recipes_snapshot
     # the final root must stand on its own: nothing of the seed or of the build
     # may have leaked in
