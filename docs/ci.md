@@ -89,15 +89,23 @@ recipes ─ ci ─ plan (read flavors.toml) ─ core ─┬─ build[each select
   asks logind for a `live` session on seat0 (a `pgrep -f` fallback covers
   a session logind lacks); both `pgrep -f` probes bracket their first
   character (`[c]innamon-session-binary`) so they can never match the
-  probe's own command line. A failed `firefox opens a window` check
-  prints the profile listing, a MOZ_LOG headless run, a strace trace
-  when strace exists, and the sandbox/userns state into
+  probe's own command line. The `firefox opens a window` check judges
+  by the live X server, not screendumps: a guest probe (`xprobe.py`,
+  python3 + ctypes + libX11) lists the mapped toplevels and samples
+  the Firefox window's pixels, and a second check reports whether the
+  pixels change after Ctrl+T — a mapped window whose pixels do not
+  change is frozen, not open (a frozen Firefox paints once and never
+  responds; screendumps go stale/black, so pixels alone cannot tell).
+  A failed check prints the profile listing, a MOZ_LOG headless run, a
+  strace trace when strace exists, and the sandbox/userns state into
   `firefox-diagnostics.txt`. The Sway portal-wlr check reads the
   binary at its real path `/usr/libexec/xdg-desktop-portal-wlr`
-  (meson installs it there, not in PATH) and the swaymsg check reads
-  the full `get_outputs` JSON (it pretty-prints, so `head -3`
-  truncated before the output name) — both were false negatives on
-  run 47731732557. Whenever a flavor has failed systemd units, the
+  (meson installs it there, not in PATH) and the swaymsg check matches
+  the output name `Virtual-1` in `swaymsg -t get_outputs` — which
+  prints human-readable output by default, not JSON, so the PR #81
+  JSON match was a false negative on run 47739347985 (the portal-wlr
+  check was a false negative on run 47731732557 for the PATH reason).
+  Whenever a flavor has failed systemd units, the
   driver also captures each unit's `systemctl status` and journal
   into `systemd-diagnostics.txt` (run 47731732557's Cosmic failure on
   `systemd-vconsole-setup.service` had no reason recorded anywhere).

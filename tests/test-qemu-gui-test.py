@@ -25,6 +25,19 @@ Covers the two things that failed silently in real runs:
   because only `systemctl --failed` was captured. The Sway checks now
   use the libexec path and the full output, and failed_units() dumps
   each failed unit's status + journal into systemd-diagnostics.txt.
+* Bug 4 (runs 47731732557 + 47739347985, live MATE investigation):
+  the Firefox check judged by screendump pixels and by the process
+  alone — both wrong. A live probe proved the Firefox window EXISTS,
+  mapped and painted, while the screendump-based check reported
+  "never appeared" (QEMU screendumps go stale/black), and the
+  process stays alive while the window is FROZEN (paints once, never
+  responds to input). The check now judges by the live X server
+  (xprobe.py: XQueryTree + XGetWindowAttributes + XGetImage) and by a
+  pixel change after Ctrl+T. The swaymsg check matched JSON
+  `"name": "Virtual-1"`, but `swaymsg -t get_outputs` prints
+  human-readable output by default (JSON only with `-r`) — the
+  re-run's job log shows `Output Virtual-1 'Red Hat, Inc. QEMU
+  Monitor Unknown' (focused) ...` while the check failed.
 """
 from __future__ import annotations
 
@@ -64,13 +77,26 @@ class FakeVM:
         self.commands: list[str] = []
         self.checks: list[dict] = []
         self.shots: list[str] = []
+        self.keys: list[str] = []
         self.out = Path(tmp or tempfile.mkdtemp())
         self._run_script = list(run_script or [])
+        self.probe_outputs: list[str] = []
+        self.hash_outputs: list[str] = []
 
     def run(self, cmd, timeout=60):
         self.commands.append(cmd)
         if "systemctl is-active lightdm" in cmd:
             return 0, "active"
+        if "xprobe.py probe" in cmd:
+            if self.probe_outputs:
+                return 0, self.probe_outputs.pop(0)
+            return 0, "NOFIREFOX"
+        if "xprobe.py hash" in cmd:
+            if self.hash_outputs:
+                return 0, self.hash_outputs.pop(0)
+            return 0, "HASH 0x0 map_state=0 hash=none"
+        if "py_compile /tmp/xprobe.py" in cmd:
+            return 0, "probe-ok"
         if self._run_script:
             return 0, self._run_script.pop(0)
         return 0, ""
@@ -83,7 +109,7 @@ class FakeVM:
         return {"distinct": 5, "black_pct": 10}
 
     def sendkey(self, key, hold_ms=500):
-        pass
+        self.keys.append(key)
 
     def check(self, name, ok, detail=""):
         self.checks.append({"name": name, "ok": bool(ok), "detail": detail})
@@ -224,6 +250,129 @@ class SwayCheckTests(unittest.TestCase):
         vm = FakeVM(run_script=[self.GET_OUTPUTS_HEAD3])
         ok, _ = driver.swaymsg_answers(vm)
         self.assertFalse(ok)
+
+    # Recorded `swaymsg -t get_outputs` from the re-run (gui-test
+    # 47739347985, job 146366785475): human-readable, not JSON.
+    GET_OUTPUTS_HUMAN = (
+        "Output Virtual-1 'Red Hat, Inc. QEMU Monitor Unknown' "
+        "(focused)   Current mode: 1280x800 @ 74.994 Hz   Power: on   "
+        "Position: 0,0   Scale factor: 1.000000   Scale filter: nearest")
+
+    def test_swaymsg_answers_human_readable(self):
+        # The PR #81 check matched JSON `"name": "Virtual-1"` and
+        # failed on this output while swaymsg clearly answered.
+        vm = FakeVM(run_script=[self.GET_OUTPUTS_HUMAN])
+        ok, _ = driver.swaymsg_answers(vm)
+        self.assertTrue(ok)
+        self.assertNotIn('"name": "Virtual-1"', self.GET_OUTPUTS_HUMAN)
+
+    def test_swaymsg_answers_json_still_passes(self):
+        # The new predicate matches the output name in both formats.
+        vm = FakeVM(run_script=[self.GET_OUTPUTS_FULL])
+        ok, _ = driver.swaymsg_answers(vm)
+        self.assertTrue(ok)
+
+
+class FirefoxCheckTests(unittest.TestCase):
+    """Bug 4: the Firefox check judged by screendump pixels (stale/black)
+    and by the process alone (a frozen Firefox stays alive). The check
+    now judges by the live X tree (xprobe.py) and by a pixel change
+    after Ctrl+T. Fixtures are the probe's recorded output shapes; the
+    probe itself was exercised live on an Xvfb server (mapped window
+    found, hash stable, hash changes after redraw, NODISPLAY rc=2)."""
+
+    PROBE_FIREFOX = (
+        "WINDOW 0x400001 1x1 map_state=0 name=mate-session\n"
+        "WINDOW 0x1a00010 1280x720 map_state=2 name=Firefox\n"
+        "FIREFOX 0x1a00010 1280x720 map_state=2 hash=aaaa1111bbbb2222")
+    PROBE_NOFIREFOX = (
+        "WINDOW 0x400001 1x1 map_state=0 name=mate-session\n"
+        "NOFIREFOX")
+    HASH_CHANGED = "HASH 0x1a00010 map_state=2 hash=cccc3333dddd4444"
+    HASH_SAME = "HASH 0x1a00010 map_state=2 hash=aaaa1111bbbb2222"
+
+    def _check(self, name, vm):
+        return next(c for c in vm.checks if c["name"] == name)
+
+    def test_parse_probe_output(self):
+        xid, h = driver._xprobe_firefox(self.PROBE_FIREFOX)
+        self.assertEqual(xid, "0x1a00010")
+        self.assertEqual(h, "aaaa1111bbbb2222")
+        self.assertEqual(driver._xprobe_firefox(self.PROBE_NOFIREFOX),
+                         (None, None))
+        self.assertEqual(driver._xprobe_firefox("NODISPLAY"), (None, None))
+
+    def test_parse_hash_output(self):
+        self.assertEqual(driver._xprobe_hash(self.HASH_CHANGED),
+                         "cccc3333dddd4444")
+        self.assertIsNone(driver._xprobe_hash(
+            "HASH 0x1a00010 map_state=2 hash=none"))
+        self.assertIsNone(driver._xprobe_hash("garbage"))
+
+    def test_probe_source_compiles_and_round_trips(self):
+        import base64
+        import py_compile
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "xprobe.py"
+            path.write_text(driver.XPROBE_SOURCE, encoding="utf-8")
+            py_compile.compile(str(path), doraise=True)
+        rt = base64.b64decode(
+            base64.b64encode(driver.XPROBE_SOURCE.encode())).decode()
+        self.assertEqual(rt, driver.XPROBE_SOURCE)
+
+    def test_opens_and_responds(self):
+        vm = FakeVM()
+        vm.probe_outputs = [self.PROBE_FIREFOX]
+        vm.hash_outputs = [self.HASH_CHANGED]
+        driver.firefox_x11_check(vm, "iso-mate", wait=1, poll_interval=0.01)
+        self.assertTrue(self._check("firefox opens a window", vm)["ok"])
+        self.assertTrue(
+            self._check("firefox window responds to input", vm)["ok"])
+        self.assertIn("ctrl-t", vm.keys)
+        self.assertIn("app-firefox", vm.shots)
+        # The probe was installed as base64 (chunked, see the driver).
+        self.assertTrue(any("base64 -d /tmp/xprobe.b64" in c
+                            for c in vm.commands))
+        # Screensaver disabled around the check, restored after.
+        blank = [c for c in vm.commands
+                 if "org.mate.screensaver idle-activation-enabled" in c]
+        self.assertEqual(len(blank), 2)
+        self.assertIn("false", blank[0])
+        self.assertIn("true", blank[1])
+
+    def test_frozen_window(self):
+        vm = FakeVM()
+        vm.probe_outputs = [self.PROBE_FIREFOX]
+        vm.hash_outputs = [self.HASH_SAME]
+        driver.firefox_x11_check(vm, "iso-mate", wait=1, poll_interval=0.01)
+        self.assertTrue(self._check("firefox opens a window", vm)["ok"])
+        frozen = self._check("firefox window responds to input", vm)
+        self.assertFalse(frozen["ok"])
+        self.assertIn("frozen", frozen["detail"])
+        # Diagnostics were dumped for the failure.
+        self.assertTrue((vm.out / "firefox-diagnostics.txt").exists())
+
+    def test_no_window(self):
+        vm = FakeVM()
+        driver.firefox_x11_check(vm, "iso-mate", wait=0.5,
+                                 poll_interval=0.01)
+        opens = self._check("firefox opens a window", vm)
+        self.assertFalse(opens["ok"])
+        self.assertIn("no mapped Firefox toplevel", opens["detail"])
+        # The responds check is not recorded when no window opened.
+        self.assertFalse(any(c["name"] == "firefox window responds to input"
+                             for c in vm.checks))
+        self.assertTrue((vm.out / "firefox-diagnostics.txt").exists())
+
+    def test_xfce_screensaver_left_alone(self):
+        # XFCE's idle test exercises the saver; the Firefox check must
+        # not touch it there.
+        vm = FakeVM()
+        vm.probe_outputs = [self.PROBE_FIREFOX]
+        vm.hash_outputs = [self.HASH_CHANGED]
+        driver.firefox_x11_check(vm, "iso-xfce", wait=1, poll_interval=0.01)
+        self.assertFalse(any("idle-activation-enabled" in c
+                             for c in vm.commands))
 
 
 class FailedUnitsDiagnosticsTests(unittest.TestCase):
