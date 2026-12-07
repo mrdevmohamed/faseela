@@ -652,6 +652,38 @@ def theme_check(vm: VM, schema: str = "org.gnome.desktop.interface",
     return ok, f"gtk-theme={gtk!r} icon-theme={ico!r}"
 
 
+def _self_match_proof(pattern: str) -> str:
+    """Bracket the first character of a `pgrep -f` pattern so the probe can
+    never match its own command line.
+
+    `pgrep -f` matches full command lines, and the probe's own command line
+    contains the pattern. In the guest's interactive serial shell that is
+    harmless (the shell's argv is just `bash`), but wrapped in `sh -c` the
+    wrapper's argv DOES carry the pattern and the probe self-matches —
+    proven empirically (tests/test-qemu-gui-test.py): `bash -c "pgrep -f
+    'cinnamon-session-binary'"` returns a match with no such process
+    running, while the same probe typed into an interactive shell returns
+    nothing. `[c]innamon-session-binary` still matches the real process's
+    command line but never the probe's own, in either shell.
+    """
+    if pattern and pattern[0].isalnum():
+        return "[" + pattern[0] + "]" + pattern[1:]
+    return pattern
+
+
+# Session binaries a LightDM login can exec into (the greeter runs as user
+# `lightdm`, the session as `live`). Used by greeter_login_x11's fallback
+# when logind has no session yet.
+SESSION_BINARIES = ("lightdm-session", "cinnamon-session", "xfce4-session",
+                    "mate-session", "gnome-session")
+
+# loginctl lists sessions as "ID UID USER SEAT ..."; a live session on
+# seat0 is the logged-in user, the greeter's own session is user `lightdm`.
+LOGINCTL_LIVE_SEAT0 = (
+    "loginctl list-sessions --no-legend 2>/dev/null | "
+    "awk '$3==\"live\" && $4==\"seat0\"{f=1} END{exit !f}'")
+
+
 def session_procs_alive(vm: VM, procs: list[str]) -> tuple[bool, str]:
     missing: list[str] = []
     for proc in procs:
@@ -659,7 +691,8 @@ def session_procs_alive(vm: VM, procs: list[str]) -> tuple[bool, str]:
         # 15-character process name, which cannot hold
         # cinnamon-session-binary, the process the session really runs.
         if proc.startswith("~"):
-            probe = f"pgrep -f '{proc[1:]}' >/dev/null && echo yes || echo no"
+            probe = (f"pgrep -f '{_self_match_proof(proc[1:])}' >/dev/null "
+                     "&& echo yes || echo no")
         else:
             probe = f"pgrep -x {proc} >/dev/null && echo yes || echo no"
         rc, out = vm.run(probe, timeout=60)
@@ -789,6 +822,12 @@ def greeter_login_x11(vm: VM) -> bool:
     vm.sendkey("ret", 500)
     deadline = time.monotonic() + 180
     started = False
+    # Fallback when logind has no session yet: a `pgrep -f` over the session
+    # binaries, bracketed so the probe cannot match its own command line
+    # (see _self_match_proof).
+    fallback = ("pgrep -u live -f '"
+                + "|".join(_self_match_proof(p) for p in SESSION_BINARIES)
+                + "' >/dev/null && echo yes || echo no")
     while time.monotonic() < deadline:
         # The user's session, not the greeter's: lightdm-session execs into
         # the session binary, so its own name is gone by the time we look
@@ -796,11 +835,7 @@ def greeter_login_x11(vm: VM) -> bool:
         # empty). logind lists it as a seat0 session of `live`; the greeter
         # runs as user `lightdm`. The pgrep covers a session logind lacks.
         rc, out = vm.run(
-            "{ loginctl list-sessions --no-legend 2>/dev/null | "
-            "awk '$3==\"live\" && $4==\"seat0\"{f=1} END{exit !f}'; } || "
-            "pgrep -u live -f 'lightdm-session|cinnamon-session|xfce4-session"
-            "|mate-session|gnome-session' >/dev/null "
-            "&& echo yes || echo no",
+            "{ " + LOGINCTL_LIVE_SEAT0 + "; } || " + fallback,
             timeout=30)
         if "yes" in out:
             started = True
@@ -866,6 +901,11 @@ def test_x11(vm: VM, flavor: str) -> None:
                                "app-firefox", wait=APP_WAIT)
         vm.check("firefox opens a window", ok, d)
         if not ok:
+            # Cinnamon run 47724973792: firefox 153.8.0esr never opens a
+            # window within 600 s — no process at all, a manual launch runs
+            # silently for 40 s, no OOM, .xsession-errors empty. The probes
+            # below exist to say WHERE it stops: profile creation, the
+            # headless startup log, a syscall trace, and the sandbox state.
             dump_probes(vm, [
                 ("firefox version", "firefox --version 2>&1"),
                 ("firefox processes",
@@ -877,6 +917,26 @@ def test_x11(vm: VM, flavor: str) -> None:
                  "DISPLAY=:0 timeout 40 firefox --new-instance about:blank 2>&1 | tail -25"),
                 (".xsession-errors (firefox/gfx)",
                  "grep -iE 'firefox|mozilla|gfx|webrender|crash' ~/.xsession-errors 2>&1 | tail -15"),
+                ("firefox profile",
+                 "ls -la ~/.mozilla/firefox/ 2>&1; echo ---; "
+                 "ls -la ~/.mozilla/ 2>&1; "
+                 "ls -la ~/.cache/mozilla/firefox/ 2>&1 | head -5"),
+                ("firefox MOZ_LOG headless",
+                 GUEST_ENV + "MOZ_LOG=timestamp,sync,Widget:5,nsHttp:5 "
+                 "MOZ_LOG_FILE=/tmp/moz.log timeout 60 firefox --headless "
+                 "--screenshot /tmp/ff-shot.png about:blank >/tmp/ff-headless.out 2>&1; "
+                 "echo rc=$?; tail -15 /tmp/ff-headless.out; echo --- moz.log; "
+                 "tail -30 /tmp/moz.log* 2>&1 | head -40; echo --- shot; ls -l /tmp/ff-shot.png 2>&1"),
+                ("firefox strace",
+                 GUEST_ENV + "command -v strace >/dev/null 2>&1 && (timeout 25 "
+                 "strace -f -e trace=network,process -o /tmp/ff.strace firefox "
+                 "--new-instance about:blank >/dev/null 2>&1; tail -25 /tmp/ff.strace 2>&1) "
+                 "|| echo strace-not-installed"),
+                ("sandbox/userns",
+                 "cat /proc/sys/kernel/unprivileged_userns_clone 2>&1; "
+                 "sysctl kernel.apparmor_restrict_unprivileged_userns 2>&1; "
+                 "ls -ld /dev/shm 2>&1; df -h /dev/shm /tmp 2>&1; "
+                 "grep -i seccomp /proc/self/status 2>&1"),
             ], "firefox-diagnostics.txt")
 
     if flavor == "iso-cinnamon":

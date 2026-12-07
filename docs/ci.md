@@ -85,7 +85,14 @@ recipes ─ ci ─ plan (read flavors.toml) ─ core ─┬─ build[each select
   flavors whose `out-<variant>` artifact exists in that ISO build run (a
   partial or `outputs=iso-xfce` run is fine: the rest are listed as
   skipped); a flavor you name in `flavors` that the run does not hold
-  fails the plan with that name instead of testing less. It does NOT gate releases — each
+  fails the plan with that name instead of testing less. The login check
+  asks logind for a `live` session on seat0 (a `pgrep -f` fallback covers
+  a session logind lacks); both `pgrep -f` probes bracket their first
+  character (`[c]innamon-session-binary`) so they can never match the
+  probe's own command line. A failed `firefox opens a window` check
+  prints the profile listing, a MOZ_LOG headless run, a strace trace
+  when strace exists, and the sandbox/userns state into
+  `firefox-diagnostics.txt`. It does NOT gate releases — each
   flavor writes `verdict.md` + screendumps as `gui-test-<variant>`,
   and the report job aggregates them into one table.
 * The core job always publishes `faseela-x86_64-rootfs.tar.zst`, the **seed**
