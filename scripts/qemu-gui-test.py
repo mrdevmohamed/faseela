@@ -51,6 +51,7 @@ Design notes (from the local harness, kept deliberately):
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import re
@@ -240,6 +241,163 @@ class GuiTestError(Exception):
 GUEST_ENV = ("export XDG_RUNTIME_DIR=/run/user/1000 "
              "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus "
              "DISPLAY=:0; ")
+
+
+# Guest-side X11 probe (shipped to the guest as base64, see
+# _install_xprobe). Screendumps go stale/black in this setup (QEMU
+# screendump caching + screensaver blank — proven byte-identical frames
+# ~20 min apart on the MATE live investigation), so the Firefox check
+# judges by the live X server instead: XQueryTree +
+# XGetWindowAttributes for window existence, XGetImage for a pixel
+# sample. python3 + ctypes + libX11 are in the guest image;
+# xdotool/xwininfo/xprop/xset are not (verified live 2026-12-07).
+# Kept as a string so the driver stays a single file; the same source
+# was exercised live against the frozen Firefox on ISO 47727019520.
+XPROBE_SOURCE = '''#!/usr/bin/env python3
+"""xprobe.py — guest-side X11 probe for the GUI-test driver.
+
+Screendumps go stale/black in this setup (QEMU screendump caching +
+screensaver blank), so the driver judges Firefox by the live X server:
+XQueryTree + XGetWindowAttributes for window existence, XGetImage for a
+pixel sample. python3 + ctypes + libX11 are in the guest image;
+xdotool/xwininfo/xprop/xset are not.
+
+  probe        list root children; focus the mapped Firefox toplevel
+               (largest by area) and print its pixel hash
+  hash <xid>   re-hash one window (map_state + hash)
+
+Output:
+  WINDOW 0x<xid> <w>x<h> map_state=<n> name=<name>
+  FIREFOX 0x<xid> <w>x<h> map_state=2 hash=<hex16>
+  NOFIREFOX
+  HASH 0x<xid> map_state=<n> hash=<hex16>|none
+Exit: 0 = mapped Firefox found (probe) / hash read (hash),
+      1 = no mapped Firefox / window gone, 2 = no display.
+"""
+import ctypes
+import sys
+
+X = ctypes.CDLL("libX11.so.6")
+VP = ctypes.c_void_p
+UL = ctypes.c_ulong
+I = ctypes.c_int
+UI = ctypes.c_uint
+CP = ctypes.c_char_p
+X.XOpenDisplay.restype = VP
+X.XOpenDisplay.argtypes = [CP]
+X.XDefaultRootWindow.restype = UL
+X.XDefaultRootWindow.argtypes = [VP]
+X.XQueryTree.restype = I
+X.XQueryTree.argtypes = [VP, UL, ctypes.POINTER(UL), ctypes.POINTER(UL),
+                         ctypes.POINTER(ctypes.POINTER(UL)),
+                         ctypes.POINTER(UI)]
+X.XFetchName.restype = I
+X.XFetchName.argtypes = [VP, UL, ctypes.POINTER(CP)]
+X.XSetInputFocus.restype = I
+X.XSetInputFocus.argtypes = [VP, UL, I, UL]
+X.XFlush.restype = I
+X.XFlush.argtypes = [VP]
+X.XGetImage.restype = VP
+X.XGetImage.argtypes = [VP, UL, I, I, UI, UI, UL, I]
+
+
+class Attr(ctypes.Structure):
+    _fields_ = [("x", I), ("y", I), ("width", I), ("height", I),
+                ("border_width", I), ("depth", I), ("visual", VP),
+                ("root", UL), ("class", I), ("bit_gravity", I),
+                ("win_gravity", I), ("backing_store", I),
+                ("backing_planes", UL), ("backing_pixel", UL),
+                ("save_under", I), ("colormap", UL),
+                ("map_installed", I), ("map_state", I),
+                ("all_event_masks", ctypes.c_long),
+                ("your_event_mask", ctypes.c_long),
+                ("do_not_propagate_mask", ctypes.c_long),
+                ("override_redirect", I), ("screen", VP)]
+
+
+# NB: without argtypes ctypes passes the Display* as a 32-bit int,
+# truncating the pointer and segfaulting inside XGetWindowAttributes.
+X.XGetWindowAttributes.restype = I
+X.XGetWindowAttributes.argtypes = [VP, UL, ctypes.POINTER(Attr)]
+
+
+def _attrs(d, w):
+    a = Attr()
+    return a if X.XGetWindowAttributes(d, w, ctypes.byref(a)) else None
+
+
+def _name(d, w):
+    nm = CP()
+    X.XFetchName(d, w, ctypes.byref(nm))
+    return nm.value.decode("utf-8", "replace") if nm.value else ""
+
+
+def _hash(d, w, width, height):
+    img = X.XGetImage(d, w, 0, 0, width, height, 0xFFFFFF, 2)
+    if not img:
+        return None
+    bpl = ctypes.c_int.from_address(img + 44).value
+    bpp = ctypes.c_int.from_address(img + 48).value
+    datap = ctypes.c_void_p.from_address(img + 16).value
+    if not datap or bpl <= 0:
+        return None
+    raw = ctypes.string_at(datap, bpl * height)
+    step = 4 if bpp == 32 else 3
+    fnv = 0xCBF29CE484222325
+    for y in range(0, height, 4):
+        for x in range(0, width, 4):
+            o = y * bpl + x * step
+            for b in raw[o:o + step]:
+                fnv = ((fnv ^ b) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return "%016x" % fnv
+
+
+def main():
+    d = X.XOpenDisplay(None)
+    if not d:
+        print("NODISPLAY")
+        return 2
+    root = X.XDefaultRootWindow(d)
+    if len(sys.argv) > 2 and sys.argv[1] == "hash":
+        xid = int(sys.argv[2], 16)
+        a = _attrs(d, xid)
+        if a is None or a.map_state != 2:
+            print("HASH 0x%x map_state=%d hash=none"
+                  % (xid, a.map_state if a else 0))
+            return 1
+        h = _hash(d, xid, a.width, a.height)
+        print("HASH 0x%x map_state=2 hash=%s" % (xid, h or "none"))
+        return 0
+    r, p, ch, n = UL(), UL(), ctypes.POINTER(UL)(), UI()
+    X.XQueryTree(d, root, ctypes.byref(r), ctypes.byref(p),
+                 ctypes.byref(ch), ctypes.byref(n))
+    wins = []
+    for i in range(n.value):
+        w = ch[i]
+        a = _attrs(d, w)
+        if a is None:
+            continue
+        nm = _name(d, w)
+        print("WINDOW 0x%x %dx%d map_state=%d name=%s"
+              % (w, a.width, a.height, a.map_state, nm))
+        wins.append((w, a, nm))
+    cands = [(w, a, nm) for (w, a, nm) in wins
+             if "firefox" in nm.lower() and a.map_state == 2]
+    if not cands:
+        print("NOFIREFOX")
+        return 1
+    w, a, nm = max(cands, key=lambda t: t[1].width * t[1].height)
+    X.XSetInputFocus(d, w, 2, 0)
+    X.XFlush(d)
+    h = _hash(d, w, a.width, a.height)
+    print("FIREFOX 0x%x %dx%d map_state=2 hash=%s"
+          % (w, a.width, a.height, h or "none"))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+'''
 
 
 class VM:
@@ -764,6 +922,181 @@ def launch_wayland_app(vm: VM, cmd: str, proc: str, label: str,
     return _launch_app(vm, env, cmd, proc, label, wait)
 
 
+def _xprobe_firefox(out: str) -> tuple[str | None, str | None]:
+    """Parse `xprobe.py probe` output: (xid, hash) of the largest mapped
+    Firefox toplevel, or (None, None) when there is none."""
+    for ln in out.splitlines():
+        if ln.startswith("FIREFOX "):
+            parts = ln.split()
+            xid = parts[1] if len(parts) > 1 else None
+            h = None
+            for p in parts:
+                if p.startswith("hash="):
+                    h = p[5:]
+            return xid, (None if h in (None, "none") else h)
+    return None, None
+
+
+def _xprobe_hash(out: str) -> str | None:
+    """Parse `xprobe.py hash <xid>` output: the window's pixel hash, or
+    None when the window is gone / unreadable."""
+    for ln in out.splitlines():
+        if ln.startswith("HASH "):
+            for p in ln.split():
+                if p.startswith("hash="):
+                    h = p[5:]
+                    return None if h == "none" else h
+    return None
+
+
+def _install_xprobe(vm: VM) -> None:
+    """Ship XPROBE_SOURCE to the guest as /tmp/xprobe.py. The base64
+    blob is ~7 KB — sent in 1000-char chunks, because a single echo
+    longer than the tty input buffer (~4 KB) gets truncated (proven
+    live: a one-shot delivery lost the script's tail and py_compile
+    failed with an unclosed parenthesis)."""
+    b64 = base64.b64encode(XPROBE_SOURCE.encode()).decode()
+    chunks = [b64[i:i + 1000] for i in range(0, len(b64), 1000)]
+    vm.run(f"echo '{chunks[0]}' > /tmp/xprobe.b64", timeout=60)
+    for chunk in chunks[1:]:
+        vm.run(f"echo '{chunk}' >> /tmp/xprobe.b64", timeout=60)
+    rc, out = vm.run(
+        "base64 -d /tmp/xprobe.b64 > /tmp/xprobe.py && "
+        "python3 -m py_compile /tmp/xprobe.py && echo probe-ok",
+        timeout=60)
+    if "probe-ok" not in out:
+        raise GuiTestError(f"xprobe install failed: {out[:200]}")
+
+
+# gsettings schemas that own the screensaver idle switch. xset is NOT
+# in the guest image, so there is no xset s off / -dpms to call.
+_SCREENSAVER_SCHEMA = {
+    "iso-mate": "org.mate.screensaver",
+    "iso-cinnamon": "org.cinnamon.desktop.screensaver",
+}
+
+
+def _set_x_blanking(vm: VM, flavor: str, enable: bool) -> None:
+    schema = _SCREENSAVER_SCHEMA.get(flavor)
+    if not schema:
+        return
+    # Best effort and never fatal: a missing schema must not fail a run.
+    vm.run(GUEST_ENV + "command -v gsettings >/dev/null 2>&1 && "
+           f"gsettings set {schema} idle-activation-enabled "
+           f"{'true' if enable else 'false'} || true", timeout=60)
+
+
+def _firefox_diagnostics(vm: VM) -> None:
+    """Where does Firefox stop? Profile creation, the headless startup
+    log, a syscall trace, and the sandbox state — the Cinnamon run
+    47724973792 failure (firefox never starts, no process, silent
+    manual launch) gave no clue where it stops."""
+    dump_probes(vm, [
+        ("firefox version", "firefox --version 2>&1"),
+        ("firefox processes",
+         "ps -o pid,stat,etimes,pcpu,pmem,args -C firefox 2>&1 | cut -c1-160"),
+        ("memory", "free -m 2>&1"),
+        ("kernel oom/segfault",
+         "doas dmesg 2>&1 | grep -iE 'out of memory|killed process|segfault' | tail -8"),
+        ("firefox startup output",
+         "DISPLAY=:0 timeout 40 firefox --new-instance about:blank 2>&1 | tail -25"),
+        (".xsession-errors (firefox/gfx)",
+         "grep -iE 'firefox|mozilla|gfx|webrender|crash' ~/.xsession-errors 2>&1 | tail -15"),
+        ("firefox profile",
+         "ls -la ~/.mozilla/firefox/ 2>&1; echo ---; "
+         "ls -la ~/.mozilla/ 2>&1; "
+         "ls -la ~/.cache/mozilla/firefox/ 2>&1 | head -5"),
+        ("firefox MOZ_LOG headless",
+         GUEST_ENV + "MOZ_LOG=timestamp,sync,Widget:5,nsHttp:5 "
+         "MOZ_LOG_FILE=/tmp/moz.log timeout 60 firefox --headless "
+         "--screenshot /tmp/ff-shot.png about:blank >/tmp/ff-headless.out 2>&1; "
+         "echo rc=$?; tail -15 /tmp/ff-headless.out; echo --- moz.log; "
+         "tail -30 /tmp/moz.log* 2>&1 | head -40; echo --- shot; ls -l /tmp/ff-shot.png 2>&1"),
+        ("firefox strace",
+         GUEST_ENV + "command -v strace >/dev/null 2>&1 && (timeout 25 "
+         "strace -f -e trace=network,process -o /tmp/ff.strace firefox "
+         "--new-instance about:blank >/dev/null 2>&1; tail -25 /tmp/ff.strace 2>&1) "
+         "|| echo strace-not-installed"),
+        ("sandbox/userns",
+         "cat /proc/sys/kernel/unprivileged_userns_clone 2>&1; "
+         "sysctl kernel.apparmor_restrict_unprivileged_userns 2>&1; "
+         "ls -ld /dev/shm 2>&1; df -h /dev/shm /tmp 2>&1; "
+         "grep -i seccomp /proc/self/status 2>&1"),
+    ], "firefox-diagnostics.txt")
+
+
+def firefox_x11_check(vm: VM, flavor: str, wait: int = APP_WAIT,
+                      poll_interval: int = 15) -> None:
+    """Firefox on X11, judged by the live X server — not by screendump
+    pixels and not by the process alone.
+
+    Live MATE investigation (ISO 47727019520) proved both old
+    judgements wrong: the Firefox window EXISTS, is mapped and painted
+    (1280x720, IsViewable, XGetImage shows painted dark chrome), yet
+    the screendump-based check reported "never appeared" because QEMU
+    screendumps go stale/black; and the process stays alive while the
+    window is FROZEN — it paints once and never processes input or
+    presents another frame (Ctrl+L / Ctrl+T: zero pixel change).
+    So the check is two checks now:
+      * "firefox opens a window" — a mapped Firefox toplevel exists
+        in the X tree (xprobe.py probe, polled up to `wait`).
+      * "firefox window responds to input" — the window's pixels
+        change after Ctrl+T (xprobe.py hash before/after). A mapped
+        window whose hash does not change is frozen, not open.
+    The screensaver is disabled around the check (it blanks the screen
+    mid-test on MATE/Cinnamon; xset is absent, so the per-flavor
+    gsettings key is used) and restored afterwards. XFCE is skipped:
+    its idle test exercises the saver, and PR #307 already disables
+    it by default there."""
+    _set_x_blanking(vm, flavor, False)
+    try:
+        _install_xprobe(vm)
+        vm.run(GUEST_ENV + "(firefox about:blank >/tmp/app-firefox.log 2>&1 &); "
+               "echo launched", timeout=60)
+        deadline = time.monotonic() + wait
+        xid: str | None = None
+        h1: str | None = None
+        while time.monotonic() < deadline:
+            rc, out = vm.run(GUEST_ENV + "python3 /tmp/xprobe.py probe",
+                             timeout=90)
+            xid, h1 = _xprobe_firefox(out)
+            if xid:
+                break
+            time.sleep(poll_interval)
+        vm.shot("app-firefox")
+        if not xid:
+            vm.check("firefox opens a window", False,
+                     f"no mapped Firefox toplevel within {wait}s "
+                     "(see shot app-firefox)")
+            _firefox_diagnostics(vm)
+            return
+        vm.check("firefox opens a window", True,
+                 f"mapped Firefox toplevel {xid} (hash {h1})")
+        # Usability: a new tab must change the pixels. The probe
+        # already focused the Firefox toplevel, so Ctrl+T lands there.
+        vm.sendkey("ctrl-t", 500)
+        time.sleep(8)
+        rc, out = vm.run(GUEST_ENV + f"python3 /tmp/xprobe.py hash {xid}",
+                         timeout=90)
+        h2 = _xprobe_hash(out)
+        if h1 and h2 and h1 != h2:
+            vm.check("firefox window responds to input", True,
+                     f"pixel hash changed after Ctrl+T "
+                     f"({h1[:8]} -> {h2[:8]})")
+        elif h2 is None:
+            vm.check("firefox window responds to input", False,
+                     f"window {xid} gone/unreadable after Ctrl+T "
+                     f"(hash was {h1})")
+            _firefox_diagnostics(vm)
+        else:
+            vm.check("firefox window responds to input", False,
+                     f"frozen: no pixel change after Ctrl+T "
+                     f"(hash {h1} unchanged)")
+            _firefox_diagnostics(vm)
+    finally:
+        _set_x_blanking(vm, flavor, True)
+
+
 # --------------------------------------------------------------------------
 # Flavor flows. Each returns nothing; checks are recorded on the VM.
 # --------------------------------------------------------------------------
@@ -929,47 +1262,7 @@ def test_x11(vm: VM, flavor: str) -> None:
     vm.check("a web browser is installed",
              "none" not in out, out.replace("\n", " "))
     if "firefox" in out:
-        ok, d = launch_x11_app(vm, "firefox about:blank", "firefox",
-                               "app-firefox", wait=APP_WAIT)
-        vm.check("firefox opens a window", ok, d)
-        if not ok:
-            # Cinnamon run 47724973792: firefox 153.8.0esr never opens a
-            # window within 600 s — no process at all, a manual launch runs
-            # silently for 40 s, no OOM, .xsession-errors empty. The probes
-            # below exist to say WHERE it stops: profile creation, the
-            # headless startup log, a syscall trace, and the sandbox state.
-            dump_probes(vm, [
-                ("firefox version", "firefox --version 2>&1"),
-                ("firefox processes",
-                 "ps -o pid,stat,etimes,pcpu,pmem,args -C firefox 2>&1 | cut -c1-160"),
-                ("memory", "free -m 2>&1"),
-                ("kernel oom/segfault",
-                 "doas dmesg 2>&1 | grep -iE 'out of memory|killed process|segfault' | tail -8"),
-                ("firefox startup output",
-                 "DISPLAY=:0 timeout 40 firefox --new-instance about:blank 2>&1 | tail -25"),
-                (".xsession-errors (firefox/gfx)",
-                 "grep -iE 'firefox|mozilla|gfx|webrender|crash' ~/.xsession-errors 2>&1 | tail -15"),
-                ("firefox profile",
-                 "ls -la ~/.mozilla/firefox/ 2>&1; echo ---; "
-                 "ls -la ~/.mozilla/ 2>&1; "
-                 "ls -la ~/.cache/mozilla/firefox/ 2>&1 | head -5"),
-                ("firefox MOZ_LOG headless",
-                 GUEST_ENV + "MOZ_LOG=timestamp,sync,Widget:5,nsHttp:5 "
-                 "MOZ_LOG_FILE=/tmp/moz.log timeout 60 firefox --headless "
-                 "--screenshot /tmp/ff-shot.png about:blank >/tmp/ff-headless.out 2>&1; "
-                 "echo rc=$?; tail -15 /tmp/ff-headless.out; echo --- moz.log; "
-                 "tail -30 /tmp/moz.log* 2>&1 | head -40; echo --- shot; ls -l /tmp/ff-shot.png 2>&1"),
-                ("firefox strace",
-                 GUEST_ENV + "command -v strace >/dev/null 2>&1 && (timeout 25 "
-                 "strace -f -e trace=network,process -o /tmp/ff.strace firefox "
-                 "--new-instance about:blank >/dev/null 2>&1; tail -25 /tmp/ff.strace 2>&1) "
-                 "|| echo strace-not-installed"),
-                ("sandbox/userns",
-                 "cat /proc/sys/kernel/unprivileged_userns_clone 2>&1; "
-                 "sysctl kernel.apparmor_restrict_unprivileged_userns 2>&1; "
-                 "ls -ld /dev/shm 2>&1; df -h /dev/shm /tmp 2>&1; "
-                 "grep -i seccomp /proc/self/status 2>&1"),
-            ], "firefox-diagnostics.txt")
+        firefox_x11_check(vm, flavor)
 
     if flavor == "iso-cinnamon":
         test_cinnamon_extras(vm)
@@ -1141,16 +1434,19 @@ def portal_wlr_check(vm: VM) -> tuple[bool, str]:
 
 
 def swaymsg_answers(vm: VM) -> tuple[bool, str]:
-    """`swaymsg -t get_outputs` pretty-prints JSON; the old check piped
-    it through `head -3` and looked for "Virtual-1", but `"name":
-    "Virtual-1"` is on line 4+ and the word `output` never appears in
-    get_outputs JSON at all — the check could never pass, on a healthy
-    session or any other (run 47731732557). Read the full output and
-    match the output name."""
+    """`swaymsg -t get_outputs` prints HUMAN-READABLE output by default
+    (JSON only with `-r`); the PR #81 check matched JSON `"name":
+    "Virtual-1"`, but the re-run (gui-test 47739347985, job 146366785475)
+    shows `Output Virtual-1 'Red Hat, Inc. QEMU Monitor Unknown'
+    (focused) Current mode: 1280x800 @ 74.994 Hz ...` — swaymsg clearly
+    answers while the check fails. Match the output name, which appears
+    in both formats. (The run-47731732557 serial log's JSON-looking
+    lines were from get_tree, not get_outputs — do not re-add the
+    `head -3` truncation.)"""
     rc, out = vm.run(
         "export SWAYSOCK=$(ls /run/user/1000/sway-ipc.*.sock 2>/dev/null "
         "| head -n1); swaymsg -t get_outputs", timeout=60)
-    return '"name": "Virtual-1"' in out, out.replace("\n", " ")[:200]
+    return "Virtual-1" in out, out.replace("\n", " ")[:200]
 
 
 def test_sway(vm: VM) -> None:
