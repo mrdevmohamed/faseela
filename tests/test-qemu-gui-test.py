@@ -38,6 +38,22 @@ Covers the two things that failed silently in real runs:
   human-readable output by default (JSON only with `-r`) — the
   re-run's job log shows `Output Virtual-1 'Red Hat, Inc. QEMU
   Monitor Unknown' (focused) ...` while the check failed.
+* Bug 5 (run 47751828821 + retest-13 live runs on ISO 47746164748):
+  three driver defects at once. (a) xprobe.py listed ROOT children
+  only, so a mapped Firefox window reparented into a WM frame (depth
+  2 under xfwm4/marco) was invisible to it — the check reported "no
+  mapped Firefox toplevel" on all three X11 flavors while the window
+  was mapped, painted and frozen; the probe now walks the tree
+  recursively (the same walk xtree.py proved live). (b) The
+  session-process check sampled once, 1 s after "desktop paints",
+  but xfdesktop spawns ~64 s after session start under TCG (last
+  component) — the check now polls until all processes are alive or
+  the timeout expires. (c) `ps -C firefox` never matches anything:
+  the main process comm is `firefox-bin` — the diagnostics now use
+  `ps -C firefox-bin` plus `pgrep -f firefox`. The Ctrl+T
+  input-response step (Bug 4) already existed but could never run on
+  a reparenting WM before the recursive probe — the probe found no
+  window to focus.
 """
 from __future__ import annotations
 
@@ -140,16 +156,59 @@ class SelfMatchProofTests(unittest.TestCase):
 
     def test_session_procs_alive_brackets_tilde_probes(self):
         vm = FakeVM(run_script=["no"])
-        ok, detail = driver.session_procs_alive(vm, ["~cinnamon-session-binary"])
+        ok, detail = driver.session_procs_alive(vm, ["~cinnamon-session-binary"],
+                                                wait=0)
         self.assertFalse(ok)
         self.assertIn("[c]innamon-session-binary", vm.commands[0])
         self.assertNotIn("'cinnamon-session-binary'", vm.commands[0])
 
     def test_session_procs_alive_exact_match_unchanged(self):
         vm = FakeVM(run_script=["yes"])
-        ok, _ = driver.session_procs_alive(vm, ["cinnamon"])
+        ok, _ = driver.session_procs_alive(vm, ["cinnamon"], wait=0)
         self.assertTrue(ok)
         self.assertIn("pgrep -x cinnamon", vm.commands[0])
+
+
+class SessionProcsRetryTests(unittest.TestCase):
+    """Bug 5b (run 47751828821): the session-process check sampled
+    once, 1 s after "desktop paints", but xfdesktop spawns ~64 s
+    after session start under TCG — the last session component. The
+    check now polls until every process is alive or the timeout
+    expires; a wait of 0 keeps the old single-sample behaviour."""
+
+    def test_retries_until_all_alive(self):
+        # First poll: not yet; second poll: up. (The live XFCE run:
+        # xfwm4 + panel up, xfdesktop ~17 s later.)
+        vm = FakeVM(run_script=["no", "yes"])
+        ok, detail = driver.session_procs_alive(
+            vm, ["xfdesktop"], wait=60, poll_interval=0.01)
+        self.assertTrue(ok)
+        self.assertIn("all 1 session processes alive", detail)
+        self.assertEqual(len(vm.commands), 2)
+
+    def test_timeout_reports_missing(self):
+        vm = FakeVM(run_script=["no"])
+        ok, detail = driver.session_procs_alive(
+            vm, ["xfdesktop"], wait=0.05, poll_interval=0.01)
+        self.assertFalse(ok)
+        self.assertEqual(detail, "missing: xfdesktop")
+
+    def test_zero_wait_is_a_single_sample(self):
+        vm = FakeVM(run_script=["no"])
+        ok, _ = driver.session_procs_alive(vm, ["xfdesktop"], wait=0)
+        self.assertFalse(ok)
+        self.assertEqual(len(vm.commands), 1)
+
+    def test_retry_reports_only_the_still_missing(self):
+        # xfwm4 comes up on round 2; xfdesktop never does. The script
+        # repeats the steady state so the outcome does not depend on
+        # how many rounds fit in the timeout.
+        vm = FakeVM(run_script=["no", "no"] + ["yes", "no"] * 50)
+        ok, detail = driver.session_procs_alive(
+            vm, ["xfwm4", "xfdesktop"], wait=0.05, poll_interval=0.01)
+        self.assertFalse(ok)
+        self.assertIn("xfdesktop", detail)
+        self.assertNotIn("xfwm4", detail)
 
 
 class LoginctlTests(unittest.TestCase):
@@ -373,6 +432,234 @@ class FirefoxCheckTests(unittest.TestCase):
         driver.firefox_x11_check(vm, "iso-xfce", wait=1, poll_interval=0.01)
         self.assertFalse(any("idle-activation-enabled" in c
                              for c in vm.commands))
+
+
+class XprobeRecursiveWalkTests(unittest.TestCase):
+    """Bug 5a (run 47751828821 + retest-13 live runs): xprobe.py listed
+    ROOT children only, so a mapped Firefox window reparented into a
+    WM frame (depth 2 under xfwm4/marco) was invisible to it. The
+    probe now walks the tree recursively. The walk is exercised here
+    against a fake X server — no display needed. The fixture mirrors
+    the live XFCE tree: the root children hold only 10x10 unmapped
+    Firefox windows, the mapped 1280x749 one hangs under an xfwm4
+    frame — a root-children-only probe can never see it."""
+
+    # Live XFCE tree shape (retest-13 §1.4): root -> frame 0x801d80 ->
+    # Firefox 0x2000003; root child 0x2000001 (10x10, unmapped).
+    TREE = {
+        0x100: {"parent": 0, "children": [0x801D80, 0x2000001],
+                "width": 1280, "height": 800, "map_state": 2, "name": ""},
+        0x801D80: {"parent": 0x100, "children": [0x2000003],
+                   "width": 1280, "height": 749, "map_state": 2, "name": ""},
+        0x2000001: {"parent": 0x100, "children": [],
+                    "width": 10, "height": 10, "map_state": 0,
+                    "name": "Firefox"},
+        0x2000003: {"parent": 0x801D80, "children": [],
+                    "width": 1280, "height": 749, "map_state": 2,
+                    "name": "Mozilla Firefox"},
+    }
+    # Framed-window probe output, as the driver parses it (the FIREFOX
+    # line now carries depth=).
+    PROBE_FRAMED = (
+        "WINDOW 0x2000001 10x10 map_state=0 depth=1 name=Firefox\n"
+        "WINDOW 0x801d80 1280x749 map_state=2 depth=1 name=\n"
+        "WINDOW 0x2000003 1280x749 map_state=2 depth=2 name=Mozilla Firefox\n"
+        "FIREFOX 0x2000003 1280x749 map_state=2 depth=2 hash=aaaa1111bbbb2222")
+
+    def _fake_ctypes(self, tree):
+        """A minimal ctypes stand-in backed by a fake X server (a dict
+        of windows). Only the surface xprobe.py touches is faked:
+        CDLL, the scalar types, POINTER, byref, Structure."""
+        import types
+
+        class CType:
+            def __init__(self, value=0):
+                self.value = value
+
+        class Ptr:
+            def __init__(self):
+                self._items = []
+
+            def __getitem__(self, i):
+                return self._items[i]
+
+        class Func:
+            def __init__(self, impl):
+                self.impl = impl
+                self.restype = None
+                self.argtypes = None
+
+            def __call__(self, *args):
+                return self.impl(*args)
+
+        class Structure:
+            pass
+
+        class FakeLib:
+            def __init__(self, tree):
+                self.tree = tree
+                self.focused = None
+                self._funcs = {}
+
+            def __getattr__(self, name):
+                if name.startswith("_"):
+                    raise AttributeError(name)
+                if name not in self._funcs:
+                    self._funcs[name] = Func(
+                        getattr(self, "_impl_" + name))
+                return self._funcs[name]
+
+            def _impl_XOpenDisplay(self, disp):
+                return 1
+
+            def _impl_XDefaultRootWindow(self, d):
+                return 0x100
+
+            def _impl_XQueryTree(self, d, w, r, p, ch, n):
+                node = self.tree.get(w)
+                if node is None:
+                    return 0
+                r.value = 0x100
+                p.value = node["parent"]
+                ch._items = list(node["children"])
+                n.value = len(node["children"])
+                return 1
+
+            def _impl_XFetchName(self, d, w, nm):
+                node = self.tree.get(w)
+                nm.value = (node["name"].encode()
+                            if node and node["name"] else None)
+                return 1
+
+            def _impl_XGetWindowAttributes(self, d, w, a):
+                node = self.tree.get(w)
+                if node is None:
+                    return 0
+                a.width = node["width"]
+                a.height = node["height"]
+                a.map_state = node["map_state"]
+                return 1
+
+            def _impl_XSetInputFocus(self, d, w, revert, t):
+                self.focused = w
+                return 1
+
+            def _impl_XFlush(self, d):
+                return 1
+
+            def _impl_XGetImage(self, d, w, x, y, width, height, mask, fmt):
+                return 0  # no pixels: the hash reads None
+
+        lib = FakeLib(tree)
+        fake = types.ModuleType("ctypes")
+        fake.CDLL = lambda name: lib
+        fake.c_void_p = fake.c_ulong = fake.c_int = fake.c_uint = \
+            fake.c_char_p = fake.c_long = CType
+        fake.POINTER = lambda t: Ptr
+        fake.byref = lambda obj: obj
+        fake.Structure = Structure
+        fake.string_at = lambda *a: b""
+        return fake, lib
+
+    def _run_xprobe(self, tree, argv):
+        """Exec driver.XPROBE_SOURCE against the fake X server and
+        return (exit code, stdout, lib). The source does `import
+        ctypes`, so the fake module is swapped into sys.modules for
+        the duration (restored afterwards)."""
+        import contextlib
+        import io
+
+        fake, lib = self._fake_ctypes(tree)
+        real = sys.modules.get("ctypes")
+        sys.modules["ctypes"] = fake
+        ns = {"__name__": "xprobe_under_test"}
+        try:
+            exec(driver.XPROBE_SOURCE, ns)
+            old_argv = sys.argv
+            sys.argv = argv
+            buf = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(buf):
+                    rc = ns["main"]()
+            finally:
+                sys.argv = old_argv
+        finally:
+            if real is None:
+                del sys.modules["ctypes"]
+            else:
+                sys.modules["ctypes"] = real
+        return rc, buf.getvalue(), lib
+
+    def test_probe_finds_framed_firefox_window(self):
+        # The fixture's root children hold no MAPPED firefox window —
+        # a root-children-only probe reports NOFIREFOX here.
+        root_children = self.TREE[0x100]["children"]
+        self.assertFalse(any(
+            self.TREE[c]["map_state"] == 2
+            and "firefox" in self.TREE[c]["name"].lower()
+            for c in root_children))
+        rc, out, lib = self._run_xprobe(self.TREE, ["xprobe.py", "probe"])
+        self.assertEqual(rc, 0)
+        self.assertIn("FIREFOX 0x2000003 1280x749 map_state=2 depth=2",
+                      out)
+        self.assertNotIn("NOFIREFOX", out)
+        # The probe focused the window it found.
+        self.assertEqual(lib.focused, 0x2000003)
+
+    def test_probe_reports_depth_on_window_lines(self):
+        rc, out, _ = self._run_xprobe(self.TREE, ["xprobe.py", "probe"])
+        self.assertIn("WINDOW 0x2000003 1280x749 map_state=2 depth=2 "
+                      "name=Mozilla Firefox", out)
+        self.assertIn("WINDOW 0x801d80 1280x749 map_state=2 depth=1",
+                      out)
+
+    def test_probe_source_walks_recursively(self):
+        # Structural guard: the probe must walk from the root, not
+        # enumerate root children as its window source.
+        self.assertIn("def _walk", driver.XPROBE_SOURCE)
+        self.assertIn("_walk(d, root, 0, out)", driver.XPROBE_SOURCE)
+        self.assertNotIn("XQueryTree(d, root", driver.XPROBE_SOURCE)
+
+    def test_probe_no_firefox(self):
+        tree = {k: dict(v, children=list(v["children"]), name="")
+                for k, v in self.TREE.items()}
+        rc, out, _ = self._run_xprobe(tree, ["xprobe.py", "probe"])
+        self.assertEqual(rc, 1)
+        self.assertIn("NOFIREFOX", out)
+
+    def test_framed_window_opens_and_responds(self):
+        # End to end through the driver: a depth-2 Firefox window
+        # parses, and the Ctrl+T liveness step (Bug 4) runs on it.
+        vm = FakeVM()
+        vm.probe_outputs = [self.PROBE_FRAMED]
+        vm.hash_outputs = [FirefoxCheckTests.HASH_CHANGED]
+        driver.firefox_x11_check(vm, "iso-mate", wait=1, poll_interval=0.01)
+        opens = next(c for c in vm.checks
+                     if c["name"] == "firefox opens a window")
+        self.assertTrue(opens["ok"])
+        self.assertIn("0x2000003", opens["detail"])
+        responds = next(c for c in vm.checks
+                        if c["name"] == "firefox window responds to input")
+        self.assertTrue(responds["ok"])
+        self.assertIn("ctrl-t", vm.keys)
+
+
+class FirefoxDiagnosticsTests(unittest.TestCase):
+    """Bug 5c (run 47751828821): the diagnostics' `ps -C firefox`
+    never matches — the main process comm is `firefox-bin` — so the
+    processes section came back empty on all three X11 jobs. The
+    probe now uses `ps -C firefox-bin` plus `pgrep -f firefox`."""
+
+    def test_processes_probe_uses_firefox_bin(self):
+        vm = FakeVM()
+        driver._firefox_diagnostics(vm)
+        joined = "\n".join(vm.commands)
+        self.assertIn("ps -o pid,stat,etimes,pcpu,pmem,args -C firefox-bin",
+                      joined)
+        self.assertIn("pgrep -af '[f]irefox'", joined)
+        self.assertNotIn("-C firefox ", joined)
+        self.assertNotIn('-C firefox"', joined)
+        self.assertTrue((vm.out / "firefox-diagnostics.txt").exists())
 
 
 class FailedUnitsDiagnosticsTests(unittest.TestCase):
