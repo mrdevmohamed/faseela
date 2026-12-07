@@ -91,14 +91,23 @@ recipes ─ ci ─ plan (read flavors.toml) ─ core ─┬─ build[each select
   character (`[c]innamon-session-binary`) so they can never match the
   probe's own command line. The `firefox opens a window` check judges
   by the live X server, not screendumps: a guest probe (`xprobe.py`,
-  python3 + ctypes + libX11) lists the mapped toplevels and samples
-  the Firefox window's pixels, and a second check reports whether the
-  pixels change after Ctrl+T — a mapped window whose pixels do not
-  change is frozen, not open (a frozen Firefox paints once and never
-  responds; screendumps go stale/black, so pixels alone cannot tell).
-  A failed check prints the profile listing, a MOZ_LOG headless run, a
-  strace trace when strace exists, and the sandbox/userns state into
-  `firefox-diagnostics.txt`. The Sway portal-wlr check reads the
+  python3 + ctypes + libX11) walks the whole X tree recursively and
+  samples the Firefox window's pixels — the walk must be recursive
+  because xfwm4/marco/muffin reparent a mapped window into a frame,
+  so a root-children-only probe reported "no mapped Firefox toplevel"
+  on all three X11 flavors of run 47751828821 while the windows were
+  mapped, painted and frozen (retest-13 live runs). A second check
+  reports whether the pixels change after Ctrl+T — a mapped window
+  whose pixels do not change is frozen, not open (a frozen Firefox
+  paints once and never responds; screendumps go stale/black, so
+  pixels alone cannot tell). The session-process check polls until
+  every process is alive (xfdesktop spawns ~64 s after session start
+  under TCG, so a single sample 1 s after "desktop paints" called it
+  missing on a healthy session). A failed check prints the profile
+  listing, a MOZ_LOG headless run, a strace trace when strace exists,
+  and the sandbox/userns state into `firefox-diagnostics.txt`; its
+  processes section uses `ps -C firefox-bin` (the main process comm
+  is `firefox-bin`, so `ps -C firefox` never matched). The Sway portal-wlr check reads the
   binary at its real path `/usr/libexec/xdg-desktop-portal-wlr`
   (meson installs it there, not in PATH) and the swaymsg check matches
   the output name `Virtual-1` in `swaymsg -t get_outputs` — which
