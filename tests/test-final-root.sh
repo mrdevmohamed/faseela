@@ -68,6 +68,18 @@ chmod +x "$F/usr/bin/glib-compile-schemas" "$F/usr/bin/update-mime-database"
 : > "$W/chroot-calls"
 check "finalize rebuilds the GSettings cache" "finalize_final_root && grep -qx \"$F /usr/bin/glib-compile-schemas /usr/share/glib-2.0/schemas\" $W/chroot-calls"
 check "finalize rebuilds the MIME database" "grep -qx \"$F /usr/bin/update-mime-database /usr/share/mime\" $W/chroot-calls"
+# D-Bus activation needs the setuid launch helper at root:messagebus 4750
+# (live-proven 2026-12-07: helper was 0755 root:root, UPower activation
+# failed, mate-power-manager segfaulted on a NULL proxy). The dbus-system
+# recipe's post_install hook does this, but it does not survive into the
+# final image — so finalize sets it here, once, after every package is
+# present.
+mkdir -p "$F/usr/libexec"; : > "$F/usr/libexec/dbus-daemon-launch-helper"
+: > "$W/chroot-calls"
+check "finalize fixes the dbus launch-helper mode" "finalize_final_root && grep -qx \"$F /usr/bin/chown root:messagebus /usr/libexec/dbus-daemon-launch-helper\" $W/chroot-calls && grep -qx \"$F /usr/bin/chmod 4750 /usr/libexec/dbus-daemon-launch-helper\" $W/chroot-calls"
+rm -f "$F/usr/libexec/dbus-daemon-launch-helper"
+: > "$W/chroot-calls"
+check "finalize skips a missing launch helper" "finalize_final_root && ! grep -q dbus-daemon-launch-helper $W/chroot-calls"
 # without the tools (or the dirs) finalize skips the rebuilds silently
 rm -rf "$F/usr/share/glib-2.0/schemas" "$F/usr/share/mime" "$F/usr/bin/glib-compile-schemas" "$F/usr/bin/update-mime-database"
 : > "$W/chroot-calls"
