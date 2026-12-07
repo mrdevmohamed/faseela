@@ -736,9 +736,9 @@ def dump_login_diagnostics(vm: VM) -> None:
          "| grep -v grep | cut -c1-160"),
         ("lightdm.service", "journalctl -u lightdm -b --no-pager 2>&1 | tail -25"),
         ("/var/log/lightdm", "ls -l /var/log/lightdm 2>&1"),
-        ("lightdm.log", "tail -n 60 /var/log/lightdm/lightdm.log 2>&1"),
+        ("lightdm.log", "doas tail -n 80 /var/log/lightdm/lightdm.log 2>&1"),
         ("seat0-greeter.log",
-         "tail -n 30 /var/log/lightdm/seat0-greeter.log 2>&1"),
+         "doas tail -n 40 /var/log/lightdm/seat0-greeter.log 2>&1"),
         ("live ~/.xsession-errors", "tail -n 30 /home/live/.xsession-errors 2>&1"),
         ("pam/audit", "journalctl -b --no-pager -g 'pam_|lightdm.*(auth|session)' "
                       "2>&1 | tail -20"),
@@ -779,15 +779,24 @@ def greeter_login_x11(vm: VM) -> bool:
     deadline = time.monotonic() + 180
     started = False
     while time.monotonic() < deadline:
+        # The user's session, not the greeter's: lightdm-session execs into
+        # the session binary, so its own name is gone by the time we look
+        # (Cinnamon run 47721403030: session up, `pgrep lightdm-session`
+        # empty). logind lists it as a seat0 session of `live`; the greeter
+        # runs as user `lightdm`. The pgrep covers a session logind lacks.
         rc, out = vm.run(
-            "pgrep -f 'lightdm-session' >/dev/null && echo yes || echo no",
+            "{ loginctl list-sessions --no-legend 2>/dev/null | "
+            "awk '$3==\"live\" && $4==\"seat0\"{f=1} END{exit !f}'; } || "
+            "pgrep -u live -f 'lightdm-session|cinnamon-session|xfce4-session"
+            "|mate-session|gnome-session' >/dev/null "
+            "&& echo yes || echo no",
             timeout=30)
         if "yes" in out:
             started = True
             break
         time.sleep(10)
     vm.check("greeter login starts a session", started,
-             "lightdm-session alive" if started else "no session after Enter")
+             "live session on seat0" if started else "no session after Enter")
     if not started:
         vm.shot("greeter-after-enter")
         dump_login_diagnostics(vm)
