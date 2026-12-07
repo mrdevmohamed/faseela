@@ -16,6 +16,15 @@ Covers the two things that failed silently in real runs:
   pattern is bracketed so the probe can never match its own command
   line (a `bash -c` wrapper's argv carries the pattern; an interactive
   shell's does not — both cases are exercised here).
+* Bug 3 (run 47731732557): both Sway FAILs were harness defects — the
+  portal-wlr check ran `strings` on the output of `command -v`, but
+  the binary lives in /usr/libexec, not PATH, so it always counted 0;
+  and the swaymsg check piped pretty-printed JSON through `head -3`,
+  truncating before the `"name"` field it looked for. The same run's
+  Cosmic failure (systemd-vconsole-setup.service) was undiagnosable
+  because only `systemctl --failed` was captured. The Sway checks now
+  use the libexec path and the full output, and failed_units() dumps
+  each failed unit's status + journal into systemd-diagnostics.txt.
 """
 from __future__ import annotations
 
@@ -156,6 +165,103 @@ class DumpProbesTests(unittest.TestCase):
                                "login-diagnostics.txt")
             text = (Path(tmp) / "login-diagnostics.txt").read_text()
             self.assertIn("===== sessions (rc=0) =====", text)
+
+
+class SwayCheckTests(unittest.TestCase):
+    """Bug 3 (run 47731732557): both Sway FAILs were harness defects.
+    Fixtures are the recorded guest outputs from gui-sway/serial.log."""
+
+    # Recorded tooling probe: portal-wlr is absent from PATH output.
+    TOOLING_RECORDED = "/usr/bin/start-sway\n/usr/bin/swaymsg\n/usr/bin/grim"
+    # Recorded `swaymsg -t get_outputs | head -3` output.
+    GET_OUTPUTS_HEAD3 = "[\n  {\n    \"id\": 3,\n"
+    # The same output untruncated: "name" is on line 4.
+    GET_OUTPUTS_FULL = ("[\n  {\n    \"id\": 3,\n"
+                        "    \"name\": \"Virtual-1\",\n"
+                        "    \"rect\": {\"x\": 0, \"y\": 0, \"width\": 1024,"
+                        " \"height\": 768},\n    \"focused\": true\n  }\n]\n")
+
+    def test_tooling_check_fails_on_recorded_run_output(self):
+        # The old check only asked for start-sway + swaymsg, so it
+        # PASSED on this output while portal-wlr was never found.
+        old_ok = ("start-sway" in self.TOOLING_RECORDED
+                  and "swaymsg" in self.TOOLING_RECORDED)
+        self.assertTrue(old_ok)
+        vm = FakeVM(run_script=[self.TOOLING_RECORDED])
+        ok, _ = driver.sway_tooling_check(vm)
+        self.assertFalse(ok)
+        self.assertIn("/usr/libexec/xdg-desktop-portal-wlr",
+                      vm.commands[0])
+
+    def test_tooling_check_passes_with_portal(self):
+        vm = FakeVM(run_script=[self.TOOLING_RECORDED +
+                                "\n/usr/libexec/xdg-desktop-portal-wlr"])
+        ok, _ = driver.sway_tooling_check(vm)
+        self.assertTrue(ok)
+
+    def test_portal_wlr_check_counts_string(self):
+        vm = FakeVM(run_script=["1"])
+        ok, detail = driver.portal_wlr_check(vm)
+        self.assertTrue(ok)
+        self.assertEqual(detail, "1 occurrences")
+        self.assertIn("/usr/libexec/xdg-desktop-portal-wlr",
+                      vm.commands[0])
+
+    def test_portal_wlr_check_zero_fails(self):
+        vm = FakeVM(run_script=["0"])
+        ok, _ = driver.portal_wlr_check(vm)
+        self.assertFalse(ok)
+
+    def test_swaymsg_answers_full_output(self):
+        vm = FakeVM(run_script=[self.GET_OUTPUTS_FULL])
+        ok, _ = driver.swaymsg_answers(vm)
+        self.assertTrue(ok)
+        self.assertNotIn("head -3", vm.commands[0])
+
+    def test_swaymsg_answers_truncated_head3_fails(self):
+        # Exactly what the old `| head -3` fed the check: the name is
+        # on line 4, so the old check could never pass.
+        vm = FakeVM(run_script=[self.GET_OUTPUTS_HEAD3])
+        ok, _ = driver.swaymsg_answers(vm)
+        self.assertFalse(ok)
+
+
+class FailedUnitsDiagnosticsTests(unittest.TestCase):
+    """Bug 3 (run 47731732557, Cosmic): the only FAIL was a failed unit
+    with no reason captured anywhere. failed_units() must now dump the
+    unit's status + journal into systemd-diagnostics.txt."""
+
+    FAILED_LINE = ("● systemd-vconsole-setup.service loaded failed failed "
+                   "Virtual Console Setup")
+
+    def test_clean_run_writes_no_diagnostics(self):
+        vm = FakeVM(run_script=[""])
+        ok, detail = driver.failed_units(vm)
+        self.assertTrue(ok)
+        self.assertEqual(detail, "0 failed units")
+        self.assertEqual(len(vm.commands), 1)
+        self.assertFalse((vm.out / "systemd-diagnostics.txt").exists())
+
+    def test_failed_unit_name_parsing(self):
+        self.assertEqual(driver._failed_unit_name(self.FAILED_LINE),
+                         "systemd-vconsole-setup.service")
+        self.assertIsNone(driver._failed_unit_name("no units here"))
+
+    def test_failed_units_captures_status_and_journal(self):
+        vm = FakeVM(run_script=[self.FAILED_LINE])
+        ok, detail = driver.failed_units(vm)
+        self.assertFalse(ok)
+        self.assertIn("1 failed:", detail)
+        self.assertIn("systemd-vconsole-setup.service", detail)
+        status = [c for c in vm.commands
+                  if "systemctl status systemd-vconsole-setup.service" in c]
+        journal = [c for c in vm.commands
+                   if "journalctl -u systemd-vconsole-setup.service" in c]
+        self.assertEqual(len(status), 1)
+        self.assertEqual(len(journal), 1)
+        text = (vm.out / "systemd-diagnostics.txt").read_text()
+        self.assertIn("systemd-vconsole-setup.service status", text)
+        self.assertIn("systemd-vconsole-setup.service journal", text)
 
 
 class PlanMatrixTests(unittest.TestCase):
