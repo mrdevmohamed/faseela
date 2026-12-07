@@ -332,6 +332,25 @@ def _name(d, w):
     return nm.value.decode("utf-8", "replace") if nm.value else ""
 
 
+def _children(d, w):
+    r, p, ch, n = UL(), UL(), ctypes.POINTER(UL)(), UI()
+    if not X.XQueryTree(d, w, ctypes.byref(r), ctypes.byref(p),
+                        ctypes.byref(ch), ctypes.byref(n)):
+        return []
+    return [ch[i] for i in range(n.value)]
+
+
+def _walk(d, w, depth):
+    """Every descendant of w down to depth 4. A reparenting window
+    manager (xfwm4, Marco, Muffin) puts each application toplevel inside
+    a frame window, so the client is a grandchild of the root — looking
+    only at the root's children never finds it."""
+    for c in _children(d, w):
+        yield c
+        if depth < 4:
+            yield from _walk(d, c, depth + 1)
+
+
 def _hash(d, w, width, height):
     img = X.XGetImage(d, w, 0, 0, width, height, 0xFFFFFF, 2)
     if not img:
@@ -368,12 +387,8 @@ def main():
         h = _hash(d, xid, a.width, a.height)
         print("HASH 0x%x map_state=2 hash=%s" % (xid, h or "none"))
         return 0
-    r, p, ch, n = UL(), UL(), ctypes.POINTER(UL)(), UI()
-    X.XQueryTree(d, root, ctypes.byref(r), ctypes.byref(p),
-                 ctypes.byref(ch), ctypes.byref(n))
     wins = []
-    for i in range(n.value):
-        w = ch[i]
+    for w in _walk(d, root, 1):
         a = _attrs(d, w)
         if a is None:
             continue
@@ -872,6 +887,32 @@ SESSION_BINARIES = ("lightdm-session", "cinnamon-session", "xfce4-session",
 LOGINCTL_LIVE_SEAT0 = (
     "loginctl list-sessions --no-legend 2>/dev/null | "
     "awk '$3==\"live\" && $4==\"seat0\"{f=1} END{exit !f}'")
+
+
+def _missing_proc_diagnostics(vm: VM, missing: list[str]) -> None:
+    """Why is a session process absent: not installed, missing libraries,
+    never started, or crashing at start? Looks at each missing name."""
+    probes: list[tuple[str, str]] = [
+        ("session processes",
+         "ps -eo pid,etimes,stat,args | grep -E 'xfce|xfwm|xfdesktop|marco|"
+         "mate-|cinnamon|nemo|thunar|panel' | grep -v grep | cut -c1-150"),
+        ("segfaults", "doas dmesg 2>&1 | grep -iE 'segfault|traps:' | tail -8"),
+    ]
+    for raw in missing:
+        name = raw.lstrip("~")
+        probes += [
+            (f"{name} binary",
+             f"command -v {name}; ls -l $(command -v {name}) 2>&1; "
+             f"ldd $(command -v {name}) 2>&1 | grep 'not found'; echo done"),
+            (f"{name} in .xsession-errors",
+             f"grep -iE '{name}|segfault|critical' ~/.xsession-errors "
+             "2>&1 | tail -25"),
+        ]
+        if name == "xfdesktop":
+            probes.append(
+                ("xfdesktop started by hand",
+                 GUEST_ENV + "timeout 20 xfdesktop 2>&1 | tail -25"))
+    dump_probes(vm, probes, "missing-process-diagnostics.txt")
 
 
 def session_procs_alive(vm: VM, procs: list[str]) -> tuple[bool, str]:
@@ -1398,6 +1439,9 @@ def test_x11(vm: VM, flavor: str) -> None:
         return
     ok, d = session_procs_alive(vm, procs)
     vm.check("session processes alive", ok, d)
+    if not ok:
+        _missing_proc_diagnostics(
+            vm, [x.strip() for x in d.removeprefix("missing:").split(",")])
     ok, d = audio_check(vm)
     vm.check("audio stack answers (pactl/wpctl)", ok, d)
     schema = "org.mate.interface" if flavor == "iso-mate" \
@@ -1495,6 +1539,30 @@ def test_mate_extras(vm: VM) -> None:
         GUEST_ENV + "gsettings get org.mate.Marco.general theme", timeout=60)
     vm.check("Marco theme setting is Faseela-Dark",
              "'Faseela-Dark'" in out, out.strip())
+    # Live MATE investigation: mate-power-manager crashes after boot.
+    time.sleep(20)
+    rc, out = vm.run(
+        "pgrep -f 'mate-power-manager' >/dev/null && echo yes || echo no",
+        timeout=60)
+    alive = "yes" in out
+    vm.check("mate-power-manager stays alive", alive,
+             "running 20 s after the desktop painted" if alive
+             else "not running")
+    if not alive:
+        dump_probes(vm, [
+            ("power/upower journal",
+             "journalctl -b --no-pager -g 'mate-power|upower|power-manager' "
+             "2>&1 | tail -30"),
+            (".xsession-errors (power)",
+             "grep -iE 'power|upower|segfault|critical' ~/.xsession-errors "
+             "2>&1 | tail -25"),
+            ("coredumps", "coredumpctl list --no-pager 2>&1 | tail -6"),
+            ("upower service",
+             "systemctl status upower --no-pager 2>&1 | head -15; "
+             "busctl --system list --no-pager 2>&1 | grep -i upower"),
+            ("mate-power-manager started by hand",
+             GUEST_ENV + "timeout 20 mate-power-manager 2>&1 | tail -25"),
+        ], "mate-power-manager-diagnostics.txt")
 
 
 def test_cosmic(vm: VM) -> None:
