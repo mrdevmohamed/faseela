@@ -655,8 +655,14 @@ def theme_check(vm: VM, schema: str = "org.gnome.desktop.interface",
 def session_procs_alive(vm: VM, procs: list[str]) -> tuple[bool, str]:
     missing: list[str] = []
     for proc in procs:
-        rc, out = vm.run(f"pgrep -x {proc} >/dev/null && echo yes || echo no",
-                         timeout=60)
+        # "~regex" = match the full command line. `pgrep -x` compares the
+        # 15-character process name, which cannot hold
+        # cinnamon-session-binary, the process the session really runs.
+        if proc.startswith("~"):
+            probe = f"pgrep -f '{proc[1:]}' >/dev/null && echo yes || echo no"
+        else:
+            probe = f"pgrep -x {proc} >/dev/null && echo yes || echo no"
+        rc, out = vm.run(probe, timeout=60)
         if "yes" not in out:
             missing.append(proc)
     if missing:
@@ -723,6 +729,24 @@ def test_nogui(vm: VM) -> None:
              True, f"{out.strip()} lines (info only)")
 
 
+def dump_probes(vm: VM, probes: list[tuple[str, str]], fname: str) -> None:
+    """Run each (title, shell command) in the guest, print the output into
+    the job log and save everything as `fname` in the artifact."""
+    chunks = []
+    for title, cmd in probes:
+        try:
+            rc, out = vm.run(cmd, timeout=90)
+        except Exception as exc:  # noqa: BLE001 - diagnostics must not mask the verdict
+            rc, out = -1, f"(probe failed: {exc})"
+        text = strip_ansi(out).strip() or "(empty)"
+        chunks.append(f"===== {title} (rc={rc}) =====\n{text}\n")
+        log(f"diag [{title}]: {text[:2000]}")
+    try:
+        (vm.out / fname).write_text("\n".join(chunks), encoding="utf-8")
+    except OSError:
+        pass
+
+
 def dump_login_diagnostics(vm: VM) -> None:
     """Why did the greeter login not start a session? The answer lives in
     the guest (lightdm.log, greeter log, ~/.xsession-errors) and, until
@@ -743,20 +767,7 @@ def dump_login_diagnostics(vm: VM) -> None:
         ("pam/audit", "journalctl -b --no-pager -g 'pam_|lightdm.*(auth|session)' "
                       "2>&1 | tail -20"),
     ]
-    chunks = []
-    for title, cmd in probes:
-        try:
-            rc, out = vm.run(cmd, timeout=60)
-        except Exception as exc:  # noqa: BLE001 - diagnostics must not mask the verdict
-            rc, out = -1, f"(probe failed: {exc})"
-        text = strip_ansi(out).strip() or "(empty)"
-        chunks.append(f"===== {title} (rc={rc}) =====\n{text}\n")
-        log(f"diag [{title}]: {text[:2000]}")
-    try:
-        (vm.out / "login-diagnostics.txt").write_text(
-            "\n".join(chunks), encoding="utf-8")
-    except OSError:
-        pass
+    dump_probes(vm, probes, "login-diagnostics.txt")
 
 
 def greeter_login_x11(vm: VM) -> bool:
@@ -819,7 +830,8 @@ def test_x11(vm: VM, flavor: str) -> None:
                      "thunar", "xfce4-terminal"),
         "iso-mate": (["mate-session", "marco", "mate-panel", "caja"],
                      "caja", "mate-terminal"),
-        "iso-cinnamon": (["cinnamon-session", "cinnamon", "muffin",
+        # muffin is a library inside `cinnamon --replace`, not a process
+        "iso-cinnamon": (["~cinnamon-session-binary", "cinnamon",
                           "nemo-desktop"],
                          "nemo", "xfce4-terminal"),
     }
@@ -853,6 +865,19 @@ def test_x11(vm: VM, flavor: str) -> None:
         ok, d = launch_x11_app(vm, "firefox about:blank", "firefox",
                                "app-firefox", wait=APP_WAIT)
         vm.check("firefox opens a window", ok, d)
+        if not ok:
+            dump_probes(vm, [
+                ("firefox version", "firefox --version 2>&1"),
+                ("firefox processes",
+                 "ps -o pid,stat,etimes,pcpu,pmem,args -C firefox 2>&1 | cut -c1-160"),
+                ("memory", "free -m 2>&1"),
+                ("kernel oom/segfault",
+                 "doas dmesg 2>&1 | grep -iE 'out of memory|killed process|segfault' | tail -8"),
+                ("firefox startup output",
+                 "DISPLAY=:0 timeout 40 firefox --new-instance about:blank 2>&1 | tail -25"),
+                (".xsession-errors (firefox/gfx)",
+                 "grep -iE 'firefox|mozilla|gfx|webrender|crash' ~/.xsession-errors 2>&1 | tail -15"),
+            ], "firefox-diagnostics.txt")
 
     if flavor == "iso-cinnamon":
         test_cinnamon_extras(vm)
@@ -878,6 +903,11 @@ def test_cinnamon_extras(vm: VM) -> None:
     n = out.strip().splitlines()[-1] if out.strip() else "?"
     vm.check("cinnamon-settings themes does not crash",
              n == "0", f"{n} traceback lines")
+    if n != "0":
+        dump_probes(vm, [("cinnamon-settings themes traceback",
+                          "grep -B3 -A14 -E 'Traceback|AttributeError' "
+                          "/tmp/cs.log 2>&1 | head -50")],
+                    "cinnamon-settings-diagnostics.txt")
     # Nemo Ø icons cannot be judged reliably from pixels; record as manual.
     vm.check("Nemo icons render (manual — see screenshots)", True,
              "not auto-gated; inspect shot app-nemo")
