@@ -100,7 +100,20 @@ recipes ─ ci ─ plan (read flavors.toml) ─ core ─┬─ build[each select
   reports whether the pixels change after Ctrl+T — a mapped window
   whose pixels do not change is frozen, not open (a frozen Firefox
   paints once and never responds; screendumps go stale/black, so
-  pixels alone cannot tell). The session-process check polls until
+  pixels alone cannot tell). Two input blockers sit between "mapped"
+  and "responds", both proven live in the Firefox deep-dive
+  (retest-13-firefox, ISO 47746164748): the desktop screensaver
+  grabs the keyboard after minutes idle, so the driver disables it
+  at session start (idle-activation-enabled AND lock-enabled, MATE
+  and Cinnamon; XFCE is untouched — its saver is off by default per
+  PR #307 and its idle test exercises it) and deactivates any
+  already-running saver before launching Firefox; and Firefox's
+  first-run "Welcome to Firefox" modal eats all input until
+  dismissed, so the check sends Enter (the modal's default Continue
+  button) once the window maps, before Ctrl+T. Guest RAM is floored
+  at 1280 MiB (at 768 MiB Firefox thrashes on squashfs page faults
+  and its startup never completes; at 1280 MiB it maps in ~4.5 min
+  and startup completes). The session-process check polls until
   every process is alive (xfdesktop spawns ~64 s after session start
   under TCG, so a single sample 1 s after "desktop paints" called it
   missing on a healthy session). A failed check prints the profile
