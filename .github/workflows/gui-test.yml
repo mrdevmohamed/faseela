@@ -37,6 +37,10 @@ on:
         description: "Flavors to test, space-separated (e.g. 'iso-xfce iso-sway'; empty = all six)"
         type: string
         default: ""
+      firefox_lab:
+        description: "Firefox lab: skip the normal checks and find which switch (software WebRender, no X11 EGL, no sandbox, ...) makes Firefox responsive on the X11 flavors"
+        type: boolean
+        default: false
   workflow_run:
     workflows: ["Build ISO (CD)"]
     types: [completed]
@@ -170,6 +174,7 @@ jobs:
       - name: GUI test ${{ matrix.variant }}
         env:
           GUI_RUN_ID: ${{ needs.plan.outputs.run_id }}
+          GUI_FIREFOX_LAB: ${{ inputs.firefox_lab && '1' || '' }}
         run: |
           python3 scripts/qemu-gui-test.py \
             --flavor "${{ matrix.variant }}" \

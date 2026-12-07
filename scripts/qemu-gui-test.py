@@ -1223,6 +1223,160 @@ def desktop_paints(vm: VM, label: str = "desktop") -> bool:
     return ok
 
 
+# --------------------------------------------------------------------------
+# Firefox lab (GUI_FIREFOX_LAB=1): which switch makes Firefox work on X11?
+#
+# Firefox on the X11 flavors (MATE, XFCE, Cinnamon) shows no usable window
+# while the same Firefox is fine on Sway (Wayland). The live MATE
+# investigation (ISO 47727019520) saw a mapped, painted window that never
+# repaints or reacts. This mode skips the normal checks: after login it
+# starts Firefox once per variant, each time with a fresh profile and one
+# suspect switched (software WebRender, no X11 EGL, no sandbox, no
+# at-spi, no XInput2, no session bus, software GL) and measures it:
+#   NONE         no mapped Firefox toplevel within the window
+#   FROZEN-LOOP  mapped, but the page title (a JS timer) never changes
+#   ALIVE-NOPIX  title ticks, but Ctrl+T changes no pixels
+#   OK           title ticks and Ctrl+T repaints the window
+# The first variant that is not OK also gets an attach probe (what the
+# main thread waits on).
+FF_LAB_URL = ('data:text/html,<title>t0</title><script>var n=0;'
+              'setInterval(function(){document.title="tick"+(n++)},200)'
+              '</script>')
+FF_LAB_BASE_PREFS = (
+    'user_pref("browser.aboutwelcome.enabled", false);'
+    'user_pref("browser.startup.homepage_override.mstone", "ignore");'
+    'user_pref("browser.shell.checkDefaultBrowser", false);'
+    'user_pref("datareporting.policy.dataSubmissionPolicyBypassNotification", true);'
+    'user_pref("toolkit.telemetry.reportingpolicy.firstRun", false);')
+FF_LAB_VARIANTS: list[tuple[str, str, str]] = [
+    ("baseline", "", ""),
+    ("sw-render", "", 'user_pref("gfx.webrender.software", true);'
+                      'user_pref("layers.acceleration.disabled", true);'),
+    ("no-x11-egl", "", 'user_pref("gfx.x11-egl.force-disabled", true);'),
+    ("no-sandbox", "MOZ_DISABLE_CONTENT_SANDBOX=1 MOZ_DISABLE_GMP_SANDBOX=1 "
+                   "MOZ_DISABLE_RDD_SANDBOX=1 "
+                   "MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1 "
+                   "MOZ_DISABLE_GPU_SANDBOX=1", ""),
+    ("no-a11y", "NO_AT_BRIDGE=1 GTK_A11Y=none", ""),
+    ("no-xinput2", "MOZ_USE_XINPUT2=0", ""),
+    ("no-session-bus", "-u DBUS_SESSION_BUS_ADDRESS", ""),
+    ("gl-software", "LIBGL_ALWAYS_SOFTWARE=1", ""),
+]
+
+
+def _ff_windows(out: str) -> list[tuple[str, int, str]]:
+    """Mapped Firefox toplevels in `xprobe.py probe` output:
+    (xid, area, title), largest first."""
+    found = []
+    for ln in out.splitlines():
+        if not ln.startswith("WINDOW ") or "map_state=2" not in ln:
+            continue
+        m = re.match(r"WINDOW (0x[0-9a-f]+) (\d+)x(\d+) map_state=2 name=(.*)", ln)
+        if m and "firefox" in m.group(4).lower():
+            found.append((m.group(1), int(m.group(2)) * int(m.group(3)),
+                          m.group(4).strip()))
+    return sorted(found, key=lambda t: -t[1])
+
+
+def _ff_lab_try(vm: VM, name: str, env: str, prefs: str,
+                secs: int = 45) -> str:
+    prof = f"/tmp/ffp-{name}"
+    vm.run("pkill -f /usr/lib/firefox; sleep 2; pkill -9 -f /usr/lib/firefox; "
+           "true", timeout=60)
+    user_js = (FF_LAB_BASE_PREFS + prefs).replace("'", "")
+    vm.run(f"rm -rf {prof}; mkdir -p {prof}; "
+           f"printf '%s\\n' '{user_js}' > {prof}/user.js; echo ready",
+           timeout=60)
+    vm.run(GUEST_ENV + f"(env {env} firefox --no-remote --new-instance "
+           f"--profile {prof} '{FF_LAB_URL}' >/tmp/ff-{name}.log 2>&1 &); "
+           "echo launched", timeout=60)
+    deadline = time.monotonic() + secs
+    wins: list[tuple[str, int, str]] = []
+    while time.monotonic() < deadline:
+        time.sleep(5)
+        rc, out = vm.run(GUEST_ENV + "python3 /tmp/xprobe.py probe",
+                         timeout=90)
+        wins = _ff_windows(out)
+        if wins:
+            break
+    if not wins:
+        return "NONE"
+    xid, _area, title0 = wins[0]
+    time.sleep(6)
+    rc, out = vm.run(GUEST_ENV + "python3 /tmp/xprobe.py probe", timeout=90)
+    now = [w for w in _ff_windows(out) if w[0] == xid]
+    title1 = now[0][2] if now else "(window gone)"
+    ticking = title1 != title0
+    rc, out = vm.run(GUEST_ENV + f"python3 /tmp/xprobe.py hash {xid}",
+                     timeout=90)
+    h1 = _xprobe_hash(out)
+    vm.sendkey("ctrl-t", 500)
+    time.sleep(6)
+    rc, out = vm.run(GUEST_ENV + f"python3 /tmp/xprobe.py hash {xid}",
+                     timeout=90)
+    h2 = _xprobe_hash(out)
+    repaint = bool(h1 and h2 and h1 != h2)
+    detail = f"title {title0!r} -> {title1!r}, hash {h1} -> {h2}"
+    if not ticking:
+        return f"FROZEN-LOOP ({detail})"
+    if not repaint:
+        return f"ALIVE-NOPIX ({detail})"
+    return f"OK ({detail})"
+
+
+def firefox_lab(vm: VM, flavor: str) -> None:
+    _install_xprobe(vm)
+    results: list[tuple[str, str]] = []
+    probed = False
+    for name, env, prefs in FF_LAB_VARIANTS:
+        try:
+            verdict = _ff_lab_try(vm, name, env, prefs)
+        except Exception as exc:  # noqa: BLE001 - one variant must not end the lab
+            verdict = f"ERROR ({exc})"
+        results.append((name, verdict))
+        log(f"firefox lab [{name}]: {verdict}")
+        vm.shot(f"ff-lab-{name}")
+        if not probed and not verdict.startswith("OK"):
+            probed = True
+            _ff_attach_probe(vm, name)
+    vm.run("pkill -f /usr/lib/firefox; true", timeout=60)
+    summary = "; ".join(f"{n}={v.split(' ')[0]}" for n, v in results)
+    try:
+        (vm.out / "firefox-lab.txt").write_text(
+            "\n".join(f"{n}: {v}" for n, v in results) + "\n",
+            encoding="utf-8")
+    except OSError:
+        pass
+    vm.check("firefox lab: at least one variant gives a responsive window",
+             any(v.startswith("OK") for _n, v in results), summary)
+
+
+def _ff_attach_probe(vm: VM, name: str) -> None:
+    """What is the Firefox main process waiting on? Run while the variant's
+    Firefox is still up (it is only killed when the next variant starts)."""
+    pid = f"$(pgrep -of -- '--profile /tmp/ffp-{name}')"
+    dump_probes(vm, [
+        (f"firefox[{name}] launch log", f"tail -n 25 /tmp/ff-{name}.log 2>&1"),
+        (f"firefox[{name}] main process",
+         f"P={pid}; echo pid=$P; grep -E 'State|Threads' /proc/$P/status 2>&1"),
+        (f"firefox[{name}] thread wait channels",
+         f"P={pid}; for t in /proc/$P/task/*; do "
+         "echo \"$(cat $t/comm) $(doas cat $t/wchan 2>/dev/null)\"; done "
+         "| sort | uniq -c | sort -rn | head -20"),
+        (f"firefox[{name}] open sockets",
+         f"P={pid}; doas ls -l /proc/$P/fd 2>&1 | grep -c socket; "
+         f"doas ls -l /proc/$P/fd 2>&1 | awk '{{print $NF}}' | "
+         "sed 's/[0-9]\\+//g' | sort | uniq -c | sort -rn | head -8"),
+        (f"firefox[{name}] children",
+         f"ps -eo pid,ppid,stat,etimes,pcpu,args --sort=ppid | grep -E "
+         "'firefox|glxtest|forkserver|contentproc' | grep -v grep | "
+         "cut -c1-170 | head -25"),
+        (f"firefox[{name}] strace of the main process (8 s)",
+         f"P={pid}; doas timeout 8 strace -f -tt -s 100 -p $P 2>&1 | head -40"),
+    ], f"firefox-attach-{name}.txt")
+
+
+
 def test_x11(vm: VM, flavor: str) -> None:
     """xfce / mate / cinnamon (LightDM + X11)."""
     session_procs = {
@@ -1239,6 +1393,9 @@ def test_x11(vm: VM, flavor: str) -> None:
     if not greeter_login_x11(vm):
         return  # further checks are meaningless without a session
     desktop_paints(vm)
+    if os.environ.get("GUI_FIREFOX_LAB") == "1":
+        firefox_lab(vm, flavor)
+        return
     ok, d = session_procs_alive(vm, procs)
     vm.check("session processes alive", ok, d)
     ok, d = audio_check(vm)
