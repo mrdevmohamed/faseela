@@ -78,18 +78,24 @@ jobs:
           fi
           [[ -n "$RUN_ID" ]] || { echo "::error::no Build ISO (CD) run found"; exit 1; }
           echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
-          # The run must actually hold ISO artifacts (a core-only dispatch has none).
-          ARTIFACTS="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100" \
-            --jq '[.artifacts[] | select(.name | startswith("out-iso-")) | .name]')"
-          if [[ "$ARTIFACTS" == "[]" ]]; then
+          # Which ISOs does that run actually hold? A run can be partial: a
+          # dispatch with `outputs=iso-xfce`, or a flavor job that failed or
+          # was cancelled. Only flavors whose `out-<flavor>` artifact exists
+          # (and has not expired) can be tested — the matrix is built from
+          # that list, never from a fixed set of six.
+          PRESENT="$(gh api --paginate \
+            "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100" \
+            --jq '.artifacts[] | select((.expired | not) and (.name | startswith("out-iso-"))) | .name | ltrimstr("out-")' \
+            | sort -u | tr '\n' ' ')"
+          if [[ -z "${PRESENT// /}" ]]; then
             echo "has_iso=false" >> "$GITHUB_OUTPUT"
             echo "matrix={\"include\":[]}" >> "$GITHUB_OUTPUT"
             echo "::notice::run $RUN_ID holds no out-iso-* artifacts (core-only build?) — nothing to test"
             exit 0
           fi
-          echo "has_iso=true" >> "$GITHUB_OUTPUT"
-          python3 - "$INPUT_FLAVORS" >> "$GITHUB_OUTPUT" <<'PY'
-          import json, sys
+          echo "ISO artifacts in run $RUN_ID: $PRESENT"
+          python3 - "$INPUT_FLAVORS" "$PRESENT" >> "$GITHUB_OUTPUT" <<'PY'
+          import json, os, sys
           flavors = {
               "iso-sway": "faseela-sway-x86_64.iso",
               "iso-xfce": "faseela-xfce-x86_64.iso",
@@ -98,15 +104,30 @@ jobs:
               "iso-cosmic": "faseela-cosmic-x86_64.iso",
               "iso-nogui": "faseela-x86_64.iso",
           }
-          wanted = sys.argv[1].split() if len(sys.argv) > 1 and sys.argv[1].strip() else sorted(flavors)
+          requested = sys.argv[1].split()
+          present = set(sys.argv[2].split())
+          wanted = sorted(set(requested)) if requested else sorted(flavors)
           unknown = sorted(set(wanted) - set(flavors))
           if unknown:
               print(f"::error::unknown flavor(s): {', '.join(unknown)}; "
                     f"known: {', '.join(sorted(flavors))}", file=sys.stderr)
               sys.exit(1)
-          matrix = {"include": [
-              {"variant": name, "iso": flavors[name]}
-              for name in sorted(set(wanted))]}
+          missing = sorted(set(wanted) - present)
+          if missing and requested:
+              # Asked for by name: say so loudly instead of testing less.
+              print(f"::error::the ISO build run has no artifact for: {', '.join(missing)} "
+                    f"(it holds: {', '.join(sorted(present))})", file=sys.stderr)
+              sys.exit(1)
+          testable = [n for n in wanted if n in present]
+          if missing:
+              # Everything was wanted, but this run only built some of it.
+              note = (f"ISO build run only holds {len(testable)} of {len(wanted)} flavors; "
+                      f"not tested (no artifact): {', '.join(missing)}")
+              print(f"::notice::{note}", file=sys.stderr)
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as s:
+                  s.write(f"### Skipped flavors\n\n{note}\n\n")
+          matrix = {"include": [{"variant": n, "iso": flavors[n]} for n in testable]}
+          print("has_iso=" + ("true" if testable else "false"))
           print("matrix=" + json.dumps(matrix, separators=(",", ":")))
           PY
 

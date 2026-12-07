@@ -81,7 +81,11 @@ recipes ─ ci ─ plan (read flavors.toml) ─ core ─┬─ build[each select
   the terminal-text OCR check). It runs automatically when Build ISO
   (CD) finishes successfully on master, or on dispatch with an ISO
   build run id (`iso_run_id`, empty = latest successful run) and an
-  optional flavor subset (`flavors`). It does NOT gate releases — each
+  optional flavor subset (`flavors`). The `plan` job tests only the
+  flavors whose `out-<variant>` artifact exists in that ISO build run (a
+  partial or `outputs=iso-xfce` run is fine: the rest are listed as
+  skipped); a flavor you name in `flavors` that the run does not hold
+  fails the plan with that name instead of testing less. It does NOT gate releases — each
   flavor writes `verdict.md` + screendumps as `gui-test-<variant>`,
   and the report job aggregates them into one table.
 * The core job always publishes `faseela-x86_64-rootfs.tar.zst`, the **seed**
