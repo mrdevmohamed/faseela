@@ -249,8 +249,13 @@ GUEST_ENV = ("export XDG_RUNTIME_DIR=/run/user/1000 "
 # ~20 min apart on the MATE live investigation), so the Firefox check
 # judges by the live X server instead: XQueryTree +
 # XGetWindowAttributes for window existence, XGetImage for a pixel
-# sample. python3 + ctypes + libX11 are in the guest image;
-# xdotool/xwininfo/xprop/xset are not (verified live 2026-12-07).
+# sample. The probe walks the whole tree recursively — xfwm4/marco/
+# muffin reparent a mapped window into a frame, so it stops being a
+# root child (a root-children-only probe reported "no mapped Firefox
+# toplevel" on all three X11 jobs of run 47751828821 while the window
+# was mapped, painted and frozen — retest-13 live runs). python3 +
+# ctypes + libX11 are in the guest image; xdotool/xwininfo/xprop/xset
+# are not (verified live 2026-12-07).
 # Kept as a string so the driver stays a single file; the same source
 # was exercised live against the frozen Firefox on ISO 47727019520.
 XPROBE_SOURCE = '''#!/usr/bin/env python3
@@ -262,13 +267,20 @@ XQueryTree + XGetWindowAttributes for window existence, XGetImage for a
 pixel sample. python3 + ctypes + libX11 are in the guest image;
 xdotool/xwininfo/xprop/xset are not.
 
-  probe        list root children; focus the mapped Firefox toplevel
+The probe walks the tree RECURSIVELY from the root: xfwm4/marco/muffin
+reparent a mapped window into a frame, so it stops being a root child
+— a root-children-only probe reported "no mapped Firefox toplevel" on
+all three X11 jobs of run 47751828821 while the window was mapped,
+painted and frozen (retest-13 live runs on ISO 47746164748). The walk
+is the same one xtree.py proved live on that ISO.
+
+  probe        walk the whole tree; focus the mapped Firefox toplevel
                (largest by area) and print its pixel hash
   hash <xid>   re-hash one window (map_state + hash)
 
 Output:
-  WINDOW 0x<xid> <w>x<h> map_state=<n> name=<name>
-  FIREFOX 0x<xid> <w>x<h> map_state=2 hash=<hex16>
+  WINDOW 0x<xid> <w>x<h> map_state=<n> depth=<n> name=<name>
+  FIREFOX 0x<xid> <w>x<h> map_state=2 depth=<n> hash=<hex16>
   NOFIREFOX
   HASH 0x<xid> map_state=<n> hash=<hex16>|none
 Exit: 0 = mapped Firefox found (probe) / hash read (hash),
@@ -352,6 +364,26 @@ def _hash(d, w, width, height):
     return "%016x" % fnv
 
 
+def _children(d, w):
+    r, p, ch, n = UL(), UL(), ctypes.POINTER(UL)(), UI()
+    if not X.XQueryTree(d, w, ctypes.byref(r), ctypes.byref(p),
+                        ctypes.byref(ch), ctypes.byref(n)):
+        return []
+    return [ch[i] for i in range(n.value)]
+
+
+def _walk(d, w, depth, out):
+    """The whole subtree under w, depth-first. A window the WM
+    reparented into a frame is no longer a root child — only a
+    recursive walk can see it (see the module docstring)."""
+    a = _attrs(d, w)
+    if a is None:
+        return
+    out.append((w, depth, a, _name(d, w)))
+    for c in _children(d, w):
+        _walk(d, c, depth + 1, out)
+
+
 def main():
     d = X.XOpenDisplay(None)
     if not d:
@@ -368,30 +400,26 @@ def main():
         h = _hash(d, xid, a.width, a.height)
         print("HASH 0x%x map_state=2 hash=%s" % (xid, h or "none"))
         return 0
-    r, p, ch, n = UL(), UL(), ctypes.POINTER(UL)(), UI()
-    X.XQueryTree(d, root, ctypes.byref(r), ctypes.byref(p),
-                 ctypes.byref(ch), ctypes.byref(n))
+    out = []
+    _walk(d, root, 0, out)
     wins = []
-    for i in range(n.value):
-        w = ch[i]
-        a = _attrs(d, w)
-        if a is None:
+    for w, depth, a, nm in out:
+        if w == root:
             continue
-        nm = _name(d, w)
-        print("WINDOW 0x%x %dx%d map_state=%d name=%s"
-              % (w, a.width, a.height, a.map_state, nm))
-        wins.append((w, a, nm))
-    cands = [(w, a, nm) for (w, a, nm) in wins
+        print("WINDOW 0x%x %dx%d map_state=%d depth=%d name=%s"
+              % (w, a.width, a.height, a.map_state, depth, nm))
+        wins.append((w, depth, a, nm))
+    cands = [(w, depth, a, nm) for (w, depth, a, nm) in wins
              if "firefox" in nm.lower() and a.map_state == 2]
     if not cands:
         print("NOFIREFOX")
         return 1
-    w, a, nm = max(cands, key=lambda t: t[1].width * t[1].height)
+    w, depth, a, nm = max(cands, key=lambda t: t[2].width * t[2].height)
     X.XSetInputFocus(d, w, 2, 0)
     X.XFlush(d)
     h = _hash(d, w, a.width, a.height)
-    print("FIREFOX 0x%x %dx%d map_state=2 hash=%s"
-          % (w, a.width, a.height, h or "none"))
+    print("FIREFOX 0x%x %dx%d map_state=2 depth=%d hash=%s"
+          % (w, a.width, a.height, depth, h or "none"))
     return 0
 
 
@@ -874,23 +902,37 @@ LOGINCTL_LIVE_SEAT0 = (
     "awk '$3==\"live\" && $4==\"seat0\"{f=1} END{exit !f}'")
 
 
-def session_procs_alive(vm: VM, procs: list[str]) -> tuple[bool, str]:
-    missing: list[str] = []
-    for proc in procs:
-        # "~regex" = match the full command line. `pgrep -x` compares the
-        # 15-character process name, which cannot hold
-        # cinnamon-session-binary, the process the session really runs.
-        if proc.startswith("~"):
-            probe = (f"pgrep -f '{_self_match_proof(proc[1:])}' >/dev/null "
-                     "&& echo yes || echo no")
-        else:
-            probe = f"pgrep -x {proc} >/dev/null && echo yes || echo no"
-        rc, out = vm.run(probe, timeout=60)
-        if "yes" not in out:
-            missing.append(proc)
-    if missing:
-        return False, "missing: " + ", ".join(missing)
-    return True, f"all {len(procs)} session processes alive"
+def session_procs_alive(vm: VM, procs: list[str], wait: int = 180,
+                        poll_interval: int = 10) -> tuple[bool, str]:
+    """Session processes, polled until all are alive or `wait` expires.
+
+    A single sample is a race: xfdesktop is the LAST session
+    component to spawn (~64 s after session start under TCG, ~17 s
+    after the panel — retest-13 live XFCE run), so the old one-shot
+    check 1 s after "desktop paints" called it missing on a healthy
+    session (gui-test 47751828821). Poll every `poll_interval` until
+    every proc is alive. A wait of 0 keeps the old single-sample
+    behaviour (used by the tests)."""
+    deadline = time.monotonic() + wait
+    while True:
+        missing: list[str] = []
+        for proc in procs:
+            # "~regex" = match the full command line. `pgrep -x` compares the
+            # 15-character process name, which cannot hold
+            # cinnamon-session-binary, the process the session really runs.
+            if proc.startswith("~"):
+                probe = (f"pgrep -f '{_self_match_proof(proc[1:])}' "
+                         ">/dev/null && echo yes || echo no")
+            else:
+                probe = f"pgrep -x {proc} >/dev/null && echo yes || echo no"
+            rc, out = vm.run(probe, timeout=60)
+            if "yes" not in out:
+                missing.append(proc)
+        if not missing:
+            return True, f"all {len(procs)} session processes alive"
+        if time.monotonic() >= deadline:
+            return False, "missing: " + ", ".join(missing)
+        time.sleep(poll_interval)
 
 
 def _launch_app(vm: VM, env: str, cmd: str, proc: str, label: str,
@@ -994,7 +1036,15 @@ def _firefox_diagnostics(vm: VM) -> None:
     dump_probes(vm, [
         ("firefox version", "firefox --version 2>&1"),
         ("firefox processes",
-         "ps -o pid,stat,etimes,pcpu,pmem,args -C firefox 2>&1 | cut -c1-160"),
+         # The main process comm is `firefox-bin`, not `firefox`
+         # (retest-13 live runs) — `ps -C firefox` never matches, so
+         # the diagnostics section came back empty on all three X11
+         # jobs of run 47751828821. pgrep -f covers the content
+         # processes too; bracketed so the probe cannot match its own
+         # command line (see _self_match_proof).
+         "ps -o pid,stat,etimes,pcpu,pmem,args -C firefox-bin 2>&1 "
+         "| cut -c1-160; "
+         "pgrep -af '[f]irefox' 2>&1 | cut -c1-160"),
         ("memory", "free -m 2>&1"),
         ("kernel oom/segfault",
          "doas dmesg 2>&1 | grep -iE 'out of memory|killed process|segfault' | tail -8"),
@@ -1039,10 +1089,18 @@ def firefox_x11_check(vm: VM, flavor: str, wait: int = APP_WAIT,
     presents another frame (Ctrl+L / Ctrl+T: zero pixel change).
     So the check is two checks now:
       * "firefox opens a window" — a mapped Firefox toplevel exists
-        in the X tree (xprobe.py probe, polled up to `wait`).
+        in the X tree (xprobe.py probe, polled up to `wait`). The
+        probe walks the tree recursively: xfwm4/marco/muffin
+        reparent mapped windows into frames (depth 2), so a
+        root-children-only probe could never see them — run
+        47751828821 reported "no mapped Firefox toplevel" on all
+        three X11 flavors while the windows were mapped, painted and
+        frozen (retest-13 live runs, ISO 47746164748).
       * "firefox window responds to input" — the window's pixels
         change after Ctrl+T (xprobe.py hash before/after). A mapped
-        window whose hash does not change is frozen, not open.
+        window whose hash does not change is frozen, not open. This
+        step (PR #82) could never run on a reparenting WM before the
+        recursive probe — the probe found no window to focus.
     The screensaver is disabled around the check (it blanks the screen
     mid-test on MATE/Cinnamon; xset is absent, so the per-flavor
     gsettings key is used) and restored afterwards. XFCE is skipped:
