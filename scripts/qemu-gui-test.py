@@ -466,13 +466,23 @@ class VM:
     "detail"}).
     """
 
-    def __init__(self, iso: Path, out: Path, accel: str, mem: int,
-                 cpus: int) -> None:
-        self.iso = Path(iso)
+    def __init__(self, iso: Path | None, out: Path, accel: str, mem: int,
+                 cpus: int, disk: Path | None = None,
+                 boot: str = "d") -> None:
+        self.iso = Path(iso) if iso is not None else None
         self.out = Path(out)
         self.accel = accel
         self.mem = mem
         self.cpus = cpus
+        # Optional install disk (scripts/qemu-install-test.py): attached
+        # as virtio-blk (the same device the CLI installed-boot test
+        # uses — the manual Calamares test hit an unaligned-write
+        # rejection on the IDE `-hda` device model, QEMU 8.2.2).
+        # `boot` is "d" (CD first, live session with the disk attached)
+        # or "c" (disk first, no CD — the installed system). With no
+        # disk the command is exactly the old one.
+        self.disk = Path(disk) if disk is not None else None
+        self.boot = boot
         self.checks: list[dict] = []
         self._proc: subprocess.Popen | None = None
         self._qemu_logf = None
@@ -495,6 +505,37 @@ class VM:
         except OSError:
             return "tcg"
 
+    def _qemu_cmd(self) -> list[str]:
+        """The QEMU command line start() runs, factored out so the
+        install-test harness can unit-test the disk variants without
+        booting anything (tests/test-qemu-gui-test.py QemuCmdTests)."""
+        cpu = "host" if self.accel == "kvm" else "max"
+        cmd = [
+            "qemu-system-x86_64",
+            "-accel", self.accel, "-cpu", cpu,
+            "-m", str(self.mem), "-smp", str(self.cpus),
+        ]
+        if self.disk is not None:
+            # Boot index 2 when the ISO is also present (live session),
+            # 1 when the disk boots alone (installed system).
+            bootindex = "2" if self.iso is not None else "1"
+            cmd += [
+                "-drive", f"file={self.disk},if=none,id=install-disk,"
+                "format=qcow2",
+                "-device", "virtio-blk-pci,drive=install-disk,"
+                f"bootindex={bootindex}",
+            ]
+        if self.iso is not None:
+            cmd += ["-cdrom", str(self.iso)]
+        cmd += [
+            "-boot", self.boot,
+            "-display", "none", "-vga", "std",
+            "-serial", f"unix:{self.out / 'serial.sock'},server,nowait",
+            "-monitor", f"unix:{self.out / 'monitor.sock'},server,nowait",
+            "-nic", "none", "-no-reboot",
+        ]
+        return cmd
+
     def start(self) -> None:
         self.accel = self._resolve_accel()
         self.out.mkdir(parents=True, exist_ok=True)
@@ -503,17 +544,7 @@ class VM:
                 (self.out / name).unlink()
             except FileNotFoundError:
                 pass
-        cpu = "host" if self.accel == "kvm" else "max"
-        cmd = [
-            "qemu-system-x86_64",
-            "-accel", self.accel, "-cpu", cpu,
-            "-m", str(self.mem), "-smp", str(self.cpus),
-            "-cdrom", str(self.iso), "-boot", "d",
-            "-display", "none", "-vga", "std",
-            "-serial", f"unix:{self.out / 'serial.sock'},server,nowait",
-            "-monitor", f"unix:{self.out / 'monitor.sock'},server,nowait",
-            "-nic", "none", "-no-reboot",
-        ]
+        cmd = self._qemu_cmd()
         logf = open(self.out / "qemu-stdout.log", "wb")
         self._proc = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT)
         self._qemu_logf = logf

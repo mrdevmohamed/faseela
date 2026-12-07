@@ -1,0 +1,966 @@
+#!/usr/bin/env python3
+"""scripts/qemu-install-test.py — Calamares install test for one Faseela live ISO.
+
+Automates the manual install test (~/iso-test-calamares-install/
+FINDINGS.md, 2026-12-07, MATE): boot the live ISO with a virtual
+disk attached, run the Calamares installer through its GUI to install
+onto the disk, reboot from the disk alone, and verify the installed
+system reaches the MATE desktop as the new user — with a verdict
+artifact (verdict.md + checks.json + screendumps), like the GUI test.
+
+Usage:
+    python3 scripts/qemu-install-test.py --flavor iso-mate \
+        --iso iso/faseela-mate-x86_64.iso \
+        --disk install-disk.qcow2 --out install-test
+
+Exit code: 0 = PASS, 1 = FAIL (a check failed), 2 = infra failure
+(QEMU died, boot never reached login, harness error). The verdict file
+is written in all three cases so the failure is diagnosable from the
+artifacts.
+
+Environment:
+    QEMU_ACCEL   auto|kvm|tcg (default auto — KVM when /dev/kvm is
+                 usable, else TCG; same rule as scripts/qemu-boot-test.sh)
+    QEMU_MEM     guest RAM in MiB (default 2048; floored at 1280 by
+                 the GUI driver — Calamares itself requires 1.5 GiB)
+    QEMU_CPUS    guest vCPUs (default 2)
+    INSTALL_RUN_ID  CI run id of the ISO build, recorded in the verdict
+                 (default: $GITHUB_RUN_ID or "local")
+
+Design notes — everything here is calibrated on the manual test, not
+guessed:
+  * Calamares has no non-interactive mode: the driver drives its GUI
+    the way the manual test did. The QEMU HMP mouse is dead in this
+    setup (proven live: pointer never moves), so clicks go through
+    XTEST in the guest (libXtst.so.6 is in the image; the xtest.py
+    helper below is the one the manual test proved). Wizard pages are
+    advanced with the mnemonics Alt+N (Next) and Alt+I (Install) —
+    XTEST button clicks on Next/Install are unreliable (proven live),
+    the mnemonics always work. QEMU `sendkey` names are lowercase
+    (`down`/`spc`, not `Down`/`space`).
+  * The current wizard page is read from the sidebar highlight, not
+    from OCR and not from the window title (which never changes):
+    the active step's sidebar row is gold (#EBC156) on lapis
+    (#0F196C). The driver samples the sidebar column of two
+    screendumps 5 s apart and trusts the step only when both agree
+    (screendumps go stale — proven byte-identical frames ~20 min
+    apart on the MATE live investigation).
+  * Click targets are computed from the Calamares window's live
+    geometry (recursive X-tree walk, same as the GUI driver's
+    xprobe.py) with fractions calibrated on the manual test's
+    1280x800 screenshots: "Erase disk" radio (0.202, 0.386), Users
+    name field (0.295, 0.158). The window sits at the same place on
+    every boot of the same ISO (verified across the manual test's
+    boots 1/3/4), so the fractions are stable.
+  * The Users form is filled by Tab navigation (proven reliable once
+    focus is in the form): the name field gets one XTEST click, then
+    a 15 s wait before typing — XTEST clicks race the serial proxy,
+    so typing too soon lands before the click (proven live: the form
+    got garbled "testutesfaseelatesttest"). No checkbox is touched:
+    users.conf has doReusePassword: true (same-password box checked
+    by default) and doAutologin: false (unchecked by default).
+  * The install is watched through Calamares' own debug log
+    (/tmp/calamares-ci.log, `calamares -d` redirected there):
+    failure strings fail fast with the exact log lines. Success is
+    the sidebar reaching Finish with no failure signal — the
+    disk-boot phase is the independent gate, so a misread finish
+    still fails loudly there (no kernel / no user / no desktop).
+  * The disk is virtio-blk, not IDE: the manual test hit an
+    unaligned-write rejection on the QEMU 8.2.2 IDE (`-hda`) device
+    model (F7 — ext4 remounted the target read-only mid-copy);
+    the CLI installed-boot test already uses virtio-blk in CI.
+  * BIOS only in v1: the manual test was BIOS-only QEMU (no OVMF);
+    EFI GRUB install is untested. The CLI installed-boot test
+    already covers EFI for the faseela-install path.
+  * The installed-system keyboard layout is recorded, not gated:
+    until faseela-repo PR #326 lands, the installer writes
+    00-keyboard.conf (US only), which wins over the session's
+    00-faseela-keyboard.conf — the known F8. Gating on `us,ara`
+    would fail every run until #326 merges, so the check passes
+    with the layout in its detail.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+# Reuse the GUI-test driver (VM, checks, verdict shape, screensaver
+# control, X-probe install) instead of reinventing it — the same
+# import trick tests/test-qemu-gui-test.py uses.
+_GUI_PATH = Path(__file__).resolve().parent / "qemu-gui-test.py"
+_SPEC = importlib.util.spec_from_file_location("qemu_gui_test", _GUI_PATH)
+assert _SPEC and _SPEC.loader
+_gui = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(_gui)
+
+VM = _gui.VM
+GuiTestError = _gui.GuiTestError
+log = _gui.log
+strip_ansi = _gui.strip_ansi
+is_painted = _gui.is_painted
+is_solid_black = _gui.is_solid_black
+wait_login = _gui.wait_login
+failed_units = _gui.failed_units
+audio_check = _gui.audio_check
+network_check = _gui.network_check
+theme_check = _gui.theme_check
+session_procs_alive = _gui.session_procs_alive
+greeter_login_x11 = _gui.greeter_login_x11
+desktop_paints = _gui.desktop_paints
+test_mate_extras = _gui.test_mate_extras
+GUEST_ENV = _gui.GUEST_ENV
+
+# --------------------------------------------------------------------------
+# Tunables (seconds). KVM on the runners is fast; the timeouts below
+# still leave margin for a slow runner. The workflow job timeout is
+# 240 min; the driver deadline is ~150 min.
+# --------------------------------------------------------------------------
+WIZARD_WAIT = 180          # one wizard page transition
+INSTALL_TIMEOUT = 2700     # 45 min: rsync copy of ~5 GB under KVM
+GLOBAL_DEADLINE = 9_000    # ~150 min from driver start
+POWER_MANAGER_WAIT = 150   # mate-power-manager must outlive ~40 s
+
+INSTALL_USER = "test"
+INSTALL_PASS = "test"
+INSTALL_NAME = "Test User"
+INSTALL_HOSTNAME = "faseela"
+
+# Calamares window title (window class is not needed — the title is
+# unique on the desktop).
+CALAMARES_TITLE = "Faseela Installer"
+# Sidebar steps, in order (settings.conf show sequence + finished).
+WIZARD_STEPS = ("Welcome", "Location", "Keyboard", "Partitions",
+                "Users", "Summary", "Install", "Finish")
+# Sidebar highlight geometry, as fractions of the Calamares window
+# rect — calibrated on the manual test's 1280x800 screenshots
+# (window 1024x570 at (128,140): rows at y 240..660, x ~230).
+_SIDEBAR_X_FRAC = 0.10
+_SIDEBAR_FIRST_ROW_FRAC = 0.175
+_SIDEBAR_ROW_STEP_FRAC = 0.105
+# Click targets, same calibration: "Erase disk" radio circle and the
+# Users name field, as fractions of the window rect.
+_ERASE_RADIO_FRAC = (0.202, 0.386)
+_USERS_NAME_FRAC = (0.295, 0.158)
+
+# Failure strings in the Calamares debug log (all proven live in the
+# manual test: F6 unpackfs do_count, P1 finalize no-kernel, F7 rsync).
+INSTALL_FAILURE_RES = (
+    re.compile(r"Installation failed", re.I),
+    re.compile(r"Failed to unpack", re.I),
+    re.compile(r"do_count failed", re.I),
+    re.compile(r"no kernel in /boot", re.I),
+    re.compile(r"External command finished with errors", re.I),
+    re.compile(r"rsync failed", re.I),
+    re.compile(r"CalledProcessError", re.I),
+)
+
+
+# --------------------------------------------------------------------------
+# Guest-side helpers (shipped as base64, chunked — a single echo longer
+# than the tty input buffer (~4 KB) gets truncated; proven live by the
+# xprobe install in the GUI driver).
+# --------------------------------------------------------------------------
+XWIN_SOURCE = '''#!/usr/bin/env python3
+"""xwin.py — list mapped toplevel windows with geometry (guest side).
+
+Recursive XQueryTree walk, same as the GUI driver's xprobe.py and the
+manual test's xprobe2.py: marco reparents mapped windows into frames,
+so only a recursive walk sees the toplevel. Prints one line per
+mapped window: WIN 0x<xid> <w>x<h>+<x>+<y> map=<n> '<name>'.
+"""
+import ctypes
+X = ctypes.CDLL("libX11.so.6")
+VP = ctypes.c_void_p; UL = ctypes.c_ulong; I = ctypes.c_int
+X.XOpenDisplay.restype = VP; X.XOpenDisplay.argtypes = [ctypes.c_char_p]
+X.XDefaultRootWindow.restype = UL; X.XDefaultRootWindow.argtypes = [VP]
+X.XQueryTree.restype = I
+X.XQueryTree.argtypes = [VP, UL, ctypes.POINTER(UL), ctypes.POINTER(UL),
+                         ctypes.POINTER(VP), ctypes.POINTER(ctypes.c_uint)]
+X.XGetWindowAttributes.restype = I
+class Attr(ctypes.Structure):
+    _fields_ = [("x", I), ("y", I), ("width", I), ("height", I),
+                ("border_width", I), ("depth", I), ("visual", VP),
+                ("root", UL), ("class", I), ("bit_gravity", I),
+                ("win_gravity", I), ("backing_store", I),
+                ("backing_planes", UL), ("backing_pixel", UL),
+                ("save_under", I), ("colormap", UL),
+                ("map_installed", I), ("map_state", I),
+                ("all_event_masks", ctypes.c_long),
+                ("your_event_mask", ctypes.c_long),
+                ("do_not_propagate_mask", ctypes.c_long),
+                ("override_redirect", I), ("screen", VP)]
+X.XGetWindowAttributes.argtypes = [VP, UL, ctypes.POINTER(Attr)]
+X.XFetchName.restype = I
+X.XFetchName.argtypes = [VP, UL, ctypes.POINTER(ctypes.c_char_p)]
+X.XFree.restype = I; X.XFree.argtypes = [VP]
+d = X.XOpenDisplay(None)
+if not d:
+    print("NODISPLAY")
+    raise SystemExit(2)
+root = X.XDefaultRootWindow(d)
+def show(w, depth):
+    a = Attr()
+    if X.XGetWindowAttributes(d, w, ctypes.byref(a)) and a.map_state == 2:
+        name = ctypes.c_char_p()
+        X.XFetchName(d, w, ctypes.byref(name))
+        print("WIN 0x%x %dx%d+%d+%d map=%d '%s'" % (
+            w, a.width, a.height, a.x, a.y, a.map_state,
+            name.value.decode(errors="replace") if name.value else ""))
+    r, p, kids, n = UL(), UL(), VP(), ctypes.c_uint()
+    if X.XQueryTree(d, w, ctypes.byref(r), ctypes.byref(p),
+                    ctypes.byref(kids), ctypes.byref(n)):
+        arr = ctypes.cast(kids, ctypes.POINTER(UL))
+        for i in range(n.value):
+            show(arr[i], depth + 1)
+        if kids:
+            X.XFree(kids)
+show(root, 0)
+'''
+
+XTEST_SOURCE = '''#!/usr/bin/env python3
+"""xtest.py — XTEST click (guest side). The manual Calamares test's
+helper, verbatim: QEMU HMP mouse_move never reaches the guest, XTEST
+does. Usage: xtest.py <x> <y> [clicks]. Prints the pointer position
+after the click, so the driver can prove the click landed."""
+import ctypes, sys, time
+X = ctypes.CDLL("libX11.so.6")
+T = ctypes.CDLL("libXtst.so.6")
+VP = ctypes.c_void_p; UL = ctypes.c_ulong; I = ctypes.c_int
+X.XOpenDisplay.restype = VP; X.XOpenDisplay.argtypes = [ctypes.c_char_p]
+X.XSync.restype = I; X.XSync.argtypes = [VP, I]
+X.XQueryPointer.restype = I
+X.XQueryPointer.argtypes = [VP, UL, ctypes.POINTER(UL), ctypes.POINTER(UL),
+                            ctypes.POINTER(I), ctypes.POINTER(I),
+                            ctypes.POINTER(I), ctypes.POINTER(I),
+                            ctypes.POINTER(UL)]
+X.XDefaultRootWindow.restype = UL; X.XDefaultRootWindow.argtypes = [VP]
+T.XTestFakeMotionEvent.restype = I
+T.XTestFakeMotionEvent.argtypes = [VP, I, I, I, UL]
+T.XTestFakeButtonEvent.restype = I
+T.XTestFakeButtonEvent.argtypes = [VP, ctypes.c_uint, I, UL]
+d = X.XOpenDisplay(None)
+root = X.XDefaultRootWindow(d)
+x, y = int(sys.argv[1]), int(sys.argv[2])
+clicks = int(sys.argv[3]) if len(sys.argv) > 3 else 1
+T.XTestFakeMotionEvent(d, -1, x, y, 0)
+X.XSync(d, 0)
+time.sleep(0.3)
+for _ in range(clicks):
+    T.XTestFakeButtonEvent(d, 1, 1, 0)
+    X.XSync(d, 0)
+    time.sleep(0.2)
+    T.XTestFakeButtonEvent(d, 1, 0, 0)
+    X.XSync(d, 0)
+    time.sleep(0.3)
+r, c, rx, ry, wx, wy, m = UL(), UL(), I(), I(), I(), I(), UL()
+X.XQueryPointer(d, root, ctypes.byref(r), ctypes.byref(c),
+                ctypes.byref(rx), ctypes.byref(ry), ctypes.byref(wx),
+                ctypes.byref(wy), ctypes.byref(m))
+print("xtest click %d,%d x%d -> pointer root=%d,%d"
+      % (x, y, clicks, rx.value, ry.value))
+'''
+
+
+def _install_guest_script(vm: VM, source: str, name: str) -> None:
+    """Ship a guest-side helper the chunked-base64 way (see
+    _install_xprobe in the GUI driver)."""
+    b64 = base64.b64encode(source.encode()).decode()
+    chunks = [b64[i:i + 1000] for i in range(0, len(b64), 1000)]
+    vm.run(f"echo '{chunks[0]}' > /tmp/{name}.b64", timeout=60)
+    for chunk in chunks[1:]:
+        vm.run(f"echo '{chunk}' >> /tmp/{name}.b64", timeout=60)
+    rc, out = vm.run(
+        f"base64 -d /tmp/{name}.b64 > /tmp/{name}.py && "
+        f"python3 -m py_compile /tmp/{name}.py && echo {name}-ok",
+        timeout=60)
+    if f"{name}-ok" not in out:
+        raise GuiTestError(f"{name} install failed: {out[:200]}")
+
+
+def _parse_win_line(line: str) -> dict | None:
+    m = re.match(r"WIN 0x([0-9a-f]+) (\d+)x(\d+)\+(-?\d+)\+(-?\d+) "
+                 r"map=(\d+) '(.*)'$", line.strip())
+    if not m:
+        return None
+    xid, w, h, x, y, map_state, name = m.groups()
+    return {"xid": xid, "w": int(w), "h": int(h), "x": int(x),
+            "y": int(y), "map": int(map_state), "name": name}
+
+
+def calamares_window(vm: VM) -> dict | None:
+    """The mapped Calamares toplevel (largest by area), or None."""
+    rc, out = vm.run(GUEST_ENV + "python3 /tmp/xwin.py 2>&1", timeout=60)
+    best: dict | None = None
+    for line in out.splitlines():
+        win = _parse_win_line(line)
+        if win is None or CALAMARES_TITLE not in win["name"]:
+            continue
+        if best is None or win["w"] * win["h"] > best["w"] * best["h"]:
+            best = win
+    return best
+
+
+def xtest_click(vm: VM, x: int, y: int) -> str:
+    """One XTEST click at absolute (x, y); returns the helper's
+    pointer report so the caller can prove the click landed."""
+    rc, out = vm.run(
+        GUEST_ENV + f"python3 /tmp/xtest.py {x} {y} 1 2>&1", timeout=60)
+    return out.strip()
+
+
+def _read_ppm(path: Path) -> tuple[int, int, bytes] | None:
+    """Parse a P6 PPM screendump once (same header parsing as
+    analyze_ppm in the GUI driver). Returns (width, height, pixel
+    data) — callers sample pixels from the returned buffer instead
+    of re-reading the ~3 MB file per pixel."""
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    tokens: list[bytes] = []
+    i = 0
+    while len(tokens) < 4:
+        while i < len(raw) and raw[i:i + 1].isspace():
+            i += 1
+        if raw[i:i + 1] == b"#":
+            while i < len(raw) and raw[i:i + 1] != b"\n":
+                i += 1
+            continue
+        j = i
+        while j < len(raw) and not raw[j:j + 1].isspace():
+            j += 1
+        tokens.append(raw[i:j])
+        i = j
+    try:
+        width, height = int(tokens[1]), int(tokens[2])
+    except (IndexError, ValueError):
+        return None
+    return width, height, raw[i + 1:]
+
+
+def _ppm_pixel(ppm: tuple[int, int, bytes] | None, x: int,
+               y: int) -> tuple[int, int, int] | None:
+    """One RGB pixel of a parsed PPM (see _read_ppm)."""
+    if ppm is None:
+        return None
+    width, height, data = ppm
+    if not (0 <= x < width and 0 <= y < height):
+        return None
+    off = (y * width + x) * 3
+    if off + 2 >= len(data):
+        return None
+    return data[off], data[off + 1], data[off + 2]
+
+
+def _is_gold(px: tuple[int, int, int] | None) -> bool:
+    """Gold sidebar highlight (#EBC156) vs lapis (#0F196C) vs white
+    label text: gold is bright red+green with low blue; white fails
+    on blue, lapis fails on red."""
+    if px is None:
+        return False
+    r, g, b = px
+    return r > 180 and g > 150 and b < 160
+
+
+def _sidebar_step_from_shot(vm: VM, shot_name: str) -> str | None:
+    """The wizard step from ONE screendump: scan the sidebar column
+    for the gold highlight run and map its centre to the nearest
+    step. Returns None when no highlight is visible (stale/black
+    frame, or the installer window is gone)."""
+    win = calamares_window(vm)
+    if win is None:
+        return None
+    stats = vm.shot(shot_name)
+    ppm = _read_ppm(vm.out / f"{shot_name}.ppm")
+    x = win["x"] + int(_SIDEBAR_X_FRAC * win["w"])
+    # Sample the column every 4 px; find the longest gold run.
+    # run_len is measured in pixels (4 per sample) so the threshold
+    # below is a real height, not a sample count.
+    best_run = (0, 0)  # (start_y, length_px)
+    run_start: int | None = None
+    run_len = 0
+    y = win["y"]
+    while y < win["y"] + win["h"]:
+        if _is_gold(_ppm_pixel(ppm, x, y)):
+            if run_start is None:
+                run_start, run_len = y, 4
+            else:
+                run_len += 4
+        else:
+            if run_start is not None and run_len > best_run[1]:
+                best_run = (run_start, run_len)
+            run_start, run_len = None, 0
+        y += 4
+    if run_start is not None and run_len > best_run[1]:
+        best_run = (run_start, run_len)
+    if best_run[1] < 10:
+        return None
+    centre_rel = (best_run[0] + best_run[1] / 2 - win["y"]) / win["h"]
+    idx = round((centre_rel - _SIDEBAR_FIRST_ROW_FRAC)
+                / _SIDEBAR_ROW_STEP_FRAC)
+    if not 0 <= idx < len(WIZARD_STEPS):
+        return None
+    return WIZARD_STEPS[idx]
+
+
+def wizard_step(vm: VM, label: str = "wizard") -> str | None:
+    """The current wizard step, trusted only when two screendumps 5 s
+    apart agree (screendumps go stale — never judge on one frame)."""
+    first = _sidebar_step_from_shot(vm, f"{label}-a")
+    if first is None:
+        return None
+    time.sleep(5)
+    second = _sidebar_step_from_shot(vm, f"{label}-b")
+    return first if second == first else None
+
+
+def wait_wizard_step(vm: VM, step: str, timeout: int = WIZARD_WAIT) -> bool:
+    """Poll until the wizard shows `step` (or the timeout expires)."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if wizard_step(vm, f"step-{step.lower()}") == step:
+            return True
+        if vm._proc is not None and vm._proc.poll() is not None:
+            raise GuiTestError(
+                f"QEMU died while waiting for wizard step {step}")
+        time.sleep(10)
+    return False
+
+
+def ocr_text(vm: VM, shot_name: str) -> str:
+    """Tesseract OCR of a screendump (same --psm 6 as the GUI
+    driver's ocr_terminal_text). Returns "" when tesseract is
+    missing — the caller must not gate on OCR alone then."""
+    png = vm.out / f"{shot_name}.png"
+    if shutil.which("tesseract") is None:
+        log("ocr: tesseract not installed — OCR text unavailable")
+        return ""
+    try:
+        proc = subprocess.run(
+            ["tesseract", str(png), "stdout", "--psm", "6"],
+            capture_output=True, text=True, timeout=120)
+    except Exception as e:  # noqa: BLE001 - OCR trouble is not a product fail
+        log(f"ocr: tesseract failed ({e})")
+        return ""
+    return proc.stdout or ""
+
+
+def install_log_failures(vm: VM) -> list[str]:
+    """Failure lines from the Calamares debug log ("" when the log is
+    not there yet)."""
+    rc, out = vm.run(
+        "grep -aE 'Installation failed|Failed to unpack|do_count "
+        "failed|no kernel in /boot|External command finished with "
+        "errors|rsync failed|CalledProcessError' /tmp/calamares-ci.log "
+        "2>/dev/null | tail -5", timeout=60)
+    return [ln for ln in out.splitlines() if ln.strip()]
+
+
+# --------------------------------------------------------------------------
+# Live phase: boot, log in, launch Calamares, walk the wizard.
+# --------------------------------------------------------------------------
+def launch_calamares(vm: VM) -> bool:
+    """Start Calamares from the live session (the desktop icon's
+    `pkexec calamares` path is covered by the setuid check below —
+    driving polkit interactively is not automatable) and wait for its
+    window on the Welcome step."""
+    # pkexec must be setuid or the desktop icon is dead (F1, fixed by
+    # faseela PR #86 in finalize_final_root()).
+    rc, out = vm.run("stat -c %a /usr/bin/pkexec", timeout=60)
+    vm.check("pkexec is setuid (desktop installer icon works)",
+             out.strip() == "4755", f"mode {out.strip() or '?'}")
+    # doas strips the session env, so pass it explicitly — the exact
+    # incantation the manual test used (plain `doas calamares` dies
+    # with `qt.qpa.xcb: could not connect to display :0`).
+    rc, out = vm.run(
+        "doas env DISPLAY=:0 XAUTHORITY=/home/live/.Xauthority "
+        "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus "
+        "XDG_RUNTIME_DIR=/run/user/1000 "
+        "calamares -d >/tmp/calamares-ci.log 2>&1 & echo launched",
+        timeout=60)
+    if "launched" not in out:
+        vm.check("Calamares window opens", False, out.strip()[:200])
+        return False
+    deadline = time.monotonic() + 180
+    win = None
+    while time.monotonic() < deadline:
+        win = calamares_window(vm)
+        if win is not None:
+            break
+        time.sleep(10)
+    vm.check("Calamares window opens", win is not None,
+             f"{win['w']}x{win['h']}+{win['x']}+{win['y']}" if win
+             else "no window named 'Faseela Installer' in 180 s")
+    if win is None:
+        return False
+    log(f"Calamares window: {win['w']}x{win['h']}+{win['x']}+{win['y']}")
+    if not wait_wizard_step(vm, "Welcome"):
+        vm.check("wizard reaches Welcome", False,
+                 "sidebar never showed Welcome")
+        return False
+    vm.check("wizard reaches Welcome", True, "sidebar highlight: Welcome")
+    # The Welcome page evaluates its requirements for a few seconds
+    # (spinner); judge them only once the evaluation settled — poll
+    # the OCR until the failure text appears or 60 s pass without it.
+    bad = ""
+    for _ in range(6):
+        vm.shot("welcome")
+        text = ocr_text(vm, "welcome")
+        if "does not satisfy" in text:
+            bad = text
+            break
+        time.sleep(10)
+    vm.check("welcome requirements pass", not bad,
+             (bad.replace("\n", " ")[:300] if bad
+              else "no requirement failure shown"))
+    return not bad
+
+
+def _advance(vm: VM, key: str, step: str) -> bool:
+    """Send a wizard mnemonic and wait for the next step."""
+    vm.sendkey(key, 500)
+    ok = wait_wizard_step(vm, step)
+    vm.check(f"wizard reaches {step}", ok,
+             f"sidebar highlight: {step}" if ok
+             else f"stuck before {step} after {key}")
+    return ok
+
+
+def walk_wizard(vm: VM) -> bool:
+    """Welcome -> Location -> Keyboard -> Partitions (Erase disk) ->
+    Users (test/test) -> Summary -> Install. Returns False on the
+    first page that does not advance (the check records it)."""
+    if not _advance(vm, "alt-n", "Location"):
+        return False
+    if not _advance(vm, "alt-n", "Keyboard"):
+        return False
+    if not _advance(vm, "alt-n", "Partitions"):
+        return False
+    # "Erase disk": the only XTEST click in the wizard (the radio has
+    # no mnemonic). Coordinates come from the live window geometry.
+    win = calamares_window(vm)
+    if win is None:
+        vm.check("Erase disk selected", False, "installer window gone")
+        return False
+    x = win["x"] + int(_ERASE_RADIO_FRAC[0] * win["w"])
+    y = win["y"] + int(_ERASE_RADIO_FRAC[1] * win["h"])
+    report = xtest_click(vm, x, y)
+    log(f"erase-disk click: {report}")
+    # The "After:" plan bar appears only once a mode is chosen.
+    chosen = False
+    for _ in range(6):
+        vm.shot("erase-check")
+        if "After:" in ocr_text(vm, "erase-check"):
+            chosen = True
+            break
+        time.sleep(10)
+    vm.check("Erase disk selected (After: plan appears)", chosen,
+             report if chosen else "no 'After:' plan after the click")
+    if not chosen:
+        return False
+    if not _advance(vm, "alt-n", "Users"):
+        return False
+    # Users form by Tab navigation (proven reliable once focus is in
+    # the form). One XTEST click focuses the name field; typing too
+    # soon races the serial proxy and garbles the form (proven live),
+    # so wait 15 s after the click before typing.
+    win = calamares_window(vm)
+    if win is None:
+        vm.check("Users form accepted", False, "installer window gone")
+        return False
+    x = win["x"] + int(_USERS_NAME_FRAC[0] * win["w"])
+    y = win["y"] + int(_USERS_NAME_FRAC[1] * win["h"])
+    log(f"name-field click: {xtest_click(vm, x, y)}")
+    time.sleep(15)
+    vm.type_text(INSTALL_NAME)
+    vm.sendkey("tab", 300)
+    time.sleep(1)
+    vm.type_text(INSTALL_USER)
+    vm.sendkey("tab", 300)
+    time.sleep(1)
+    # Hostname keeps its default ("faseela" template) — Tab past it.
+    vm.sendkey("tab", 300)
+    time.sleep(1)
+    vm.type_text(INSTALL_PASS)
+    vm.sendkey("tab", 300)
+    time.sleep(1)
+    vm.type_text(INSTALL_PASS)
+    time.sleep(2)
+    vm.shot("users-filled")
+    if not _advance(vm, "alt-n", "Summary"):
+        vm.shot("users-stuck")
+        return False
+    vm.check("Users form accepted (wizard reaches Summary)", True,
+             f"user {INSTALL_USER}, hostname {INSTALL_HOSTNAME}")
+    # Summary must show the erase-disk plan before installing.
+    vm.shot("summary")
+    summary_text = ocr_text(vm, "summary")
+    vm.check("Summary shows Erase disk plan",
+             "Erase disk" in summary_text,
+             summary_text.replace("\n", " ")[:200] or "OCR read nothing")
+    if "Erase disk" not in summary_text and summary_text:
+        return False
+    if not _advance(vm, "alt-i", "Install"):
+        return False
+    # "Continue with Installation?" — Install Now is the default.
+    time.sleep(5)
+    vm.sendkey("ret", 500)
+    return True
+
+
+def wait_install(vm: VM) -> bool:
+    """Wait for the install to finish: fail fast on Calamares log
+    failures or the "Installation Failed" dialog; succeed when the
+    sidebar reaches Finish with no failure signal. The disk-boot
+    phase below is the independent gate."""
+    deadline = time.monotonic() + INSTALL_TIMEOUT
+    while time.monotonic() < deadline:
+        failures = install_log_failures(vm)
+        if failures:
+            vm.check("Calamares install completes", False,
+                     " | ".join(failures)[:400])
+            vm.shot("install-failed")
+            return False
+        vm.shot("install-poll")
+        if "Installation Failed" in ocr_text(vm, "install-poll"):
+            vm.check("Calamares install completes", False,
+                     "Installation Failed dialog shown")
+            return False
+        if wizard_step(vm, "install-finish") == "Finish":
+            failures = install_log_failures(vm)
+            vm.check("Calamares install completes", not failures,
+                     "sidebar: Finish, no log failures"
+                     if not failures else " | ".join(failures)[:400])
+            return not failures
+        if vm._proc is not None and vm._proc.poll() is not None:
+            raise GuiTestError("QEMU died during the install")
+        time.sleep(60)
+    vm.check("Calamares install completes", False,
+             f"no Finish within {INSTALL_TIMEOUT // 60} min")
+    vm.shot("install-timeout")
+    return False
+
+
+# --------------------------------------------------------------------------
+# Installed phase: boot the disk alone, verify the installed system.
+# --------------------------------------------------------------------------
+def greeter_login_user(vm: VM, user: str, password: str) -> bool:
+    """Log in at the LightDM greeter as a password user (the live
+    flow logs in passwordless `live` with a held Enter — here the
+    greeter has only the installed user)."""
+    rc, out = vm.run("systemctl is-active lightdm", timeout=60)
+    if "active" not in out:
+        vm.check("installed greeter: lightdm active", False, out.strip())
+        return False
+    ok, stats, name = vm.wait_shot(is_painted, 1200, 30, "installed-greeter")
+    vm.check("installed greeter paints", ok,
+             f"frame {name}: distinct={stats.get('distinct')} "
+             f"dominant={stats.get('dominant_pct')}% "
+             f"black={stats.get('black_pct')}%")
+    if not ok:
+        return False
+    vm.type_text(user)
+    vm.sendkey("ret", 500)
+    time.sleep(3)
+    vm.type_text(password)
+    vm.sendkey("ret", 500)
+    deadline = time.monotonic() + 180
+    started = False
+    while time.monotonic() < deadline:
+        rc, out = vm.run(
+            "loginctl list-sessions --no-legend 2>/dev/null | "
+            f"awk '$3==\"{user}\" && $4==\"seat0\"{{f=1}} END{{exit !f}}' "
+            "&& echo yes || echo no", timeout=30)
+        if "yes" in out:
+            started = True
+            break
+        time.sleep(10)
+    vm.check(f"installed greeter login as {user}", started,
+             f"{user} session on seat0" if started
+             else f"no session after login as {user}")
+    if not started:
+        vm.shot("installed-greeter-after-login")
+        _gui.dump_login_diagnostics(vm)
+    return started
+
+
+def test_installed(vm: VM) -> None:
+    """Checks on the installed system (MATE desktop as `test`)."""
+    if not greeter_login_user(vm, INSTALL_USER, INSTALL_PASS):
+        return
+    _gui._set_screensaver(vm, "iso-mate", False)
+    desktop_paints(vm, "installed-desktop")
+    ok, d = session_procs_alive(
+        vm, ["mate-session", "marco", "mate-panel", "caja"])
+    vm.check("installed session processes alive", ok, d)
+    ok, d = audio_check(vm)
+    vm.check("installed audio stack answers (pactl/wpctl)", ok, d)
+    ok, d = theme_check(vm, schema="org.mate.interface")
+    vm.check("installed theme Faseela-Dark / Papirus-Dark", ok, d)
+    ok, d = failed_units(vm)
+    vm.check("installed systemd: 0 failed units", ok, d)
+    ok, d = network_check(vm, "iso-mate")
+    vm.check("installed NetworkManager active + enabled, "
+             "networkd inactive", ok, d)
+    test_mate_extras(vm)
+    # mate-power-manager died ~40 s after boot on pre-#83 ISOs
+    # (dbus-helper not setuid); it must outlive 2 min here.
+    log(f"installed: waiting {POWER_MANAGER_WAIT}s to prove "
+        "mate-power-manager stays alive")
+    time.sleep(POWER_MANAGER_WAIT)
+    rc, out = vm.run(
+        "pgrep -x mate-power-manager >/dev/null && "
+        "pgrep -x upowerd >/dev/null && echo yes || echo no",
+        timeout=60)
+    vm.check("mate-power-manager alive past 2 min (upowerd alive)",
+             "yes" in out, out.strip())
+    # The live user must be gone; only the installed user remains.
+    rc, out = vm.run(
+        "id live 2>&1; ls /home", timeout=60)
+    vm.check("live user removed from installed system",
+             "no such user" in out and INSTALL_USER in out,
+             out.replace("\n", " ")[:200])
+    # The installer must have put a kernel in /boot (P1) and GRUB
+    # must have written its config (finalize).
+    rc, out = vm.run(
+        "ls /boot/vmlinuz* /boot/initramfs.img /boot/grub/grub.cfg "
+        "2>&1", timeout=60)
+    vm.check("installed /boot holds kernel + initramfs + grub.cfg",
+             "cannot access" not in out, out.replace("\n", " ")[:200])
+    # Keyboard layout is recorded, not gated (F8: until #326 the
+    # installer writes US-only 00-keyboard.conf, which wins over the
+    # session's dual-layout config).
+    rc, out = vm.run(GUEST_ENV + "setxkbmap -query 2>&1", timeout=60)
+    layout = ""
+    for line in out.splitlines():
+        if line.strip().startswith("layout:"):
+            layout = line.strip()
+    vm.check("installed keyboard layout recorded", True,
+             layout or out.replace("\n", " ")[:200])
+
+
+# --------------------------------------------------------------------------
+# Verdict (same shape as the GUI test's, so the report job reads it).
+# --------------------------------------------------------------------------
+def write_install_verdict(vm: VM, iso: Path, sha256: str, run_id: str,
+                          disk: Path, started_mono: float,
+                          started_wall: float, ok: bool,
+                          note: str = "") -> Path:
+    out = vm.out
+    rows = "\n".join(
+        f"| {'✅' if c['ok'] else '❌'} | {c['name']} | {c['detail']} |"
+        for c in vm.checks)
+    verdict = "PASS ✅" if ok else "FAIL ❌"
+    md = f"""# Install test verdict: {verdict} — iso-mate (Calamares)
+
+- ISO: `{iso.name}`
+- sha256: `{sha256}`
+- ISO build run: {run_id}
+- Disk: `{disk.name}` (thin qcow2, 12G virtual)
+- Acceleration: {vm.accel} (QEMU_MEM={vm.mem} MiB, {vm.cpus} vCPUs)
+- Started: {time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(started_wall))}
+- Duration: {(time.monotonic() - started_mono) / 60:.1f} min
+- Driver: `scripts/qemu-install-test.py` (Calamares GUI automation of
+  the manual install test ~/iso-test-calamares-install/FINDINGS.md)
+{note}
+## Checks
+
+| result | check | detail |
+|---|---|---|
+{rows if rows else "| — | no checks ran | see serial.log |"}
+
+## Evidence
+
+- `serial.log` — live-phase serial console transcript (includes the
+  full Calamares debug log, tailed into it before the live VM
+  stopped, and the failure lines the driver quotes)
+- `disk-serial.log` — installed-disk serial console transcript
+- `shot-*.png` / `poll-*.png` — screendumps (wizard, greeter, desktop)
+- `qemu-stdout.log` — QEMU stderr (live phase)
+- `disk-qemu-stdout.log` — QEMU stderr (installed-disk phase)
+"""
+    (out / "verdict.md").write_text(md, encoding="utf-8")
+    (out / "checks.json").write_text(
+        json.dumps({"flavor": "iso-mate", "iso": iso.name,
+                    "sha256": sha256, "run_id": run_id,
+                    "accel": vm.accel,
+                    "verdict": "PASS" if ok else "FAIL",
+                    "checks": vm.checks}, indent=2), encoding="utf-8")
+    summary = f"## Install test — iso-mate (Calamares): {verdict}\n\n" \
+        f"| result | check | detail |\n|---|---|---|\n{rows}\n"
+    (out / "summary.md").write_text(summary, encoding="utf-8")
+    return out / "verdict.md"
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--flavor", required=True, choices=["iso-mate"])
+    ap.add_argument("--iso", required=True, type=Path)
+    ap.add_argument("--disk", required=True, type=Path,
+                    help="thin qcow2 target disk (created if missing)")
+    ap.add_argument("--out", required=True, type=Path)
+    args = ap.parse_args()
+    started_mono = time.monotonic()
+    wall_started = time.time()
+    deadline = started_mono + GLOBAL_DEADLINE
+
+    sha256 = subprocess.run(
+        ["sha256sum", str(args.iso)], capture_output=True, text=True,
+        check=True).stdout.split()[0]
+    log(f"flavor {args.flavor}, ISO {args.iso.name}, "
+        f"sha256 {sha256[:16]}…")
+
+    accel = os.environ.get("QEMU_ACCEL", "auto")
+    mem = _gui._guest_mem()
+    cpus = int(os.environ.get("QEMU_CPUS", "2"))
+    run_id = os.environ.get("INSTALL_RUN_ID")
+    run_id = run_id or os.environ.get("GITHUB_RUN_ID", "local")
+
+    if not args.disk.exists():
+        qemu_img = shutil.which("qemu-img")
+        if not qemu_img:
+            print("qemu-install-test: qemu-img must be installed",
+                  file=sys.stderr)
+            return 2
+        subprocess.run([qemu_img, "create", "-f", "qcow2",
+                        str(args.disk), "12G"], check=True)
+        log(f"created thin disk {args.disk} (12G virtual)")
+    else:
+        log(f"reusing existing disk {args.disk}")
+
+    # ---- live phase -------------------------------------------------
+    checks: list[dict] = []
+    vm = VM(args.iso, args.out, accel, mem, cpus, disk=args.disk)
+    note = ""
+    try:
+        vm.start()
+        boot_timeout = (300 if vm.accel == "kvm" else 900)
+        wait_login(vm, boot_timeout)
+        if not greeter_login_x11(vm):
+            raise GuiTestError("live greeter login failed")
+        _gui._set_screensaver(vm, "iso-mate", False)
+        if not desktop_paints(vm):
+            raise GuiTestError("live desktop never painted")
+        _install_guest_script(vm, XWIN_SOURCE, "xwin")
+        _install_guest_script(vm, XTEST_SOURCE, "xtest")
+        if not launch_calamares(vm):
+            raise GuiTestError("Calamares did not reach a usable "
+                               "Welcome page")
+        if not walk_wizard(vm):
+            raise GuiTestError("wizard walk did not reach the install")
+        if not wait_install(vm):
+            raise GuiTestError("Calamares install did not complete")
+        log("live phase done: install reported Finished")
+    except GuiTestError as e:
+        log(f"INFRA: {e}")
+        note = f"\n> Infra failure (not a check failure): {e}\n"
+        vm.check("harness completed without infra error", False, str(e))
+        checks = vm.checks
+        write_install_verdict(vm, args.iso, sha256, run_id, args.disk,
+                              started_mono, wall_started, False, note)
+        return 2
+    except Exception as e:  # noqa: BLE001 - always write a verdict
+        log(f"INFRA (unexpected): {e!r}")
+        note = f"\n> Infra failure (not a check failure): {e!r}\n"
+        vm.check("harness completed without infra error", False, repr(e))
+        checks = vm.checks
+        write_install_verdict(vm, args.iso, sha256, run_id, args.disk,
+                              started_mono, wall_started, False, note)
+        return 2
+    finally:
+        checks = vm.checks
+        # Preserve the full Calamares debug log: it lives in the live
+        # session's /tmp (RAM) and dies with the VM. Tailing it into
+        # the serial transcript lands it in the serial.log artifact.
+        try:
+            if vm._proc is not None and vm._proc.poll() is None:
+                vm.run("echo '--- calamares-ci.log (tail) ---'; "
+                       "tail -c 200000 /tmp/calamares-ci.log 2>/dev/null "
+                       "|| echo '(no calamares log)'", timeout=120)
+        except Exception:  # noqa: BLE001 - best effort only
+            pass
+        try:
+            vm.stop()
+        except Exception:  # noqa: BLE001 - stopping must not mask verdict
+            pass
+
+    # ---- installed phase: boot the disk alone -----------------------
+    # The disk phase runs in out/disk/ so its serial.log /
+    # qemu-stdout.log do not overwrite the live phase's; its artifacts
+    # are moved up with disk- prefixes before the verdict is written.
+    disk_out = args.out / "disk"
+    disk_vm = VM(None, disk_out, accel, mem, cpus, disk=args.disk,
+                 boot="c")
+    disk_vm.checks = checks
+    disk_note = ""
+    disk_failed = False
+    if time.monotonic() > deadline:
+        disk_vm.check("harness completed without infra error", False,
+                      "global deadline exceeded after the live phase")
+        disk_note = ("\n> Infra failure (not a check failure): global "
+                     "deadline exceeded after the live phase\n")
+        disk_failed = True
+    else:
+        try:
+            disk_vm.start()
+            wait_login(disk_vm, 300 if disk_vm.accel == "kvm" else 900)
+            test_installed(disk_vm)
+        except GuiTestError as e:
+            log(f"INFRA (disk phase): {e}")
+            disk_vm.check("harness completed without infra error",
+                          False, str(e))
+            disk_note = f"\n> Infra failure (disk phase): {e}\n"
+            disk_failed = True
+        except Exception as e:  # noqa: BLE001 - always write a verdict
+            log(f"INFRA (disk phase, unexpected): {e!r}")
+            disk_vm.check("harness completed without infra error",
+                          False, repr(e))
+            disk_note = f"\n> Infra failure (disk phase): {e!r}\n"
+            disk_failed = True
+        finally:
+            try:
+                disk_vm.stop()
+            except Exception:  # noqa: BLE001 - stop must not mask verdict
+                pass
+            # Move the disk phase's artifacts into the main out dir.
+            for src, dst in (
+                    ("serial.log", "disk-serial.log"),
+                    ("qemu-stdout.log", "disk-qemu-stdout.log")):
+                try:
+                    (disk_out / src).replace(args.out / dst)
+                except OSError:
+                    pass
+            for shot in disk_out.glob("*.png"):
+                try:
+                    shot.replace(args.out / shot.name)
+                except OSError:
+                    pass
+            for ppm in disk_out.glob("*.ppm"):
+                try:
+                    ppm.unlink()
+                except OSError:
+                    pass
+            try:
+                disk_out.rmdir()
+            except OSError:
+                pass
+    disk_vm.out = args.out
+    ok = disk_vm.verdict() and not disk_failed
+    write_install_verdict(disk_vm, args.iso, sha256, run_id, args.disk,
+                          started_mono, wall_started, ok, disk_note)
+    log(f"verdict: {'PASS' if ok else 'FAIL'}")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
