@@ -92,7 +92,16 @@ recipes ─ ci ─ plan (read flavors.toml) ─ core ─┬─ build[each select
   probe's own command line. A failed `firefox opens a window` check
   prints the profile listing, a MOZ_LOG headless run, a strace trace
   when strace exists, and the sandbox/userns state into
-  `firefox-diagnostics.txt`. It does NOT gate releases — each
+  `firefox-diagnostics.txt`. The Sway portal-wlr check reads the
+  binary at its real path `/usr/libexec/xdg-desktop-portal-wlr`
+  (meson installs it there, not in PATH) and the swaymsg check reads
+  the full `get_outputs` JSON (it pretty-prints, so `head -3`
+  truncated before the output name) — both were false negatives on
+  run 47731732557. Whenever a flavor has failed systemd units, the
+  driver also captures each unit's `systemctl status` and journal
+  into `systemd-diagnostics.txt` (run 47731732557's Cosmic failure on
+  `systemd-vconsole-setup.service` had no reason recorded anywhere).
+  It does NOT gate releases — each
   flavor writes `verdict.md` + screendumps as `gui-test-<variant>`,
   and the report job aggregates them into one table.
 * The core job always publishes `faseela-x86_64-rootfs.tar.zst`, the **seed**

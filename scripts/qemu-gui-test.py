@@ -624,7 +624,39 @@ def failed_units(vm: VM) -> tuple[bool, str]:
     lines = [ln for ln in out.splitlines() if ln.strip()]
     if not lines:
         return True, "0 failed units"
+    units = [_failed_unit_name(ln) for ln in lines]
+    dump_failed_unit_diagnostics(vm, [u for u in units if u][:5])
     return False, f"{len(lines)} failed: " + "; ".join(lines[:5])
+
+
+def _failed_unit_name(line: str) -> str | None:
+    """The unit name in a `systemctl --failed --no-legend` line.
+
+    Lines look like `● systemd-vconsole-setup.service loaded failed
+    failed Virtual Console Setup` — the bullet is the first token, the
+    unit the second."""
+    m = re.search(
+        r"(\S+\.(?:service|socket|mount|target|timer|path|scope|slice))\b",
+        line)
+    return m.group(1) if m else None
+
+
+def dump_failed_unit_diagnostics(vm: VM, units: list[str]) -> None:
+    """A failed unit used to be undiagnosable from the artifact: the
+    driver captured only `systemctl --failed`, so the Cosmic run
+    47731732557 failed on systemd-vconsole-setup.service with no reason
+    recorded anywhere. Capture each failed unit's status and journal
+    (bounded) into systemd-diagnostics.txt. Diagnostics only — the
+    verdict is decided by failed_units() and is unchanged."""
+    if not units:
+        return
+    probes = []
+    for unit in units:
+        probes.append((f"{unit} status",
+                       f"systemctl status {unit} --no-pager 2>&1 | head -40"))
+        probes.append((f"{unit} journal",
+                       f"journalctl -u {unit} -b --no-pager 2>&1 | tail -50"))
+    dump_probes(vm, probes, "systemd-diagnostics.txt")
 
 
 def audio_check(vm: VM) -> tuple[bool, str]:
@@ -1076,21 +1108,59 @@ def test_cosmic(vm: VM) -> None:
              f"{out.strip()} black={stats.get('black_pct')}%")
 
 
+def sway_tooling_check(vm: VM) -> tuple[bool, str]:
+    """start-sway, swaymsg and grim are in PATH; xdg-desktop-portal-wlr
+    is NOT — meson installs it to /usr/libexec (no libexecdir override
+    in the recipe), so `command -v` can never find it and a PATH-only
+    probe silently passes while the portal is missing (run 47731732557:
+    the tooling check passed while the portal check below saw nothing).
+    Assert the libexec path explicitly."""
+    rc, out = vm.run("command -v start-sway swaymsg grim; "
+                     "test -x /usr/libexec/xdg-desktop-portal-wlr && "
+                     "echo /usr/libexec/xdg-desktop-portal-wlr", timeout=60)
+    ok = ("start-sway" in out and "swaymsg" in out
+          and "/usr/libexec/xdg-desktop-portal-wlr" in out)
+    return ok, out.replace("\n", " ")
+
+
+def portal_wlr_check(vm: VM) -> tuple[bool, str]:
+    """Portal-wlr pre-check (the PR #299 lesson: never retest on an
+    unverified binary). The binary lives at /usr/libexec, not in PATH,
+    so the old `strings $(command -v xdg-desktop-portal-wlr)` ran
+    `strings` with no file argument and always counted 0 (run
+    47731732557) — the check never looked at the binary. Check the
+    explicit path; fall back to PATH only if it is missing."""
+    rc, out = vm.run(
+        "P=/usr/libexec/xdg-desktop-portal-wlr; "
+        "test -x \"$P\" || P=$(command -v xdg-desktop-portal-wlr "
+        "2>/dev/null); "
+        "[ -n \"$P\" ] && grep -a -c 'No DRM device' \"$P\" 2>/dev/null "
+        "|| echo 0", timeout=60)
+    n = out.strip().splitlines()[-1] if out.strip() else "?"
+    return n not in ("0", "?"), f"{n} occurrences"
+
+
+def swaymsg_answers(vm: VM) -> tuple[bool, str]:
+    """`swaymsg -t get_outputs` pretty-prints JSON; the old check piped
+    it through `head -3` and looked for "Virtual-1", but `"name":
+    "Virtual-1"` is on line 4+ and the word `output` never appears in
+    get_outputs JSON at all — the check could never pass, on a healthy
+    session or any other (run 47731732557). Read the full output and
+    match the output name."""
+    rc, out = vm.run(
+        "export SWAYSOCK=$(ls /run/user/1000/sway-ipc.*.sock 2>/dev/null "
+        "| head -n1); swaymsg -t get_outputs", timeout=60)
+    return '"name": "Virtual-1"' in out, out.replace("\n", " ")[:200]
+
+
 def test_sway(vm: VM) -> None:
     # No greeter: log in on the VGA tty1 and run start-sway there, while
     # the serial console stays free as the command shell.
-    rc, out = vm.run("command -v start-sway swaymsg grim; "
-                     "command -v xdg-desktop-portal-wlr", timeout=60)
+    ok, d = sway_tooling_check(vm)
     vm.check("sway tooling present (start-sway, swaymsg, grim, portal-wlr)",
-             "start-sway" in out and "swaymsg" in out, out.replace("\n", " "))
-    # Portal-wlr pre-check (the PR #299 lesson: never retest on an
-    # unverified binary).
-    rc, out = vm.run(
-        "strings $(command -v xdg-desktop-portal-wlr) 2>/dev/null | "
-        "grep -c 'No DRM device' || echo 0", timeout=60)
-    n = out.strip().splitlines()[-1] if out.strip() else "?"
-    vm.check('portal-wlr binary contains "No DRM device"',
-             n not in ("0", "?"), f"{n} occurrences")
+             ok, d)
+    ok, d = portal_wlr_check(vm)
+    vm.check('portal-wlr binary contains "No DRM device"', ok, d)
     # Audio before sway (round-12 baseline).
     ok, d = audio_check(vm)
     vm.check("audio stack answers pre-sway (pactl/wpctl)", ok, d)
@@ -1113,11 +1183,8 @@ def test_sway(vm: VM) -> None:
         return
     time.sleep(30)
     desktop_paints(vm)
-    rc, out = vm.run(
-        "export SWAYSOCK=$(ls /run/user/1000/sway-ipc.*.sock 2>/dev/null "
-        "| head -n1); swaymsg -t get_outputs | head -3", timeout=60)
-    vm.check("swaymsg answers", "Virtual-1" in out or "output" in out.lower(),
-             out.replace("\n", " ")[:200])
+    ok, d = swaymsg_answers(vm)
+    vm.check("swaymsg answers", ok, d)
     ok, d = audio_check(vm)
     vm.check("audio stack answers post-sway (pactl/wpctl)", ok, d)
     ok, d = theme_check(vm)
