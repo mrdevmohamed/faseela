@@ -131,6 +131,13 @@ recipes ─ ci ─ plan (read flavors.toml) ─ core ─┬─ build[each select
   driver also captures each unit's `systemctl status` and journal
   into `systemd-diagnostics.txt` (run 47731732557's Cosmic failure on
   `systemd-vconsole-setup.service` had no reason recorded anywhere).
+  A `network_check` asserts the intended network stack per flavor: on
+  desktop flavors NetworkManager must be active and enabled and
+  systemd-networkd inactive, on nogui systemd-networkd must be active
+  (its DHCP path) — a dead NetworkManager used to pass silently
+  because `systemctl --failed` only lists units in a *failed* state
+  (Jana, live QEMU 2026-12-07: NetworkManager down while the
+  internet worked; the round-14 retest went 13/14 with NM broken).
   It does NOT gate releases — each
   flavor writes `verdict.md` + screendumps as `gui-test-<variant>`,
   and the report job aggregates them into one table.
