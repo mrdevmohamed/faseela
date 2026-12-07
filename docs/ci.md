@@ -4,6 +4,8 @@
 |---|---|---|
 | `ci.yml` | push, PR, weekly | script checks against the fetched recipes (nawa's own tests run in the nawa repository, recipe validation in faseela-repo); ends with a pass/fail report |
 | `release.yml` | tag `v*`, manual | whole distribution -> ISOs + rootfs tarballs (+ container image, GitHub Release); always ends with the run report |
+| `gui-test.yml` | after every successful ISO build, manual | boots each ISO in QEMU and checks the graphical session (see below) |
+| `install-test.yml` | after every successful ISO build, manual | installs the live MATE ISO onto a virtual disk with Calamares, reboots from the disk, verifies the installed desktop (see below) |
 
 `packages.yml` (build packages, publish them) lives in
 [faseela-repo](https://github.com/mrdevmohamed/faseela-repo), see the end of this file.
@@ -149,6 +151,37 @@ recipes ─ ci ─ plan (read flavors.toml) ─ core ─┬─ build[each select
   It does NOT gate releases — each
   flavor writes `verdict.md` + screendumps as `gui-test-<variant>`,
   and the report job aggregates them into one table.
+* `install-test.yml` automates the manual Calamares install test
+  (`~/iso-test-calamares-install/FINDINGS.md`, 2026-12-07): the driver
+  `scripts/qemu-install-test.py` (pure stdlib + tesseract, reusing
+  `scripts/qemu-gui-test.py`'s `VM`) boots the live MATE ISO with a
+  thin 12G qcow2 attached, logs into the live desktop, launches
+  Calamares from the live session (`doas env ... calamares -d` — the
+  desktop icon's `pkexec` path is covered by a setuid check instead,
+  since driving polkit interactively is not automatable), walks the
+  wizard (Alt+N / Alt+I mnemonics; the "Erase disk" radio is the one
+  XTEST click), creates user `test` / password `test`, waits for the
+  install to finish, then stops the live VM, boots the disk alone
+  (virtio-blk, BIOS) and verifies the installed system: LightDM
+  greeter paints, login as `test`, MATE desktop paints, session
+  processes, audio, theme, 0 failed units, NetworkManager,
+  mate-power-manager alive past 2 min, live user removed,
+  `/boot` holds kernel + initramfs + grub.cfg. The wizard page is
+  read from the sidebar's gold highlight (#EBC156 on lapis #0F196C),
+  trusted only when two screendumps 5 s apart agree; install
+  failures fail fast on Calamares' own log lines (F6 unpackfs
+  `do_count`, P1 "no kernel in /boot", F7 rsync). v1 scope is MATE
+  only, BIOS only, report-only (never gates a release); the
+  installed keyboard layout is recorded, not gated (F8: US-only
+  until faseela-repo PR #326 lands). Expected runtime 60-75 min
+  (driver deadline ~150 min, job timeout 240 min); disk usage ≈
+  6.5 GB (ISO ~1.1 GB + thin disk ~5 GB + screendumps ~0.1 GB) on a
+  runner with ~14 GB free, after a free-disk step. Each flavor
+  writes `verdict.md` + `checks.json` + screendumps as
+  `install-test-<variant>` (14 days), and the report job aggregates
+  them into one table. Tested by
+  `tests/test-qemu-install-test.py` (wizard sidebar sampling, failure
+  regexes against recorded log lines, wizard walk, plan matrix).
 * The core job always publishes `faseela-x86_64-rootfs.tar.zst`, the **seed**
   of the next self-hosting build; its name is fixed because
   `scripts/fetch-rootfs-seed.sh` looks for it. Selected `rootfs-*` flavors create

@@ -884,5 +884,60 @@ class GuestMemFloorTests(unittest.TestCase):
             self.assertEqual(driver._guest_mem(), 2048)
 
 
+class QemuCmdTests(unittest.TestCase):
+    """VM._qemu_cmd() (install-test support): with no disk the command
+    is exactly the old one; with a disk it gains a virtio-blk drive
+    (the CLI installed-boot test's device — the manual Calamares test
+    hit an unaligned-write rejection on the IDE `-hda` model) with
+    bootindex 2 when the ISO is present (live session) and 1 when
+    the disk boots alone; a disk-only VM has no -cdrom."""
+
+    def test_no_disk_is_the_old_command(self):
+        vm = driver.VM(Path("iso/faseela-mate-x86_64.iso"),
+                       Path("/tmp/out"), "kvm", 2048, 2)
+        cmd = vm._qemu_cmd()
+        self.assertEqual(cmd, [
+            "qemu-system-x86_64",
+            "-accel", "kvm", "-cpu", "host",
+            "-m", "2048", "-smp", "2",
+            "-cdrom", "iso/faseela-mate-x86_64.iso", "-boot", "d",
+            "-display", "none", "-vga", "std",
+            "-serial", "unix:/tmp/out/serial.sock,server,nowait",
+            "-monitor", "unix:/tmp/out/monitor.sock,server,nowait",
+            "-nic", "none", "-no-reboot",
+        ])
+
+    def test_live_with_disk_bootindex_2(self):
+        vm = driver.VM(Path("iso/faseela-mate-x86_64.iso"),
+                       Path("/tmp/out"), "kvm", 2048, 2,
+                       disk=Path("install-disk.qcow2"))
+        cmd = vm._qemu_cmd()
+        self.assertIn("-drive", cmd)
+        drive = cmd[cmd.index("-drive") + 1]
+        self.assertEqual(drive, "file=install-disk.qcow2,if=none,"
+                         "id=install-disk,format=qcow2")
+        device = cmd[cmd.index("-device") + 1]
+        self.assertEqual(device, "virtio-blk-pci,drive=install-disk,"
+                         "bootindex=2")
+        self.assertEqual(cmd[cmd.index("-boot") + 1], "d")
+        self.assertIn("-cdrom", cmd)
+
+    def test_disk_only_bootindex_1_no_cdrom(self):
+        vm = driver.VM(None, Path("/tmp/out"), "kvm", 2048, 2,
+                       disk=Path("install-disk.qcow2"), boot="c")
+        cmd = vm._qemu_cmd()
+        self.assertNotIn("-cdrom", cmd)
+        device = cmd[cmd.index("-device") + 1]
+        self.assertEqual(device, "virtio-blk-pci,drive=install-disk,"
+                         "bootindex=1")
+        self.assertEqual(cmd[cmd.index("-boot") + 1], "c")
+
+    def test_tcg_uses_cpu_max(self):
+        vm = driver.VM(Path("iso/x.iso"), Path("/tmp/out"), "tcg",
+                       2048, 2)
+        cmd = vm._qemu_cmd()
+        self.assertEqual(cmd[cmd.index("-cpu") + 1], "max")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

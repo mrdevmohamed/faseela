@@ -1,0 +1,271 @@
+name: Install test (Calamares, QEMU)
+
+# Automates the manual Calamares install test
+# (~/iso-test-calamares-install/FINDINGS.md, 2026-12-07, MATE): boot
+# the live ISO with a virtual disk attached, run the Calamares
+# installer through its GUI to install onto the disk, reboot from the
+# disk alone, and verify the installed system reaches the MATE
+# desktop as the new user — with a verdict artifact (verdict.md +
+# checks.json + screendumps), like the GUI test.
+#
+#   * dispatch: Actions > Install test (Calamares, QEMU) > Run
+#     workflow. Give the Build ISO (CD) run id to test, or leave it
+#     empty for the latest successful run on master. `flavors`
+#     currently accepts only iso-mate (v1 scope).
+#   * automatic: runs when Build ISO (CD) finishes successfully on
+#     master, testing the ISO it just built. Report-only: it never
+#     gates a release (like gui-test).
+#
+# The workflow file only takes effect from the default branch for the
+# automatic trigger; until this is merged, use dispatch with --ref.
+# The driver is scripts/qemu-install-test.py (pure stdlib + tesseract,
+# reusing scripts/qemu-gui-test.py's VM). It writes verdict.md +
+# checks.json + summary.md per flavor; the report job aggregates them.
+#
+# Disk: hosted runners have ~14 GB free. The ISO is ~1.1 GB and the
+# install disk is a thin-provisioned 12G qcow2 (~5 GB actually
+# written for an installed MATE root, ~4.6 GB in the manual test) —
+# the disk file lives OUTSIDE the artifact dir, so it is never
+# uploaded. A free-disk step reclaims ~6-8 GB first (dotnet, Android
+# SDK, GHC). Expected total: ISO ~1.1 GB + disk ~5 GB + screendumps
+# ~0.1 GB ≈ 6.5 GB.
+#
+# Timeouts: live boot ~5 min + login/desktop ~10 min + wizard ~10 min
+# + install copy ~15-30 min under KVM + disk boot/checks ~15 min ≈
+# 60-75 min expected; the driver deadline is ~150 min, the job
+# allows 240 min (Actions caps a job at 6 h).
+
+on:
+  workflow_dispatch:
+    inputs:
+      iso_run_id:
+        description: "Build ISO (CD) run id to test (empty = latest successful run on master)"
+        type: string
+        default: ""
+      flavors:
+        description: "Flavors to test, space-separated (v1: only 'iso-mate')"
+        type: string
+        default: "iso-mate"
+  workflow_run:
+    workflows: ["Build ISO (CD)"]
+    types: [completed]
+    branches: [master]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  plan:
+    name: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    # Automatic runs only test a successful ISO build.
+    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
+    outputs:
+      run_id: ${{ steps.resolve.outputs.run_id }}
+      matrix: ${{ steps.resolve.outputs.matrix }}
+      has_iso: ${{ steps.resolve.outputs.has_iso }}
+    steps:
+      - name: Resolve the ISO build run and the flavor matrix
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_RUN_ID: ${{ github.event.workflow_run.id }}
+          INPUT_RUN_ID: ${{ inputs.iso_run_id }}
+          INPUT_FLAVORS: ${{ inputs.flavors }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == workflow_run ]]; then
+            RUN_ID="$EVENT_RUN_ID"
+          elif [[ -n "$INPUT_RUN_ID" ]]; then
+            RUN_ID="$INPUT_RUN_ID"
+          else
+            RUN_ID="$(gh run list --workflow release.yml --branch master \
+              --status success --limit 1 --json databaseId --jq '.[0].databaseId')"
+          fi
+          [[ -n "$RUN_ID" ]] || { echo "::error::no Build ISO (CD) run found"; exit 1; }
+          echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+          # Which ISOs does that run actually hold? A run can be partial: a
+          # dispatch with `outputs=iso-mate`, or a flavor job that failed or
+          # was cancelled. Only flavors whose `out-<flavor>` artifact exists
+          # (and has not expired) can be tested — the matrix is built from
+          # that list, never from a fixed set.
+          PRESENT="$(gh api --paginate \
+            "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100" \
+            --jq '.artifacts[] | select((.expired | not) and (.name | startswith("out-iso-"))) | .name | ltrimstr("out-")' \
+            | sort -u | tr '\n' ' ')"
+          if [[ -z "${PRESENT// /}" ]]; then
+            echo "has_iso=false" >> "$GITHUB_OUTPUT"
+            echo "matrix={\"include\":[]}" >> "$GITHUB_OUTPUT"
+            echo "::notice::run $RUN_ID holds no out-iso-* artifacts (core-only build?) — nothing to test"
+            exit 0
+          fi
+          echo "ISO artifacts in run $RUN_ID: $PRESENT"
+          python3 - "$INPUT_FLAVORS" "$PRESENT" >> "$GITHUB_OUTPUT" <<'PY'
+          import json, os, sys
+          flavors = {
+              "iso-mate": "faseela-mate-x86_64.iso",
+          }
+          requested = sys.argv[1].split()
+          present = set(sys.argv[2].split())
+          wanted = sorted(set(requested)) if requested else sorted(flavors)
+          unknown = sorted(set(wanted) - set(flavors))
+          if unknown:
+              print(f"::error::unknown flavor(s): {', '.join(unknown)}; "
+                    f"known: {', '.join(sorted(flavors))}", file=sys.stderr)
+              sys.exit(1)
+          missing = sorted(set(wanted) - present)
+          if missing and requested:
+              # Asked for by name: say so loudly instead of testing less.
+              print(f"::error::the ISO build run has no artifact for: {', '.join(missing)} "
+                    f"(it holds: {', '.join(sorted(present))})", file=sys.stderr)
+              sys.exit(1)
+          testable = [n for n in wanted if n in present]
+          if missing:
+              # Everything was wanted, but this run only built some of it.
+              note = (f"ISO build run only holds {len(testable)} of {len(wanted)} flavors; "
+                      f"not tested (no artifact): {', '.join(missing)}")
+              print(f"::notice::{note}", file=sys.stderr)
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as s:
+                  s.write(f"### Skipped flavors\n\n{note}\n\n")
+          matrix = {"include": [{"variant": n, "iso": flavors[n]} for n in testable]}
+          print("has_iso=" + ("true" if testable else "false"))
+          print("matrix=" + json.dumps(matrix, separators=(",", ":")))
+          PY
+
+  install-test:
+    name: install ${{ matrix.variant }}
+    needs: [plan]
+    if: ${{ needs.plan.outputs.has_iso == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: out-${{ matrix.variant }}
+          path: iso
+          run-id: ${{ needs.plan.outputs.run_id }}
+          github-token: ${{ github.token }}
+      - name: Verify the ISO checksum
+        env:
+          ISO_NAME: ${{ matrix.iso }}
+        run: cd iso && sha256sum -c "$ISO_NAME.sha256"
+      - name: Free disk space for the ISO + thin install disk
+        # Hosted runners have ~14 GB free; the ISO is ~1.1 GB and the
+        # thin 12G qcow2 writes ~5 GB. Reclaim the big preinstalled
+        # toolchains first (the driver itself needs only system
+        # python3, qemu-img and tesseract).
+        run: |
+          df -h .
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc || true
+          sudo apt-get clean
+          df -h .
+      - name: Install QEMU, ffmpeg, tesseract
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 qemu-utils ovmf socat ffmpeg tesseract-ocr
+          # hosted Linux runners expose /dev/kvm, but only root may use it
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm || true
+          ls -l /dev/kvm || true
+      - name: Compile-check the install-test drivers
+        # Fails fast on a syntax/name error instead of after a VM boot.
+        run: |
+          python3 -m py_compile scripts/qemu-gui-test.py
+          python3 -m py_compile scripts/qemu-install-test.py
+      - name: Install test ${{ matrix.variant }}
+        env:
+          INSTALL_RUN_ID: ${{ needs.plan.outputs.run_id }}
+        run: |
+          # The disk lives outside install-test/ so the ~5 GB qcow2 is
+          # never uploaded as an artifact (the driver creates it thin).
+          python3 scripts/qemu-install-test.py \
+            --flavor "${{ matrix.variant }}" \
+            --iso "iso/${{ matrix.iso }}" \
+            --disk install-disk.qcow2 --out install-test
+      - name: Verdict in the job summary
+        if: always()
+        run: |
+          if [[ -f install-test/summary.md ]]; then
+            cat install-test/summary.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "## Install test — ${{ matrix.variant }}: no verdict file" >> "$GITHUB_STEP_SUMMARY"
+            echo "The driver never wrote install-test/summary.md; see the uploaded artifacts." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: install-test-${{ matrix.variant }}
+          path: install-test
+          retention-days: 14
+
+  report:
+    name: report
+    needs: [plan, install-test]
+    if: ${{ always() && needs.plan.outputs.has_iso == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@v4
+        # No artifacts match when every flavor job failed before
+        # uploading — that must not fail the report.
+        continue-on-error: true
+        with:
+          pattern: install-test-*
+          path: results
+      - name: Aggregate the flavor verdicts
+        run: |
+          python3 - >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json, os
+          from pathlib import Path
+          results = Path("results")
+          results.mkdir(exist_ok=True)  # keep the upload step below happy
+          rows = []
+          if not any(results.iterdir()):
+              print("## Install test round — no flavor results")
+              print()
+              print("No `install-test-*` artifacts were found: every flavor "
+                    "job failed before producing results (or the matrix "
+                    "was empty). See the individual flavor jobs.")
+              raise SystemExit(0)
+          for d in sorted(results.iterdir()):
+              cj = d / "checks.json"
+              if not cj.exists():
+                  rows.append((d.name.replace("install-test-", ""), "INFRA",
+                               "no checks.json — driver never finished"))
+                  continue
+              data = json.loads(cj.read_text(encoding="utf-8"))
+              failed = [c["name"] for c in data["checks"] if not c["ok"]]
+              rows.append((data["flavor"], data["verdict"],
+                           "; ".join(failed) if failed else
+                           f"{len(data['checks'])} checks pass"))
+          print("## Install test round — all flavors")
+          print()
+          print(f"ISO build run: {os.environ.get('RUN_ID', '?')}")
+          print()
+          print("| flavor | verdict | detail |")
+          print("|---|---|---|")
+          for flavor, verdict, detail in rows:
+              mark = "✅" if verdict == "PASS" else ("❌" if verdict == "FAIL" else "⚠️")
+              print(f"| {flavor} | {mark} {verdict} | {detail} |")
+          print()
+          print("Per-flavor evidence (verdict.md, screendumps, serial.log): "
+                "the `install-test-<flavor>` artifacts of this run.")
+          PY
+        env:
+          RUN_ID: ${{ needs.plan.outputs.run_id }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: install-test-report
+          path: results
+          retention-days: 14

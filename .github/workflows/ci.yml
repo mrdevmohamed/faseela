@@ -101,6 +101,8 @@ jobs:
         run: bash tests/test-qemu-boot-test.sh
       - name: GUI test harness tests (plan matrix, logind check, self-match-proof pgrep)
         run: python3 -I tests/test-qemu-gui-test.py
+      - name: Calamares install-test harness tests (wizard sidebar, failure regexes, plan matrix)
+        run: python3 -I tests/test-qemu-install-test.py
       - name: installed-disk QEMU acceptance harness (BIOS + UEFI dry-run)
         run: python3 -I tests/test-qemu-installed-boot-test.py
       - name: mkiso.sh tests (stubbed host tools)
