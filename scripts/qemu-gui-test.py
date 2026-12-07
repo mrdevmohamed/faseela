@@ -19,7 +19,8 @@ artifacts.
 Environment:
     QEMU_ACCEL   auto|kvm|tcg (default auto — KVM when /dev/kvm is
                  usable, else TCG; same rule as scripts/qemu-boot-test.sh)
-    QEMU_MEM     guest RAM in MiB (default 2048)
+    QEMU_MEM     guest RAM in MiB (default 2048; floored at 1280 by
+                 _guest_mem — see below)
     QEMU_CPUS    guest vCPUs (default 2)
     GUI_RUN_ID   CI run id of the ISO build, recorded in the verdict
                  (default: $GITHUB_RUN_ID or "local")
@@ -74,6 +75,28 @@ DESKTOP_WAIT = 1200
 APP_WAIT = 600
 IDLE_WAIT = 420
 GLOBAL_DEADLINE = 11_500  # ~3h10m; the workflow job timeout is 240 min
+
+# Minimum guest RAM. Firefox deep-dive (retest-13-firefox, ISO
+# 47746164748, live MATE runs): at 768 MiB the Firefox main thread
+# thrashes on squashfs page faults (~2 MB/s of re-faulted pages, main
+# thread alone 1.53 GB read in ~9 min), the window maps after ~7 min
+# and startup never completes in 27 min; at 1280 MiB the thrash
+# collapses (62 MB read, 146 major faults), the window maps in
+# ~4.5 min and startup completes. CI already runs at 2048 MiB
+# (run 47751828821 verdict line), so the floor only bites on a
+# manual/local run that passes a smaller QEMU_MEM.
+MIN_GUEST_MEM_MIB = 1280
+
+
+def _guest_mem() -> int:
+    """Guest RAM from QEMU_MEM, floored at MIN_GUEST_MEM_MIB."""
+    mem = int(os.environ.get("QEMU_MEM", "2048"))
+    if mem < MIN_GUEST_MEM_MIB:
+        log(f"QEMU_MEM={mem} MiB is below the {MIN_GUEST_MEM_MIB} MiB "
+            f"floor (Firefox thrashes on squashfs below it); "
+            f"using {MIN_GUEST_MEM_MIB} MiB")
+        return MIN_GUEST_MEM_MIB
+    return mem
 
 ANSI_RE = re.compile(
     r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])"
@@ -1010,22 +1033,57 @@ def _install_xprobe(vm: VM) -> None:
         raise GuiTestError(f"xprobe install failed: {out[:200]}")
 
 
-# gsettings schemas that own the screensaver idle switch. xset is NOT
-# in the guest image, so there is no xset s off / -dpms to call.
-_SCREENSAVER_SCHEMA = {
-    "iso-mate": "org.mate.screensaver",
-    "iso-cinnamon": "org.cinnamon.desktop.screensaver",
+# Screensaver control per X11 flavor: the gsettings schema that owns
+# the idle switch, and the command that deactivates an already-running
+# saver. xset is NOT in the guest image, so there is no xset s off /
+# -dpms to call. XFCE has no entry on purpose: its saver is off by
+# default in the image (PR #307) and its idle test exercises the saver,
+# so the driver must not touch it there.
+_SCREENSAVER = {
+    "iso-mate": ("org.mate.screensaver", "mate-screensaver-command -d"),
+    "iso-cinnamon": ("org.cinnamon.desktop.screensaver",
+                     "cinnamon-screensaver-command -d"),
 }
 
 
-def _set_x_blanking(vm: VM, flavor: str, enable: bool) -> None:
-    schema = _SCREENSAVER_SCHEMA.get(flavor)
-    if not schema:
+def _set_screensaver(vm: VM, flavor: str, enable: bool) -> None:
+    """Turn the session screensaver on/off for the flavor under test.
+
+    Sets both idle-activation-enabled AND lock-enabled: an idle
+    activation blanks the screen, and an active saver holds an X
+    keyboard grab, so no key event reaches any client — including
+    Firefox (retest-13-firefox: XGrabKeyboard -> AlreadyGrabbed,
+    org.mate.ScreenSaver GetActive -> true, zero events in 30 s with
+    focus confirmed; deactivating restored input instantly). The
+    disable must happen at SESSION start, not around the Firefox
+    check: the session idles for minutes before the check (boot,
+    login, desktop, file manager, terminal), and a saver that already
+    activated is NOT cleared by flipping idle-activation-enabled —
+    only an explicit deactivate clears it (see
+    _deactivate_screensaver). Best effort and never fatal: a missing
+    schema must not fail a run."""
+    entry = _SCREENSAVER.get(flavor)
+    if not entry:
         return
-    # Best effort and never fatal: a missing schema must not fail a run.
+    schema, _cmd = entry
+    value = "true" if enable else "false"
     vm.run(GUEST_ENV + "command -v gsettings >/dev/null 2>&1 && "
-           f"gsettings set {schema} idle-activation-enabled "
-           f"{'true' if enable else 'false'} || true", timeout=60)
+           f"(gsettings set {schema} idle-activation-enabled {value}; "
+           f"gsettings set {schema} lock-enabled {value}) || true",
+           timeout=60)
+
+
+def _deactivate_screensaver(vm: VM, flavor: str) -> None:
+    """Clear a screensaver grab that formed before the disable.
+
+    Runs the flavor's `<saver>-command -d` when the command exists.
+    Best effort and never fatal."""
+    entry = _SCREENSAVER.get(flavor)
+    if not entry:
+        return
+    _schema, cmd = entry
+    vm.run(GUEST_ENV + f"command -v {cmd.split()[0]} >/dev/null 2>&1 && "
+           f"{cmd} || true", timeout=60)
 
 
 def _firefox_diagnostics(vm: VM) -> None:
@@ -1101,14 +1159,26 @@ def firefox_x11_check(vm: VM, flavor: str, wait: int = APP_WAIT,
         window whose hash does not change is frozen, not open. This
         step (PR #82) could never run on a reparenting WM before the
         recursive probe — the probe found no window to focus.
-    The screensaver is disabled around the check (it blanks the screen
-    mid-test on MATE/Cinnamon; xset is absent, so the per-flavor
-    gsettings key is used) and restored afterwards. XFCE is skipped:
-    its idle test exercises the saver, and PR #307 already disables
-    it by default there."""
-    _set_x_blanking(vm, flavor, False)
+    Two stacked input blockers sit between "mapped" and "responds",
+    both proven live in the Firefox deep-dive (retest-13-firefox,
+    ISO 47746164748) — neither is a Firefox bug:
+      * The desktop screensaver grabs the keyboard after minutes
+        idle (the session idles for minutes before this check).
+        The saver is disabled at session start (test_x11) and
+        deactivated again here, before Firefox launches, in case a
+        grab formed in between.
+      * Firefox's first-run "Welcome to Firefox" modal covers the
+        browser and eats all input until dismissed. The check sends
+        Enter (the modal's default Continue button) once the window
+        maps, before Ctrl+T. Enter is harmless when no modal is up
+        (about:blank has nothing focused).
+    The screensaver is restored afterwards. XFCE is skipped: its idle
+    test exercises the saver, and PR #307 already disables it by
+    default there."""
+    _set_screensaver(vm, flavor, False)
     try:
         _install_xprobe(vm)
+        _deactivate_screensaver(vm, flavor)
         vm.run(GUEST_ENV + "(firefox about:blank >/tmp/app-firefox.log 2>&1 &); "
                "echo launched", timeout=60)
         deadline = time.monotonic() + wait
@@ -1130,6 +1200,14 @@ def firefox_x11_check(vm: VM, flavor: str, wait: int = APP_WAIT,
             return
         vm.check("firefox opens a window", True,
                  f"mapped Firefox toplevel {xid} (hash {h1})")
+        # First-run modal: Firefox shows "Welcome to Firefox" on a
+        # fresh profile and it eats all input until dismissed (live
+        # proof: Ctrl+T, Ctrl+L, menu clicks all ignored while it is
+        # up; Enter dismisses it, then Ctrl+T opens a tab in ~15 s).
+        # The probe already focused the Firefox toplevel, so Enter
+        # lands there.
+        vm.sendkey("ret", 500)
+        time.sleep(5)
         # Usability: a new tab must change the pixels. The probe
         # already focused the Firefox toplevel, so Ctrl+T lands there.
         vm.sendkey("ctrl-t", 500)
@@ -1152,7 +1230,7 @@ def firefox_x11_check(vm: VM, flavor: str, wait: int = APP_WAIT,
                      f"(hash {h1} unchanged)")
             _firefox_diagnostics(vm)
     finally:
-        _set_x_blanking(vm, flavor, True)
+        _set_screensaver(vm, flavor, True)
 
 
 # --------------------------------------------------------------------------
@@ -1296,6 +1374,15 @@ def test_x11(vm: VM, flavor: str) -> None:
     procs, fm, term = session_procs[flavor]
     if not greeter_login_x11(vm):
         return  # further checks are meaningless without a session
+    # Screensaver off for the whole session: it grabs the keyboard
+    # after minutes idle (retest-13-firefox: XGrabKeyboard ->
+    # AlreadyGrabbed, zero events delivered), and the session idles
+    # for minutes before the Firefox check runs. Disabling it only
+    # around that check is too late — a saver that already activated
+    # is not cleared by flipping the idle key. XFCE is untouched
+    # (its saver is off by default per PR #307, and its idle test
+    # exercises it).
+    _set_screensaver(vm, flavor, False)
     desktop_paints(vm)
     ok, d = session_procs_alive(vm, procs)
     vm.check("session processes alive", ok, d)
@@ -1672,7 +1759,7 @@ def main() -> int:
     log(f"flavor {flavor}, ISO {args.iso.name}, sha256 {sha256[:16]}…")
 
     accel = os.environ.get("QEMU_ACCEL", "auto")
-    mem = int(os.environ.get("QEMU_MEM", "2048"))
+    mem = _guest_mem()
     cpus = int(os.environ.get("QEMU_CPUS", "2"))
     run_id = os.environ.get("GUI_RUN_ID")
     run_id = run_id or os.environ.get("GITHUB_RUN_ID", "local")

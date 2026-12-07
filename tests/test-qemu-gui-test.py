@@ -38,22 +38,23 @@ Covers the two things that failed silently in real runs:
   human-readable output by default (JSON only with `-r`) — the
   re-run's job log shows `Output Virtual-1 'Red Hat, Inc. QEMU
   Monitor Unknown' (focused) ...` while the check failed.
-* Bug 5 (run 47751828821 + retest-13 live runs on ISO 47746164748):
-  three driver defects at once. (a) xprobe.py listed ROOT children
-  only, so a mapped Firefox window reparented into a WM frame (depth
-  2 under xfwm4/marco) was invisible to it — the check reported "no
-  mapped Firefox toplevel" on all three X11 flavors while the window
-  was mapped, painted and frozen; the probe now walks the tree
-  recursively (the same walk xtree.py proved live). (b) The
-  session-process check sampled once, 1 s after "desktop paints",
-  but xfdesktop spawns ~64 s after session start under TCG (last
-  component) — the check now polls until all processes are alive or
-  the timeout expires. (c) `ps -C firefox` never matches anything:
-  the main process comm is `firefox-bin` — the diagnostics now use
-  `ps -C firefox-bin` plus `pgrep -f firefox`. The Ctrl+T
-  input-response step (Bug 4) already existed but could never run on
-  a reparenting WM before the recursive probe — the probe found no
-  window to focus.
+* Bug 6 (retest-13-firefox deep-dive, ISO 47746164748): Firefox does
+  NOT freeze — two stacked input blockers. (a) The desktop
+  screensaver grabs the keyboard after minutes idle (XGrabKeyboard
+  -> AlreadyGrabbed, GetActive true, zero events in 30 s; deactivating
+  restores input instantly). Disabling it only around the Firefox
+  check is too late: the session idles for minutes before the check
+  and a saver that already activated is not cleared by flipping the
+  idle key — so the driver disables it at session start (both
+  idle-activation-enabled AND lock-enabled) and deactivates any
+  already-running saver before launching Firefox. (b) Firefox's
+  first-run "Welcome to Firefox" modal eats all input until
+  dismissed — the check now sends Enter (the modal's default
+  Continue button) once the window maps, before Ctrl+T. (c) At
+  768 MiB guest RAM Firefox thrashes on squashfs page faults (map
+  ~7 min, startup never completes in 27 min); at 1280 MiB the
+  thrash collapses (map ~4.5 min, startup completes) — the driver
+  floors guest RAM at 1280 MiB (CI already runs at 2048).
 """
 from __future__ import annotations
 
@@ -65,6 +66,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[1]
 DRIVER = REPO / "scripts" / "qemu-gui-test.py"
@@ -387,17 +389,56 @@ class FirefoxCheckTests(unittest.TestCase):
         self.assertTrue(self._check("firefox opens a window", vm)["ok"])
         self.assertTrue(
             self._check("firefox window responds to input", vm)["ok"])
-        self.assertIn("ctrl-t", vm.keys)
+        # The first-run modal is dismissed with Enter BEFORE Ctrl+T
+        # (Bug 6): the modal eats all input until dismissed.
+        self.assertEqual(vm.keys, ["ret", "ctrl-t"])
         self.assertIn("app-firefox", vm.shots)
         # The probe was installed as base64 (chunked, see the driver).
         self.assertTrue(any("base64 -d /tmp/xprobe.b64" in c
                             for c in vm.commands))
-        # Screensaver disabled around the check, restored after.
+        # Screensaver disabled around the check, restored after —
+        # both the idle key AND the lock key (Bug 6).
         blank = [c for c in vm.commands
                  if "org.mate.screensaver idle-activation-enabled" in c]
         self.assertEqual(len(blank), 2)
         self.assertIn("false", blank[0])
         self.assertIn("true", blank[1])
+        self.assertIn("lock-enabled false", blank[0])
+        self.assertIn("lock-enabled true", blank[1])
+
+    def test_screensaver_deactivated_before_launch(self):
+        # A saver that activated before the check holds the keyboard
+        # grab even after the idle key is flipped off (Bug 6) — the
+        # driver explicitly deactivates it before launching Firefox.
+        vm = FakeVM()
+        vm.probe_outputs = [self.PROBE_FIREFOX]
+        vm.hash_outputs = [self.HASH_CHANGED]
+        driver.firefox_x11_check(vm, "iso-mate", wait=1, poll_interval=0.01)
+        deact = [c for c in vm.commands
+                 if "mate-screensaver-command -d" in c]
+        self.assertEqual(len(deact), 1)
+        # The deactivate runs before the Firefox launch.
+        launch = next(i for i, c in enumerate(vm.commands)
+                      if "firefox about:blank" in c)
+        self.assertLess(vm.commands.index(deact[0]), launch)
+
+    def test_screensaver_helpers_are_flavor_scoped(self):
+        # Direct unit tests of the helpers: MATE gets both keys +
+        # the deactivate command; Cinnamon gets its own schema;
+        # XFCE gets nothing (its saver is off by default per PR #307
+        # and its idle test exercises it).
+        vm = FakeVM()
+        driver._set_screensaver(vm, "iso-cinnamon", False)
+        self.assertEqual(len(vm.commands), 1)
+        self.assertIn("org.cinnamon.desktop.screensaver "
+                      "idle-activation-enabled false", vm.commands[0])
+        self.assertIn("lock-enabled false", vm.commands[0])
+        driver._deactivate_screensaver(vm, "iso-cinnamon")
+        self.assertIn("cinnamon-screensaver-command -d", vm.commands[1])
+        vm2 = FakeVM()
+        driver._set_screensaver(vm2, "iso-xfce", False)
+        driver._deactivate_screensaver(vm2, "iso-xfce")
+        self.assertEqual(vm2.commands, [])
 
     def test_frozen_window(self):
         vm = FakeVM()
@@ -744,6 +785,30 @@ class PlanMatrixTests(unittest.TestCase):
         r = self.run_plan("iso-cinnamon", "iso-cinnamon")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.matrix_of(r), ["iso-cinnamon"])
+
+
+class GuestMemFloorTests(unittest.TestCase):
+    """Bug 6 (retest-13-firefox): at 768 MiB Firefox thrashes on
+    squashfs page faults and its startup never completes; at 1280 MiB
+    the thrash collapses and startup completes. The driver floors
+    guest RAM at 1280 MiB so a manual run with a small QEMU_MEM can
+    never re-enter the thrash regime."""
+
+    def test_below_floor_is_raised(self):
+        with mock.patch.dict("os.environ", {"QEMU_MEM": "768"}):
+            self.assertEqual(driver._guest_mem(), 1280)
+
+    def test_at_floor_unchanged(self):
+        with mock.patch.dict("os.environ", {"QEMU_MEM": "1280"}):
+            self.assertEqual(driver._guest_mem(), 1280)
+
+    def test_above_floor_unchanged(self):
+        with mock.patch.dict("os.environ", {"QEMU_MEM": "2048"}):
+            self.assertEqual(driver._guest_mem(), 2048)
+
+    def test_unset_defaults_to_2048(self):
+        with mock.patch.dict("os.environ", {}, clear=True):
+            self.assertEqual(driver._guest_mem(), 2048)
 
 
 if __name__ == "__main__":
