@@ -347,33 +347,43 @@ class NetworkCheckTests(unittest.TestCase):
     only flags units in a *failed* state, so a disabled/inactive NM
     passed silently (round-14 retest went 13/14 with NM broken). The
     check asserts the intended network stack per flavor: NM active +
-    enabled and networkd inactive on desktops; networkd active on
+    enabled and networkd inactive + disabled on desktops; networkd active on
     nogui, which has no NetworkManager."""
 
     def test_desktop_pass(self):
-        vm = FakeVM(run_script=["NM=active EN=enabled ND=inactive"])
+        vm = FakeVM(run_script=["NM=active EN=enabled ND=inactive NDE=disabled"])
         ok, detail = driver.network_check(vm)
         self.assertTrue(ok)
         self.assertEqual(detail, "NetworkManager active/enabled, "
-                                 "networkd inactive")
+                                 "networkd inactive/disabled")
         self.assertIn("systemctl is-active NetworkManager", vm.commands[0])
         self.assertIn("systemctl is-enabled NetworkManager",
                       vm.commands[0])
         self.assertIn("systemctl is-active systemd-networkd",
                       vm.commands[0])
+        self.assertIn("systemctl is-enabled systemd-networkd",
+                      vm.commands[0])
 
     def test_desktop_nm_inactive_fails(self):
-        vm = FakeVM(run_script=["NM=inactive EN=enabled ND=inactive"])
+        vm = FakeVM(run_script=["NM=inactive EN=enabled ND=inactive NDE=disabled"])
         ok, _ = driver.network_check(vm)
         self.assertFalse(ok)
 
     def test_desktop_nm_disabled_fails(self):
-        vm = FakeVM(run_script=["NM=active EN=disabled ND=inactive"])
+        vm = FakeVM(run_script=["NM=active EN=disabled ND=inactive NDE=disabled"])
         ok, _ = driver.network_check(vm)
         self.assertFalse(ok)
 
     def test_desktop_networkd_active_fails(self):
-        vm = FakeVM(run_script=["NM=active EN=enabled ND=active"])
+        vm = FakeVM(run_script=["NM=active EN=enabled ND=active NDE=disabled"])
+        ok, _ = driver.network_check(vm)
+        self.assertFalse(ok)
+
+    def test_desktop_networkd_enabled_fails(self):
+        # The pr327 MATE fault: networkd.service was already disabled
+        # while its sockets were still enabled, so an active-only probe
+        # could not tell the story. is-enabled must read disabled too.
+        vm = FakeVM(run_script=["NM=active EN=enabled ND=inactive NDE=enabled"])
         ok, _ = driver.network_check(vm)
         self.assertFalse(ok)
 

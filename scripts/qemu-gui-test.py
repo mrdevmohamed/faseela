@@ -895,7 +895,18 @@ def network_check(vm: VM, flavor: str = "iso-xfce") -> tuple[bool, str]:
     silently (round-14 retest went 13/14 with NM broken). This check
     asserts the intended stack explicitly; it does NOT fix NM itself.
     On nogui there is no NetworkManager, so networkd active is the
-    pass state instead."""
+    pass state instead.
+
+    Root cause, live-proved on the pr327 MATE ISO (gui-test
+    47874649504): the preset disabled only the networkd SERVICE, never
+    its four socket units, so systemd-resolved's varlink-hook query
+    socket-activated networkd at boot and NM + networkd killed each
+    other forever through NM's Conflicts= (networkd always wins: its
+    socket re-arms on every network change). The fix is in the recipe
+    (faseela-repo PR #328: preset-disable the four networkd sockets).
+    This check also reads networkd's is-enabled state, so the next
+    failure says enabled-vs-active instead of only active-vs-inactive.
+    """
     if flavor == "iso-nogui":
         rc, out = vm.run("systemctl is-active systemd-networkd", timeout=60)
         active = out.strip() == "active"
@@ -906,15 +917,17 @@ def network_check(vm: VM, flavor: str = "iso-xfce") -> tuple[bool, str]:
         "NM=$(systemctl is-active NetworkManager); "
         "EN=$(systemctl is-enabled NetworkManager); "
         "ND=$(systemctl is-active systemd-networkd); "
-        "echo \"NM=$NM EN=$EN ND=$ND\"", timeout=60)
-    m = re.search(r"NM=(\S+) EN=(\S+) ND=(\S+)", out)
+        "NDE=$(systemctl is-enabled systemd-networkd); "
+        "echo \"NM=$NM EN=$EN ND=$ND NDE=$NDE\"", timeout=60)
+    m = re.search(r"NM=(\S+) EN=(\S+) ND=(\S+) NDE=(\S+)", out)
     if not m:
         return False, f"could not read network state: {out.strip()[:200]}"
-    nm, en, nd = m.groups()
-    ok = nm == "active" and en == "enabled" and nd == "inactive"
-    return ok, (f"NetworkManager {nm}/{en}, networkd {nd}" if ok else
+    nm, en, nd, nde = m.groups()
+    ok = nm == "active" and en == "enabled" and nd == "inactive" \
+        and nde == "disabled"
+    return ok, (f"NetworkManager {nm}/{en}, networkd {nd}/{nde}" if ok else
                 f"NetworkManager {nm}/{en} (want active/enabled), "
-                f"networkd {nd} (want inactive)")
+                f"networkd {nd}/{nde} (want inactive/disabled)")
 
 
 def theme_check(vm: VM, schema: str = "org.gnome.desktop.interface",

@@ -133,11 +133,19 @@ recipes ─ ci ─ plan (read flavors.toml) ─ core ─┬─ build[each select
   `systemd-vconsole-setup.service` had no reason recorded anywhere).
   A `network_check` asserts the intended network stack per flavor: on
   desktop flavors NetworkManager must be active and enabled and
-  systemd-networkd inactive, on nogui systemd-networkd must be active
+  systemd-networkd inactive *and disabled* (its `is-enabled` state is
+  read too, so the next failure says enabled-vs-active instead of only
+  active-vs-inactive), on nogui systemd-networkd must be active
   (its DHCP path) — a dead NetworkManager used to pass silently
   because `systemctl --failed` only lists units in a *failed* state
   (Jana, live QEMU 2026-12-07: NetworkManager down while the
   internet worked; the round-14 retest went 13/14 with NM broken).
+  Root cause of that failure, live-proved on the pr327 MATE ISO: the
+  preset disabled only the networkd service, never its four socket
+  units, so resolved's varlink-hook query socket-activated networkd at
+  boot and NM + networkd killed each other through NM's Conflicts=
+  (fixed in the recipe by preset-disabling the sockets, faseela-repo
+  PR #328).
   It does NOT gate releases — each
   flavor writes `verdict.md` + screendumps as `gui-test-<variant>`,
   and the report job aggregates them into one table.
