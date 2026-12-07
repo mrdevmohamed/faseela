@@ -201,6 +201,18 @@ finalize_final_root() {
         chroot "$FINAL_ROOT" /usr/bin/chmod 4750 /usr/libexec/dbus-daemon-launch-helper \
             || echo "final-root: WARNING chmod dbus-daemon-launch-helper failed" >&2
     fi
+    # pkexec (polkit) must be setuid root or it refuses to run at all
+    # ("pkexec must be setuid root", exit 127). Same bug class as the
+    # dbus launch-helper above: the bit is lost on the way into the final
+    # image (live-proven 2026-12-07: /usr/bin/pkexec was 0755 root:root,
+    # so the "Install Faseela" desktop icon — `pkexec calamares` — could
+    # never launch the installer). polkit ships it 4755 root:root (world
+    # executable: regular users run it to gain auth); restore the setuid
+    # bit here, once, after every package is present.
+    if [ -e "$FINAL_ROOT/usr/bin/pkexec" ]; then
+        chroot "$FINAL_ROOT" /usr/bin/chmod 4755 /usr/bin/pkexec \
+            || echo "final-root: WARNING chmod pkexec failed" >&2
+    fi
     install_recipes_snapshot
     # the final root must stand on its own: nothing of the seed or of the build
     # may have leaked in

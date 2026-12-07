@@ -80,6 +80,17 @@ check "finalize fixes the dbus launch-helper mode" "finalize_final_root && grep 
 rm -f "$F/usr/libexec/dbus-daemon-launch-helper"
 : > "$W/chroot-calls"
 check "finalize skips a missing launch helper" "finalize_final_root && ! grep -q dbus-daemon-launch-helper $W/chroot-calls"
+# pkexec must be setuid root (4755) or it exits 127 ("pkexec must be
+# setuid root") — live-proven 2026-12-07: the "Install Faseela" desktop
+# icon (`pkexec calamares`) could never launch the installer because the
+# bit was lost on the way into the final image. Same bug class as the
+# dbus launch-helper above.
+: > "$F/usr/bin/pkexec"
+: > "$W/chroot-calls"
+check "finalize fixes the pkexec mode" "finalize_final_root && grep -qx \"$F /usr/bin/chmod 4755 /usr/bin/pkexec\" $W/chroot-calls"
+rm -f "$F/usr/bin/pkexec"
+: > "$W/chroot-calls"
+check "finalize skips a missing pkexec" "finalize_final_root && ! grep -q 'bin/pkexec' $W/chroot-calls"
 # without the tools (or the dirs) finalize skips the rebuilds silently
 rm -rf "$F/usr/share/glib-2.0/schemas" "$F/usr/share/mime" "$F/usr/bin/glib-compile-schemas" "$F/usr/bin/update-mime-database"
 : > "$W/chroot-calls"
