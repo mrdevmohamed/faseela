@@ -177,9 +177,13 @@ recipes ─ ci ─ plan (read flavors.toml) ─ core ─┬─ build[each select
   frame, which put the old single-column sample on the desktop and
   made the first automated run report "sidebar never showed
   Welcome" while the screenshot proved Welcome was reached (run
-  47960479838). The click targets (the "Erase disk" radio, the
-  Users name field) are still calibrated on the manual test's
-  window and are re-proven by the next live run. Install failures
+  47960479838). The click targets are read off the live frame the
+  same way: the driver locates the "Erase disk" radio ring and the
+  Users name field in the Partitions / Users screenshots (measured
+  fractions only as fallbacks), because the wizard pages reflow
+  with the window height — fractions calibrated on the manual
+  test's 1024x570 window clicked empty space on the CI window and
+  run 47971447884 registered no partitioning choice. Install failures
   fail fast on Calamares' own log lines (F6 unpackfs `do_count`,
   P1 "no kernel in /boot", F7 rsync). v1 scope is MATE only, BIOS
   only, report-only (never gates a release); the installed keyboard

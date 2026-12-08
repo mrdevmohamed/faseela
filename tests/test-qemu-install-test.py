@@ -33,11 +33,25 @@ in a real run:
   proven in the manual test (F6 unpackfs do_count, P1 "no kernel in
   /boot", F7 rsync) — but a regex that also matches a success line
   would fail a good install.
+* Click targets: the "Erase disk" radio and the Users name field
+  are read off the live frame, not calibrated on one window — the
+  wizard pages reflow with the window height, so the manual test's
+  fractions (radio (0.202, 0.386), name field (0.295, 0.158) on a
+  1024x570 window) missed on the CI window and run 47971447884
+  clicked (335,367) at empty space, registering no partitioning
+  choice. EraseRadioTests / UsersFieldTests pin the detectors
+  against the real frames (the radio strip of
+  step-partitions-b.ppm, the name-field strip of the manual Users
+  screenshot): the fixed target lands ON the radio / inside the
+  field, the old target does NOT, and the measured CI fractions
+  survive only as fallbacks.
 * Wizard walk: the Users form is filled by Tab navigation after one
   XTEST click + a 15 s wait (typing too soon races the serial proxy
   and garbles the form, proven live). The test pins the exact
   key/type sequence and that the walk advances through all six
-  pages to the install.
+  pages to the install — and that, given the real Partitions and
+  Users frames, the two clicks land on the detected radio and
+  field, not on the old fractions.
 * Wait-install: success is Finish with no log failure; a log failure
   must fail fast instead of waiting out the 45 min timeout.
 * Greeter login as the installed user: the live flow logs in
@@ -95,7 +109,8 @@ class FakeVM:
     """Minimal stand-in for the GUI driver's VM: records probes, plays
     canned output, and writes synthetic screendumps."""
 
-    def __init__(self, run_script=None, tmp=None, ppm=None):
+    def __init__(self, run_script=None, tmp=None, ppm=None,
+                 ppm_by_shot=None):
         self.commands: list[str] = []
         self.checks: list[dict] = []
         self.shots: list[str] = []
@@ -105,6 +120,8 @@ class FakeVM:
         self._run_script = list(run_script or [])
         self._proc = None
         self._ppm = ppm  # bytes of a synthetic PPM, written by shot()
+        # Per-shot PPMs, by shot name (falls back to self._ppm).
+        self._ppm_by_shot = ppm_by_shot or {}
 
     def run(self, cmd, timeout=60):
         self.commands.append(cmd)
@@ -124,8 +141,9 @@ class FakeVM:
 
     def shot(self, name):
         self.shots.append(name)
-        if self._ppm is not None:
-            (self.out / f"{name}.ppm").write_bytes(self._ppm)
+        ppm = self._ppm_by_shot.get(name, self._ppm)
+        if ppm is not None:
+            (self.out / f"{name}.ppm").write_bytes(ppm)
         return {"distinct": 50, "black_pct": 5}
 
     def sendkey(self, key, hold_ms=500):
@@ -173,6 +191,21 @@ def make_ppm(step: int | None, labels: bool = True) -> bytes:
                         off = (y * w + x) * 3
                         data[off:off + 3] = white
     return b"P6\n1280 800\n255\n" + bytes(data)
+
+
+def paste_strip(fixture: Path, strip_x: int, strip_y: int) -> bytes:
+    """Paste a cropped strip fixture onto a lapis 1280x800 canvas at
+    its real coordinates, returning full-frame PPM bytes — the same
+    construction RealFrameTests._canvas uses, without the bar swap."""
+    raw = gzip.decompress(fixture.read_bytes())
+    header, pixels = raw.split(b"255\n", 1)
+    sw, sh = (int(v) for v in header.split()[1:3])
+    w, h = 1280, 800
+    canvas = bytearray(bytes((15, 25, 108)) * (w * h))
+    for y in range(sh):
+        off = ((strip_y + y) * w + strip_x) * 3
+        canvas[off:off + sw * 3] = pixels[y * sw * 3:(y + 1) * sw * 3]
+    return b"P6\n1280 800\n255\n" + bytes(canvas)
 
 
 class WinLineTests(unittest.TestCase):
@@ -369,6 +402,163 @@ class RealFrameTests(unittest.TestCase):
         self.assertGreater(band, 0)
 
 
+class EraseRadioTests(unittest.TestCase):
+    """Regression against the real failing frame of install-test run
+    47971447884 (ISO build 47965838664, head 911e6d2): the wizard
+    reached Partitions but the harness clicked (335,367) — empty
+    space on the 1024x520 CI window — and no partitioning choice was
+    ever registered ("No partitioning choice has been made yet").
+    The fixture is a cropped strip of step-partitions-b.ppm
+    (x 300..400, y 200..320), pasted onto a lapis 1280x800 canvas
+    at its real coordinates; the window is the real client rect
+    (129,167,1024,520). The two rings are Erase (334,237) and
+    Replace (334,296)."""
+
+    FIXTURE = REPO / "tests" / "fixtures" / "partitions-radios.ppm.gz"
+    STRIP_X, STRIP_Y = 300, 200
+    REAL_WIN = {"xid": "400001", "w": 1024, "h": 520, "x": 129, "y": 167,
+                "map": 2, "name": "Faseela Installer (as superuser)"}
+    # The manual frame's window (128,167,1024,520): the Partitions
+    # page there has three choices; the fixture is a strip of
+    # shot-a3-3.ppm (x 300..400, y 200..480), which holds the
+    # Alongside (338,241) and Replace (338,300) rings plus the
+    # "Encrypt system" checkbox at (338,455) — Erase is not rendered
+    # there because a choice was already made.
+    CHECKBOX_FIXTURE = (REPO / "tests" / "fixtures"
+                        / "partitions-checkbox.ppm.gz")
+    MANUAL_WIN = {"xid": "400001", "w": 1024, "h": 520, "x": 128, "y": 167,
+                  "map": 2, "name": "Faseela Installer (as superuser)"}
+
+    def _parsed_canvas(self, fixture, strip_x, strip_y):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "frame.ppm"
+            p.write_bytes(paste_strip(fixture, strip_x, strip_y))
+            return install._read_ppm(p)
+
+    def test_real_ci_frame_finds_both_rings_erase_on_top(self):
+        ppm = self._parsed_canvas(self.FIXTURE, self.STRIP_X, self.STRIP_Y)
+        assert ppm is not None
+        self.assertEqual(install._radio_rings(ppm, self.REAL_WIN),
+                         [(334, 237), (334, 296)])
+        self.assertEqual(install._find_erase_radio(ppm, self.REAL_WIN),
+                         (334, 237))
+
+    def test_old_click_is_not_on_any_ring(self):
+        # The regression's mechanism, pinned: the old target
+        # (335,367) is 130 px below the Erase ring — empty space on
+        # the CI window — so the click registered no choice.
+        ppm = self._parsed_canvas(self.FIXTURE, self.STRIP_X, self.STRIP_Y)
+        assert ppm is not None
+        rings = install._radio_rings(ppm, self.REAL_WIN)
+        self.assertTrue(rings)
+        self.assertTrue(all(abs(367 - cy) > 20 for _, cy in rings))
+
+    def test_no_rings_on_welcome_frame(self):
+        # The ring detector is Partitions-page-specific: on the
+        # Welcome frame the radio strip holds only lapis.
+        ppm = self._parsed_canvas(RealFrameTests.FIXTURE,
+                                  RealFrameTests.STRIP_X,
+                                  RealFrameTests.STRIP_Y)
+        assert ppm is not None
+        self.assertEqual(install._radio_rings(ppm, self.REAL_WIN), [])
+        self.assertIsNone(install._find_erase_radio(ppm, self.REAL_WIN))
+
+    def test_manual_frame_finds_rings_and_rejects_checkbox(self):
+        # Alongside and Replace are found; the "Encrypt system"
+        # checkbox (a 14 px square whose top edge is a straight run,
+        # not a circle arc) is rejected.
+        ppm = self._parsed_canvas(self.CHECKBOX_FIXTURE,
+                                  self.STRIP_X, self.STRIP_Y)
+        assert ppm is not None
+        rings = install._radio_rings(ppm, self.MANUAL_WIN)
+        self.assertEqual(rings, [(338, 241), (338, 300)])
+        self.assertTrue(all(abs(455 - cy) > 20 for _, cy in rings))
+
+    def test_fallback_fraction_lands_on_detected_ring(self):
+        # The measured CI fraction is a sane fallback: it lands
+        # within 3 px of the detected Erase ring.
+        ppm = self._parsed_canvas(self.FIXTURE, self.STRIP_X, self.STRIP_Y)
+        assert ppm is not None
+        detected = install._find_erase_radio(ppm, self.REAL_WIN)
+        assert detected is not None
+        fx = self.REAL_WIN["x"] + int(
+            install._ERASE_RADIO_FRAC[0] * self.REAL_WIN["w"])
+        fy = self.REAL_WIN["y"] + int(
+            install._ERASE_RADIO_FRAC[1] * self.REAL_WIN["h"])
+        self.assertLessEqual(abs(fx - detected[0]), 3)
+        self.assertLessEqual(abs(fy - detected[1]), 3)
+
+    def test_finders_return_none_without_a_frame(self):
+        self.assertIsNone(install._find_erase_radio(None, self.REAL_WIN))
+        self.assertIsNone(install._find_users_name_field(None, self.REAL_WIN))
+
+
+class UsersFieldTests(unittest.TestCase):
+    """The Users name field on the real frame: the manual test's
+    shot-a3-4.ppm has the 1024x520 window at (129,171), and the
+    name field box is x 334..531, y 211..232 — centre (432,221).
+    The old fraction (0.295, 0.158) clicked (431,249), 28 px below
+    the field, on the login label. The fixture is a cropped strip
+    of that screenshot (x 320..560, y 180..245), pasted onto a lapis
+    1280x800 canvas at its real coordinates."""
+
+    FIXTURE = REPO / "tests" / "fixtures" / "users-name-field.ppm.gz"
+    STRIP_X, STRIP_Y = 320, 180
+    REAL_WIN = {"xid": "400001", "w": 1024, "h": 520, "x": 129, "y": 171,
+                "map": 2, "name": "Faseela Installer (as superuser)"}
+
+    def _parsed_canvas(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "frame.ppm"
+            p.write_bytes(paste_strip(self.FIXTURE, self.STRIP_X,
+                                      self.STRIP_Y))
+            return install._read_ppm(p)
+
+    def test_real_frame_finds_name_field(self):
+        ppm = self._parsed_canvas()
+        assert ppm is not None
+        self.assertEqual(install._users_field_box(ppm, self.REAL_WIN),
+                         (334, 531, 211, 232))
+        self.assertEqual(install._find_users_name_field(ppm, self.REAL_WIN),
+                         (432, 221))
+
+    def test_old_click_is_outside_the_field_box(self):
+        # The regression's mechanism, pinned: the old target
+        # (431,249) is below the field box (bottom y=232).
+        ppm = self._parsed_canvas()
+        assert ppm is not None
+        box = install._users_field_box(ppm, self.REAL_WIN)
+        assert box is not None
+        x0, x1, y0, y1 = box
+        self.assertFalse(x0 <= 431 <= x1 and y0 <= 249 <= y1)
+
+    def test_no_field_on_welcome_frame(self):
+        # The field detector is Users-page-specific: on the Welcome
+        # frame the content area holds no pure-white field.
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "frame.ppm"
+            p.write_bytes(paste_strip(RealFrameTests.FIXTURE,
+                                      RealFrameTests.STRIP_X,
+                                      RealFrameTests.STRIP_Y))
+            ppm = install._read_ppm(p)
+        assert ppm is not None
+        self.assertIsNone(install._users_field_box(ppm, self.REAL_WIN))
+        self.assertIsNone(
+            install._find_users_name_field(ppm, self.REAL_WIN))
+
+    def test_fallback_fraction_lands_inside_the_field_box(self):
+        ppm = self._parsed_canvas()
+        assert ppm is not None
+        box = install._users_field_box(ppm, self.REAL_WIN)
+        assert box is not None
+        x0, x1, y0, y1 = box
+        fx = self.REAL_WIN["x"] + int(
+            install._USERS_NAME_FRAC[0] * self.REAL_WIN["w"])
+        fy = self.REAL_WIN["y"] + int(
+            install._USERS_NAME_FRAC[1] * self.REAL_WIN["h"])
+        self.assertTrue(x0 <= fx <= x1 and y0 <= fy <= y1)
+
+
 class GuestScriptTests(unittest.TestCase):
     def test_guest_sources_compile(self):
         for name, src in (("xwin", install.XWIN_SOURCE),
@@ -454,11 +644,17 @@ class WizardWalkTests(unittest.TestCase):
         self.steps = iter(["Location", "Keyboard", "Partitions",
                            "Users", "Summary", "Install"])
 
-    def _patch_wizard(self, vm):
+    def _patch_wizard(self, vm, clicks=None):
         def wizard_step(vm_, label="wizard"):
             return next(self.steps)
         ocr = {"erase-check": "After: erase disk\n",
                "summary": "This is an overview\nErase disk\n"}
+
+        def xtest_click(vm_, x, y):
+            if clicks is not None:
+                clicks.append((x, y))
+            return "xtest click 335,360 x1 -> pointer root=335,360"
+
         patches = [
             mock.patch.object(install, "wizard_step",
                               side_effect=wizard_step),
@@ -467,8 +663,7 @@ class WizardWalkTests(unittest.TestCase):
             mock.patch.object(install, "calamares_window",
                               return_value=dict(WIN)),
             mock.patch.object(install, "xtest_click",
-                              return_value="xtest click 335,360 x1 -> "
-                              "pointer root=335,360"),
+                              side_effect=xtest_click),
             mock.patch.object(install.time, "sleep", lambda s: None),
         ]
         for p in patches:
@@ -488,6 +683,25 @@ class WizardWalkTests(unittest.TestCase):
         # each, hostname left at its default.
         self.assertEqual(vm.typed, ["Test User", "test", "test", "test"])
         self.assertEqual(vm.keys.count("tab"), 4)
+
+    def test_walk_clicks_detected_targets(self):
+        # The walk reads the Erase radio and the Users name field off
+        # the live frame: with the real Partitions and Users canvases
+        # as the shots, the clicks land on the detected (334,237)
+        # and (432,221) — not on the fallback fractions, which on
+        # this mocked 1024x570 window would click (333,218) and
+        # (431,194).
+        clicks: list[tuple[int, int]] = []
+        vm = FakeVM(ppm_by_shot={
+            "partitions": paste_strip(EraseRadioTests.FIXTURE,
+                                     EraseRadioTests.STRIP_X,
+                                     EraseRadioTests.STRIP_Y),
+            "users": paste_strip(UsersFieldTests.FIXTURE,
+                                 UsersFieldTests.STRIP_X,
+                                 UsersFieldTests.STRIP_Y)})
+        self._patch_wizard(vm, clicks)
+        self.assertTrue(install.walk_wizard(vm))
+        self.assertEqual(clicks, [(334, 237), (432, 221)])
 
     def test_stuck_page_fails_the_walk(self):
         vm = FakeVM()
