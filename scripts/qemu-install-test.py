@@ -53,13 +53,19 @@ guessed:
     eight slots — with measured fractions (first 0.19, step 0.075
     of the client rect) only as a fallback when the labels cannot
     be read, so the mapping follows the window's real size.
-  * Click targets are computed from the Calamares window's live
-    geometry (recursive X-tree walk, same as the GUI driver's
-    xprobe.py) with fractions calibrated on the manual test's
-    1280x800 screenshots: "Erase disk" radio (0.202, 0.386), Users
-    name field (0.295, 0.158). The window sits at the same place on
-    every boot of the same ISO (verified across the manual test's
-    boots 1/3/4), so the fractions are stable.
+  * Click targets are read off the live frame, not calibrated on
+    one window: the "Erase disk" radio ring and the Users name field
+    are located in the Partitions / Users screenshots (the ring
+    detector and the field detector below), because the wizard pages
+    reflow with the window height — a 1024x520 CI window puts the
+    radio at relative (0.201, 0.137) and the name field at (0.296,
+    0.096), while the manual test's 1024x570 window put them at
+    (0.202, 0.386) and (0.295, 0.158). Fractions calibrated on the
+    manual window missed on the CI window: run 47971447884 clicked
+    (335,367) at empty space and no partitioning choice was ever
+    registered ("No partitioning choice has been made yet"). The
+    measured CI fractions survive only as fallbacks, used when the
+    frame cannot be read, and the log says which path was taken.
   * The Users form is filled by Tab navigation (proven reliable once
     focus is in the form): the name field gets one XTEST click, then
     a 15 s wait before typing — XTEST clicks race the serial proxy,
@@ -93,6 +99,7 @@ from __future__ import annotations
 import argparse
 import base64
 import importlib.util
+import itertools
 import json
 import os
 import re
@@ -166,10 +173,25 @@ _SIDEBAR_GOLD_FRAC = 0.5
 _SIDEBAR_LABEL_WHITE_FRAC = 0.015
 _SIDEBAR_FIRST_ROW_FRAC = 0.19
 _SIDEBAR_ROW_STEP_FRAC = 0.075
-# Click targets, same calibration: "Erase disk" radio circle and the
-# Users name field, as fractions of the window rect.
-_ERASE_RADIO_FRAC = (0.202, 0.386)
-_USERS_NAME_FRAC = (0.295, 0.158)
+# Radio strip, as fractions of the window rect: the radios sit just
+# right of the sidebar (content starts ~0.19) and left of their
+# icons (~0.23); the strip starts below the storage-device row
+# (~0.10) and ends above the "Current:" bar (~0.75). Measured on
+# the real 1024x520 CI window (run 47971447884) and the manual
+# 1024x570 window; the strip is wide enough to hold both.
+_RADIO_STRIP_X0_FRAC = 0.19
+_RADIO_STRIP_X1_FRAC = 0.21
+_RADIO_STRIP_Y0_FRAC = 0.10
+_RADIO_STRIP_Y1_FRAC = 0.75
+# Click-target FALLBACK fractions, measured on the real 1024x520 CI
+# window (run 47971447884's step-partitions-b.ppm: Erase radio
+# centre (334,237) of a 1024x520 window at (129,167); Users name
+# field centre (432,221) of a 1024x520 window at (129,171) in the
+# manual test's shot-a3-4.ppm). Used only when the live frame
+# cannot be read — the detectors below are primary, because the
+# same radio measured (0.202, 0.386) on the manual 1024x570 window.
+_ERASE_RADIO_FRAC = (0.201, 0.137)
+_USERS_NAME_FRAC = (0.296, 0.096)
 
 # Failure strings in the Calamares debug log (all proven live in the
 # manual test: F6 unpackfs do_count, P1 finalize no-kernel, F7 rsync).
@@ -427,6 +449,183 @@ def _is_white(px: tuple[int, int, int] | None) -> bool:
     return r > 200 and g > 200 and b > 200
 
 
+def _is_pure_white(px: tuple[int, int, int] | None) -> bool:
+    """Exactly (255,255,255) — the Users text fields. Distinct from
+    _is_white above: the page background is (239,239,239), which
+    passes >200 but is not a field."""
+    return px is not None and px[0] == 255 and px[1] == 255 and px[2] == 255
+
+
+def _is_lapis(px: tuple[int, int, int] | None) -> bool:
+    """Sidebar blue (#0F196C): excluded from "ring dark" below — the
+    sidebar's right edge sits inside the radio strip on some boots
+    (x=323 in the manual frame) and would otherwise flood it."""
+    return px is not None and px[0] < 50 and px[1] < 70 and 80 < px[2] < 140
+
+
+def _is_ring_dark(px: tuple[int, int, int] | None) -> bool:
+    """A radio circle's outline pixel: medium gray (#A7A7A7) on the
+    page's light background (#EFEFEF). Not the sidebar lapis, and
+    not the page background itself."""
+    return px is not None and max(px) < 205 and not _is_lapis(px)
+
+
+def _radio_rings(ppm: tuple[int, int, bytes],
+                 win: dict) -> list[tuple[int, int]]:
+    """Radio-button rings on the Partitions page: row-groups of
+    ring-dark pixels in the radio column strip, filtered to circle
+    outlines. Returns the ring centres top to bottom. A group is a
+    ring when it is 10-18 px tall and wide, holds >= 20 dark pixels,
+    has a non-dark centre (hollow — a selected ring's filled centre
+    dot also fails this, so a solid blob is rejected), and its top
+    and bottom dark runs are short (<= 9 px — the arc of a circle;
+    the "Encrypt system" checkbox's top edge is a 14 px straight
+    run). Partitions-page-specific by design: the strip there holds
+    only the radios (their icons sit right of the strip)."""
+    x0 = win["x"] + int(_RADIO_STRIP_X0_FRAC * win["w"])
+    x1 = win["x"] + int(_RADIO_STRIP_X1_FRAC * win["w"])
+    y0 = win["y"] + int(_RADIO_STRIP_Y0_FRAC * win["h"])
+    y1 = win["y"] + int(_RADIO_STRIP_Y1_FRAC * win["h"])
+    groups: list[tuple[int, int]] = []
+    cur: list[int] | None = None
+    for y in range(y0, y1 + 1):
+        has = any(_is_ring_dark(_ppm_pixel(ppm, x, y))
+                  for x in range(x0, x1 + 1))
+        if has:
+            if cur is None:
+                cur = [y, y]
+            elif y - cur[1] <= 2:
+                cur[1] = y
+            else:
+                groups.append((cur[0], cur[1]))
+                cur = [y, y]
+        elif cur is not None and y - cur[1] > 2:
+            groups.append((cur[0], cur[1]))
+            cur = None
+    if cur is not None:
+        groups.append((cur[0], cur[1]))
+    rings: list[tuple[int, int]] = []
+    for a, b in groups:
+        if not 10 <= b - a + 1 <= 18:
+            continue
+        xs = [x for y in range(a, b + 1) for x in range(x0, x1 + 1)
+              if _is_ring_dark(_ppm_pixel(ppm, x, y))]
+        if len(xs) < 20:
+            continue
+        if max(xs) - min(xs) < 10 or max(xs) - min(xs) > 18:
+            continue
+        # Bbox centre, not the mean of the dark pixels: the left arc
+        # is thicker than the right on the manual frame, which pulls
+        # the mean a pixel off the ring's true centre.
+        cx = (min(xs) + max(xs)) // 2
+        cy = (a + b) // 2
+        if _is_ring_dark(_ppm_pixel(ppm, cx, cy)):
+            continue  # solid blob, not a hollow ring
+        top_run = max(
+            (len(list(g)) for k, g in itertools.groupby(
+                [_is_ring_dark(_ppm_pixel(ppm, x, a))
+                 for x in range(x0, x1 + 1)]) if k),
+            default=0)
+        bot_run = max(
+            (len(list(g)) for k, g in itertools.groupby(
+                [_is_ring_dark(_ppm_pixel(ppm, x, b))
+                 for x in range(x0, x1 + 1)]) if k),
+            default=0)
+        if top_run > 9 or bot_run > 9:
+            continue  # straight edge (checkbox), not a circle arc
+        rings.append((cx, cy))
+    return sorted(rings, key=lambda p: p[1])
+
+
+def _find_erase_radio(ppm: tuple[int, int, bytes] | None,
+                      win: dict) -> tuple[int, int] | None:
+    """The "Erase disk" radio centre on the Partitions page, or None
+    when the frame cannot be read. The CI disk is always a fresh
+    unpartitioned 12G qcow2 (the driver creates it), so the page
+    shows exactly two choices — Erase on top, Replace below — and
+    the topmost ring is Erase. No OCR label matching: the 3-choice
+    page (a pre-partitioned disk) never occurs in CI, and the
+    existing Summary check ("Erase disk" in the summary) would catch
+    a wrong choice loudly."""
+    if ppm is None:
+        return None
+    rings = _radio_rings(ppm, win)
+    return rings[0] if rings else None
+
+
+def _longest_pure_white_run(ppm: tuple[int, int, bytes], y: int,
+                            x0: int, x1: int) -> tuple[int, int] | None:
+    """The longest run of pure-white pixels on row y between x0 and
+    x1, as (start, end) inclusive, or None."""
+    best: tuple[int, int] | None = None
+    cur: list[int] | None = None
+    for x in range(x0, x1 + 1):
+        if _is_pure_white(_ppm_pixel(ppm, x, y)):
+            if cur is None:
+                cur = [x, x]
+            else:
+                cur[1] = x
+        elif cur is not None:
+            if best is None or cur[1] - cur[0] > best[1] - best[0]:
+                best = (cur[0], cur[1])
+            cur = None
+    if cur is not None and (best is None or cur[1] - cur[0] > best[1] - best[0]):
+        best = (cur[0], cur[1])
+    return best
+
+
+def _users_field_box(ppm: tuple[int, int, bytes],
+                     win: dict) -> tuple[int, int, int, int] | None:
+    """The topmost text-field box on the Users page as
+    (x0, x1, y0, y1), or None. The page background is #EFEFEF and
+    the fields are pure white, so the topmost row with a long white
+    run is inside the name field; the box is expanded up/down while
+    rows keep white runs, so a filled field (its text splits the
+    run) still resolves to the whole box. Only called on the Users
+    page: on other pages the same scan finds unrelated white areas."""
+    x0 = win["x"] + int(_RADIO_STRIP_X0_FRAC * win["w"])
+    x1 = win["x"] + win["w"] - 1
+    y0 = win["y"]
+    y1 = win["y"] + win["h"] - 1
+    ystar = None
+    xstart = xend = None
+    for y in range(y0, y1 + 1):
+        run = _longest_pure_white_run(ppm, y, x0, x1)
+        if run is not None and run[1] - run[0] + 1 >= 100:
+            ystar, xstart, xend = y, run[0], run[1]
+            break
+    if ystar is None:
+        return None
+    ytop = ystar
+    while ytop > y0:
+        run = _longest_pure_white_run(ppm, ytop - 1, x0, x1)
+        if run is None or run[1] - run[0] + 1 < 50 or run[1] < xstart or run[0] > xend:
+            break
+        ytop -= 1
+        xstart, xend = min(xstart, run[0]), max(xend, run[1])
+    ybot = ystar
+    while ybot < y1:
+        run = _longest_pure_white_run(ppm, ybot + 1, x0, x1)
+        if run is None or run[1] - run[0] + 1 < 50 or run[1] < xstart or run[0] > xend:
+            break
+        ybot += 1
+        xstart, xend = min(xstart, run[0]), max(xend, run[1])
+    return (xstart, xend, ytop, ybot)
+
+
+def _find_users_name_field(ppm: tuple[int, int, bytes] | None,
+                           win: dict) -> tuple[int, int] | None:
+    """Centre of the Users name field, or None when the frame cannot
+    be read."""
+    if ppm is None:
+        return None
+    box = _users_field_box(ppm, win)
+    if box is None:
+        return None
+    x0, x1, y0, y1 = box
+    return ((x0 + x1) // 2, (y0 + y1) // 2)
+
+
 def _gold_runs(ppm: tuple[int, int, bytes], x0: int, x1: int,
               y0: int, y1: int) -> list[tuple[int, int]]:
     """Runs of rows where the gold fraction across [x0, x1) exceeds
@@ -660,15 +859,24 @@ def walk_wizard(vm: VM) -> bool:
     if not _advance(vm, "alt-n", "Partitions"):
         return False
     # "Erase disk": the only XTEST click in the wizard (the radio has
-    # no mnemonic). Coordinates come from the live window geometry.
+    # no mnemonic). The target is read off the live frame — the radio
+    # ring in the Partitions screenshot — with the measured fraction
+    # as fallback when the frame cannot be read.
     win = calamares_window(vm)
     if win is None:
         vm.check("Erase disk selected", False, "installer window gone")
         return False
-    x = win["x"] + int(_ERASE_RADIO_FRAC[0] * win["w"])
-    y = win["y"] + int(_ERASE_RADIO_FRAC[1] * win["h"])
+    vm.shot("partitions")
+    target = _find_erase_radio(_read_ppm(vm.out / "partitions.ppm"), win)
+    if target is not None:
+        x, y = target
+        how = f"radio detected at {x},{y}"
+    else:
+        x = win["x"] + int(_ERASE_RADIO_FRAC[0] * win["w"])
+        y = win["y"] + int(_ERASE_RADIO_FRAC[1] * win["h"])
+        how = "radio not detected, fallback fraction"
     report = xtest_click(vm, x, y)
-    log(f"erase-disk click: {report}")
+    log(f"erase-disk click: {report} ({how})")
     # The "After:" plan bar appears only once a mode is chosen.
     chosen = False
     for _ in range(6):
@@ -678,7 +886,8 @@ def walk_wizard(vm: VM) -> bool:
             break
         time.sleep(10)
     vm.check("Erase disk selected (After: plan appears)", chosen,
-             report if chosen else "no 'After:' plan after the click")
+             report if chosen
+             else f"no 'After:' plan after the click at {x},{y} ({how})")
     if not chosen:
         return False
     if not _advance(vm, "alt-n", "Users"):
@@ -686,14 +895,23 @@ def walk_wizard(vm: VM) -> bool:
     # Users form by Tab navigation (proven reliable once focus is in
     # the form). One XTEST click focuses the name field; typing too
     # soon races the serial proxy and garbles the form (proven live),
-    # so wait 15 s after the click before typing.
+    # so wait 15 s after the click before typing. The field is
+    # located in the live Users screenshot, with the measured
+    # fraction as fallback when the frame cannot be read.
     win = calamares_window(vm)
     if win is None:
         vm.check("Users form accepted", False, "installer window gone")
         return False
-    x = win["x"] + int(_USERS_NAME_FRAC[0] * win["w"])
-    y = win["y"] + int(_USERS_NAME_FRAC[1] * win["h"])
-    log(f"name-field click: {xtest_click(vm, x, y)}")
+    vm.shot("users")
+    target = _find_users_name_field(_read_ppm(vm.out / "users.ppm"), win)
+    if target is not None:
+        x, y = target
+        how = f"name field detected at {x},{y}"
+    else:
+        x = win["x"] + int(_USERS_NAME_FRAC[0] * win["w"])
+        y = win["y"] + int(_USERS_NAME_FRAC[1] * win["h"])
+        how = "name field not detected, fallback fraction"
+    log(f"name-field click: {xtest_click(vm, x, y)} ({how})")
     time.sleep(15)
     vm.type_text(INSTALL_NAME)
     vm.sendkey("tab", 300)
