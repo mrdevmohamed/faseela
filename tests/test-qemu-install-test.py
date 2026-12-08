@@ -138,6 +138,7 @@ class FakeVM:
         self.checks: list[dict] = []
         self.shots: list[str] = []
         self.keys: list[str] = []
+        self.key_holds: list[tuple[str, int]] = []
         self.typed: list[str] = []
         self.out = Path(tmp or tempfile.mkdtemp())
         self._run_script = list(run_script or [])
@@ -171,6 +172,7 @@ class FakeVM:
 
     def sendkey(self, key, hold_ms=500):
         self.keys.append(key)
+        self.key_holds.append((key, hold_ms))
 
     def type_text(self, text):
         self.typed.append(text)
@@ -864,6 +866,23 @@ class WizardWalkTests(unittest.TestCase):
         # each, hostname left at its default.
         self.assertEqual(vm.typed, ["Test User", "test", "test", "test"])
         self.assertEqual(vm.keys.count("tab"), 4)
+
+    def test_wizard_mnemonics_use_a_short_hold(self):
+        # Regression: run 48110295034 — the 500 ms Alt+N hold sat
+        # exactly on MATE's 500 ms key-repeat delay
+        # (org.mate.peripherals-keyboard, repeat on), so one extra
+        # Alt+N fired and the wizard overshot Location to Keyboard
+        # before the Location wait ever saw Location. Mnemonics must
+        # be sent with a hold far below the repeat delay.
+        vm = FakeVM()
+        self._patch_wizard(vm)
+        self.assertTrue(install.walk_wizard(vm))
+        mnemonics = [(k, h) for k, h in vm.key_holds
+                     if k in ("alt-n", "alt-i")]
+        self.assertTrue(mnemonics)
+        for key, hold in mnemonics:
+            self.assertLess(hold, 500, key)
+            self.assertEqual(hold, install._MNEMONIC_HOLD_MS, key)
 
     def test_install_confirm_dialog_must_be_confirmed(self):
         # The regression: run 47996620026 — Alt+I opened the

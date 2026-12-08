@@ -36,7 +36,13 @@ guessed:
     helper below is the one the manual test proved). Wizard pages are
     advanced with the mnemonics Alt+N (Next) and Alt+I (Install) —
     XTEST button clicks on Next/Install are unreliable (proven live),
-    the mnemonics always work. QEMU `sendkey` names are lowercase
+    the mnemonics always work. The mnemonics are sent with a 100 ms
+    hold: MATE's key repeat is on with a 500 ms delay
+    (org.mate.peripherals-keyboard, upstream default), and the old
+    500 ms hold sat exactly on that boundary — on run 48110295034
+    one extra Alt+N fired and the wizard overshot Location to
+    Keyboard, so the Location wait timed out on a page already left.
+    QEMU `sendkey` names are lowercase
     (`down`/`spc`, not `Down`/`space`).
   * The current wizard page is read from the sidebar highlight, not
     from OCR and not from the window title (which never changes):
@@ -157,6 +163,16 @@ GUEST_ENV = _gui.GUEST_ENV
 # 240 min; the driver deadline is ~150 min.
 # --------------------------------------------------------------------------
 WIZARD_WAIT = 180          # one wizard page transition
+# QEMU sendkey hold for the wizard mnemonics Alt+N / Alt+I: MATE's
+# key repeat is on with a 500 ms delay (org.mate.peripherals-keyboard,
+# upstream default), so the old 500 ms hold sat exactly on the repeat
+# boundary — on run 48110295034 one extra Alt+N fired and the wizard
+# overshot Location to Keyboard before the Location wait ever saw
+# Location. 100 ms is QEMU's own default hold (what type_text already
+# uses, proven under KVM and TCG) and sits 5x below the delay, so no
+# repeat can fire. Enter/Tab keeps its old hold: an Enter repeat on
+# the confirm dialog / Install page is harmless, and Tab is 300 ms.
+_MNEMONIC_HOLD_MS = 100
 INSTALL_TIMEOUT = 2700     # 45 min: rsync copy of ~5 GB under KVM
 GLOBAL_DEADLINE = 9_000    # ~150 min from driver start
 POWER_MANAGER_WAIT = 150   # mate-power-manager must outlive ~40 s
@@ -1054,8 +1070,11 @@ def launch_calamares(vm: VM) -> bool:
 
 
 def _advance(vm: VM, key: str, step: str) -> bool:
-    """Send a wizard mnemonic and wait for the next step."""
-    vm.sendkey(key, 500)
+    """Send a wizard mnemonic and wait for the next step. The hold
+    is short on purpose: a 500 ms hold sits on MATE's 500 ms
+    key-repeat delay and one extra mnemonic can fire, overshooting
+    a page (run 48110295034)."""
+    vm.sendkey(key, _MNEMONIC_HOLD_MS)
     ok = wait_wizard_step(vm, step)
     vm.check(f"wizard reaches {step}", ok,
              f"sidebar highlight: {step}" if ok
@@ -1074,7 +1093,7 @@ def _confirm_install(vm: VM) -> bool:
     it. A future Calamares without the dialog falls through to the
     Install wait directly — only fail when neither the dialog nor
     the Install page appears."""
-    vm.sendkey("alt-i", 500)
+    vm.sendkey("alt-i", _MNEMONIC_HOLD_MS)
     win = calamares_window(vm)
     if win is None:
         vm.check("wizard reaches Install", False, "installer window gone")
