@@ -448,6 +448,70 @@ class ThemeCheckTests(unittest.TestCase):
         ok, _ = driver.theme_check(vm, icon="Cosmic")
         self.assertFalse(ok)
 
+    def test_dconf_warnings_before_values_are_ignored(self):
+        # Regression: install-test run 48137937901 — in the disk phase
+        # dconf warned (unable to create /run/user/1000/dconf) before
+        # each gsettings value, and the check read the first warning
+        # as gtk-theme while 'Faseela-Dark' / 'Faseela' were present
+        # further down. Only quoted lines are values.
+        warning = ("(process:710): dconf-CRITICAL **: 21:24:39.835: "
+                   "unable to create directory '/run/user/1000/dconf': "
+                   "Permission denied.  dconf will not work properly.\n")
+        vm = FakeVM(run_script=[warning + "'Faseela-Dark'\n" + warning
+                                + "'Faseela'\n"])
+        ok, detail = driver.theme_check(vm)
+        self.assertTrue(ok, detail)
+        self.assertEqual(detail, "gtk-theme='Faseela-Dark' "
+                                 "icon-theme='Faseela'")
+
+    def test_warnings_without_values_fail(self):
+        warning = ("(process:710): dconf-CRITICAL **: 21:24:39.835: "
+                   "unable to create directory '/run/user/1000/dconf': "
+                   "Permission denied.\n")
+        vm = FakeVM(run_script=[warning + warning])
+        ok, detail = driver.theme_check(vm)
+        self.assertFalse(ok)
+        self.assertEqual(detail, "gtk-theme='?' icon-theme='?'")
+
+
+class GuestEnvTests(unittest.TestCase):
+    """The runtime dir is per-UID: the live user is uid 1000, the
+    installed user is uid 1001 (Calamares useradd without -u while
+    live still exists). Install-test run 48137937901 failed audio +
+    theme in the disk phase because the checks used /run/user/1000,
+    which never exists on the installed system."""
+
+    def test_default_env_is_live_uid_1000(self):
+        self.assertIn("/run/user/1000", driver.GUEST_ENV)
+        self.assertEqual(driver.GUEST_ENV, driver.guest_env())
+        self.assertEqual(driver.guest_env(1000), driver.GUEST_ENV)
+
+    def test_installed_uid_env(self):
+        env = driver.guest_env(1001)
+        self.assertIn("XDG_RUNTIME_DIR=/run/user/1001", env)
+        self.assertIn("DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1001/bus",
+                      env)
+        self.assertNotIn("/run/user/1000", env)
+
+
+class AudioCheckEnvTests(unittest.TestCase):
+    """audio_check must run under the caller's session env: the
+    installed disk phase passes the installed user's env, or pactl
+    looks for its socket in the wrong runtime dir (run 48137937901)."""
+
+    def test_default_env_is_live(self):
+        vm = FakeVM(run_script=["AUDIO-OK"])
+        ok, _ = driver.audio_check(vm)
+        self.assertTrue(ok)
+        self.assertIn("/run/user/1000", vm.commands[0])
+
+    def test_installed_env_is_used(self):
+        vm = FakeVM(run_script=["AUDIO-OK"])
+        ok, _ = driver.audio_check(vm, env=driver.guest_env(1001))
+        self.assertTrue(ok)
+        self.assertIn("/run/user/1001", vm.commands[0])
+        self.assertNotIn("/run/user/1000", vm.commands[0])
+
 
 class SerialFakeVM:
     """Stand-in for driver.VM's serial side: a canned transcript that
