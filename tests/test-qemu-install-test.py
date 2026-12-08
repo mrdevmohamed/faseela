@@ -1023,6 +1023,30 @@ class WizardWalkTests(unittest.TestCase):
         self.assertTrue(any(not c["ok"] for c in vm.checks))
 
 
+class LaunchCalamaresTests(unittest.TestCase):
+    def test_calamares_launched_with_qemu_boot_test(self):
+        # Regression: run 48120558407 — the install completed but
+        # the disk phase never saw a serial login prompt: finalize.sh
+        # only adds console=ttyS0 to the installed grub.cfg when
+        # FASEELA_QEMU_BOOT_TEST=1, and the driver never set it, so
+        # the installed kernel booted with no serial console and
+        # systemd never spawned serial-getty@ttyS0. The var must ride
+        # along in the `doas env ... calamares` launch (doas strips
+        # the session env — the driver already passes the GUI vars
+        # this way).
+        vm = FakeVM(run_script=["4755", "launched"])
+        with mock.patch.object(install, "calamares_window",
+                               return_value=dict(WIN)), \
+             mock.patch.object(install, "wizard_step",
+                               return_value="Welcome"), \
+             mock.patch.object(install, "ocr_text", return_value=""), \
+             mock.patch.object(install.time, "sleep", lambda s: None):
+            self.assertTrue(install.launch_calamares(vm))
+        launch = [c for c in vm.commands if "calamares -d" in c]
+        self.assertEqual(len(launch), 1)
+        self.assertIn("FASEELA_QEMU_BOOT_TEST=1", launch[0])
+
+
 class WaitInstallTests(unittest.TestCase):
     def test_finish_with_clean_log_passes(self):
         vm = FakeVM()

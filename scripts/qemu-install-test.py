@@ -101,6 +101,15 @@ guessed:
     the sidebar reaching Finish with no failure signal — the
     disk-boot phase is the independent gate, so a misread finish
     still fails loudly there (no kernel / no user / no desktop).
+  * Calamares is launched with FASEELA_QEMU_BOOT_TEST=1: the
+    installed grub.cfg only gets a serial console (console=ttyS0)
+    when finalize.sh sees that variable, and the disk-boot phase
+    waits for the serial login prompt — without it the installed
+    kernel boots with no serial console, systemd never spawns
+    serial-getty@ttyS0, and wait_login times out after 300 s on a
+    system that booted fine (run 48120558407). Test-only by design
+    (the finalize.sh/install.sh guard) and never written to
+    ordinary installations.
   * The disk is virtio-blk, not IDE: the manual test hit an
     unaligned-write rejection on the QEMU 8.2.2 IDE (`-hda`) device
     model (F7 — ext4 remounted the target read-only mid-copy);
@@ -1025,10 +1034,20 @@ def launch_calamares(vm: VM) -> bool:
     # doas strips the session env, so pass it explicitly — the exact
     # incantation the manual test used (plain `doas calamares` dies
     # with `qt.qpa.xcb: could not connect to display :0`).
+    # FASEELA_QEMU_BOOT_TEST=1 rides along for the same reason:
+    # finalize.sh only writes a serial console (console=ttyS0) into
+    # the installed grub.cfg when it sees that variable, and the
+    # disk-boot phase waits for the serial login prompt — without
+    # it the installed kernel boots with no serial console, systemd
+    # never spawns serial-getty@ttyS0, and wait_login times out
+    # after 300 s on a system that booted fine (run 48120558407).
+    # Test-only by design (the finalize.sh/install.sh guard) and
+    # never written to ordinary installations.
     rc, out = vm.run(
         "doas env DISPLAY=:0 XAUTHORITY=/home/live/.Xauthority "
         "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus "
         "XDG_RUNTIME_DIR=/run/user/1000 "
+        "FASEELA_QEMU_BOOT_TEST=1 "
         "calamares -d >/tmp/calamares-ci.log 2>&1 & echo launched",
         timeout=60)
     if "launched" not in out:
