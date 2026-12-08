@@ -192,10 +192,28 @@ finalize_final_root() {
     # / the package is re-extracted afterwards, so it never survives into
     # the final image (live-proven 2026-12-07: helper was 0755 root:root,
     # UPower activation failed 6x, mate-power-manager segfaulted on a NULL
-    # proxy). Fix it here, once, after every package is present. The chown
-    # runs inside the chroot so the messagebus group resolves from the
-    # final root's own /etc/group (the build host may not have it).
+    # proxy). Fix it here, once, after every package is present.
+    # The chown runs inside the chroot so the messagebus group resolves
+    # from the final root's own /etc/group (the build host may not have
+    # it) — but the group does NOT exist there at build time: the dbus
+    # package only ships the sysusers.d fragment, and the messagebus user
+    # and group are created at first boot by systemd-sysusers. So the
+    # chown fails with "chown: invalid group: 'root:messagebus'" (live-
+    # proven in the 2026-12-07 ISO build log; the shipped helper stayed
+    # root:root 4750, and the system bus, which runs as messagebus, could
+    # not execute it — every User=root D-Bus activation failed with
+    # Spawn.ExecFailed "Permission denied", KPMCore saw 0 devices, and the
+    # Calamares installer never reached Welcome). Create the user/group
+    # first with the final root's own systemd-sysusers, limited to the
+    # dbus fragment, so the chown resolves — and the shipped image then
+    # carries the same messagebus uid/gid the first boot would have
+    # created (sysusers is a no-op at boot once the user exists).
     if [ -e "$FINAL_ROOT/usr/libexec/dbus-daemon-launch-helper" ]; then
+        if [ -x "$FINAL_ROOT/usr/bin/systemd-sysusers" ] \
+            && [ -e "$FINAL_ROOT/usr/lib/sysusers.d/dbus.conf" ]; then
+            chroot "$FINAL_ROOT" /usr/bin/systemd-sysusers /usr/lib/sysusers.d/dbus.conf \
+                || echo "final-root: WARNING systemd-sysusers (dbus) failed" >&2
+        fi
         chroot "$FINAL_ROOT" /usr/bin/chown root:messagebus /usr/libexec/dbus-daemon-launch-helper \
             || echo "final-root: WARNING chown dbus-daemon-launch-helper failed" >&2
         chroot "$FINAL_ROOT" /usr/bin/chmod 4750 /usr/libexec/dbus-daemon-launch-helper \
