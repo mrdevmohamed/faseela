@@ -825,9 +825,12 @@ def is_solid_black(stats: dict) -> bool:
     return stats.get("black_pct", 0.0) >= 99.0
 
 
-def wait_login(vm: VM, timeout: int) -> None:
-    """Wait for the serial login prompt, log in as `live` (passwordless),
-    and wait for the shell prompt. Raises GuiTestError on timeout."""
+def wait_login(vm: VM, timeout: int, user: str = "live",
+               password: str | None = None) -> None:
+    """Wait for the serial login prompt, log in as `user`, and wait for
+    the shell prompt. `password=None` means passwordless (the live
+    session); otherwise the password is sent at the Password: prompt.
+    Raises GuiTestError on timeout or on "Login incorrect"."""
     deadline = time.monotonic() + timeout
     prompt_seen = False
     while time.monotonic() < deadline:
@@ -843,14 +846,32 @@ def wait_login(vm: VM, timeout: int) -> None:
     if not prompt_seen:
         raise GuiTestError(
             f"serial login prompt never appeared within {timeout}s")
-    vm._send_serial("live\n")
+    vm._send_serial(f"{user}\n")
+    if password is not None:
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            with vm._buf_lock:
+                text = vm._serial_text
+            if "Password:" in text:
+                break
+            if vm._proc is not None and vm._proc.poll() is not None:
+                raise GuiTestError(
+                    f"QEMU died (rc={vm._proc.returncode}) during login")
+            time.sleep(1)
+        else:
+            raise GuiTestError(
+                f"Password: prompt never appeared for user {user!r}")
+        vm._send_serial(f"{password}\n")
+    shell_prompt = f"{user}@faseela:~$"
     deadline = time.monotonic() + 180
     while time.monotonic() < deadline:
         with vm._buf_lock:
             text = vm._serial_text
-        if "live@faseela:~$" in text:
-            log("serial login as live OK")
+        if shell_prompt in text:
+            log(f"serial login as {user} OK")
             return
+        if "Login incorrect" in text:
+            raise GuiTestError(f"serial login failed for user {user!r}")
         if vm._proc is not None and vm._proc.poll() is not None:
             raise GuiTestError(
                 f"QEMU died (rc={vm._proc.returncode}) during login")

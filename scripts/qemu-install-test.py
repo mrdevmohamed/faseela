@@ -110,6 +110,14 @@ guessed:
     system that booted fine (run 48120558407). Test-only by design
     (the finalize.sh/install.sh guard) and never written to
     ordinary installations.
+  * The disk phase logs in on the serial console as the installed
+    user (`test` / `test`), not as `live`: the shared wait_login()
+    defaults to the passwordless live session, and the installed
+    system has no `live` user (#338 removed it) — on run
+    48130405799 it typed `live` at the installed prompt, agetty
+    asked for a password the driver never sent and timed out after
+    60 s, and the shell-prompt wait expired on a system that had
+    booted fine. disk_login() pins the installed credentials.
   * The disk is virtio-blk, not IDE: the manual test hit an
     unaligned-write rejection on the QEMU 8.2.2 IDE (`-hda`) device
     model (F7 — ext4 remounted the target read-only mid-copy);
@@ -1334,6 +1342,21 @@ def greeter_login_user(vm: VM, user: str, password: str) -> bool:
     return started
 
 
+def disk_login(vm: VM, timeout: int) -> None:
+    """Serial login on the installed disk as the installed user.
+
+    Regression: run 48130405799 — the disk phase called the shared
+    wait_login() with its live-session defaults, so it typed `live`
+    at the installed system's prompt; the installed system has no
+    `live` user (#338 removed it), agetty asked for a password the
+    driver never sent and timed out after 60 s, and the shell-prompt
+    wait expired on a system that had booted fine. The installed
+    user is INSTALL_USER / INSTALL_PASS, as filled in the Users
+    form."""
+    _gui.wait_login(vm, timeout, user=INSTALL_USER,
+                    password=INSTALL_PASS)
+
+
 def test_installed(vm: VM) -> None:
     """Checks on the installed system (MATE desktop as `test`)."""
     if not greeter_login_user(vm, INSTALL_USER, INSTALL_PASS):
@@ -1553,7 +1576,7 @@ def main() -> int:
     else:
         try:
             disk_vm.start()
-            wait_login(disk_vm, 300 if disk_vm.accel == "kvm" else 900)
+            disk_login(disk_vm, 300 if disk_vm.accel == "kvm" else 900)
             test_installed(disk_vm)
         except GuiTestError as e:
             log(f"INFRA (disk phase): {e}")

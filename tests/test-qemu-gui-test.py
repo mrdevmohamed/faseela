@@ -62,15 +62,23 @@ Covers the two things that failed silently in real runs:
   network_check() now asserts the intended stack per flavor: NM
   active + enabled and networkd inactive on desktops, networkd
   active on nogui.
+* Bug 8 (install-test run 48130405799): wait_login() hardcoded the
+  live user — the install test's disk phase called it on the
+  installed system, where no `live` user exists (#338 removed it),
+  so agetty asked for a password the driver never sent and timed
+  out after 60 s. wait_login() now takes user/password (defaults:
+  live, passwordless) and fails fast on "Login incorrect".
 """
 from __future__ import annotations
 
 import importlib.util
+import itertools
 import json
 import re
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -439,6 +447,73 @@ class ThemeCheckTests(unittest.TestCase):
         vm = FakeVM(run_script=["'Faseela-Dark'\n'Faseela'\n"])
         ok, _ = driver.theme_check(vm, icon="Cosmic")
         self.assertFalse(ok)
+
+
+class SerialFakeVM:
+    """Stand-in for driver.VM's serial side: a canned transcript that
+    answers like agetty — each text the driver sends appends the next
+    canned reply to the transcript."""
+
+    def __init__(self, text="", replies=None):
+        self._serial_text = text
+        self._buf_lock = threading.Lock()
+        self._proc = None
+        self.sent: list[str] = []
+        self._replies = list(replies or [])
+
+    def _send_serial(self, text):
+        self.sent.append(text)
+        if self._replies:
+            self._serial_text += self._replies.pop(0)
+
+
+class WaitLoginTests(unittest.TestCase):
+    """Bug 8 (install-test run 48130405799): wait_login() hardcoded
+    the live user — the install test's disk phase called it on the
+    installed system, where no `live` user exists (#338 removed it),
+    so agetty asked for a password the driver never sent and timed
+    out after 60 s. wait_login() now takes user/password (defaults:
+    live, passwordless) and fails fast on "Login incorrect". The
+    fake clock steps 1 s per monotonic() call; sleeps are no-ops."""
+
+    def _clock(self):
+        clock = itertools.count(start=0, step=1)
+        return (mock.patch.object(driver.time, "monotonic",
+                                  side_effect=lambda: next(clock)),
+                mock.patch.object(driver.time, "sleep",
+                                  lambda s: None))
+
+    def test_passwordless_live_login_unchanged(self):
+        vm = SerialFakeVM("faseela login: ",
+                          replies=["live@faseela:~$ "])
+        driver.wait_login(vm, 300)
+        self.assertEqual(vm.sent, ["live\n"])
+
+    def test_password_login_sends_password_at_prompt(self):
+        vm = SerialFakeVM("faseela login: ",
+                          replies=["Password: ", "test@faseela:~$ "])
+        driver.wait_login(vm, 300, user="test", password="test")
+        self.assertEqual(vm.sent, ["test\n", "test\n"])
+
+    def test_wrong_password_fails_fast(self):
+        vm = SerialFakeVM(
+            "faseela login: ",
+            replies=["Password: ", "Login incorrect\n\nfaseela login: "])
+        patches = self._clock()
+        with patches[0], patches[1]:
+            with self.assertRaises(driver.GuiTestError) as cm:
+                driver.wait_login(vm, 300, user="test", password="wrong")
+        self.assertIn("serial login failed for user 'test'",
+                      str(cm.exception))
+
+    def test_no_prompt_times_out(self):
+        vm = SerialFakeVM("")
+        patches = self._clock()
+        with patches[0], patches[1]:
+            with self.assertRaises(driver.GuiTestError) as cm:
+                driver.wait_login(vm, 300)
+        self.assertIn("serial login prompt never appeared",
+                      str(cm.exception))
 
 
 class FirefoxCheckTests(unittest.TestCase):

@@ -81,6 +81,11 @@ in a real run:
   passwordless `live` with a held Enter — the installed flow types
   a username + password at the LightDM greeter and waits for a
   loginctl session for that user on seat0.
+* Disk login: the disk phase must log in on the serial console as
+  the installed user (test/test), not the live user — run
+  48130405799 typed `live` at the installed prompt, where no
+  `live` user exists (#338 removed it), and agetty timed out
+  waiting for a password the driver never sent.
 * Plan matrix: the workflow's plan job builds the matrix from the
   artifacts the ISO build run really holds (same Bug-1 regression
   shape as gui-test.yml: a partial run must not produce jobs that
@@ -1045,6 +1050,24 @@ class LaunchCalamaresTests(unittest.TestCase):
         launch = [c for c in vm.commands if "calamares -d" in c]
         self.assertEqual(len(launch), 1)
         self.assertIn("FASEELA_QEMU_BOOT_TEST=1", launch[0])
+
+
+class DiskLoginTests(unittest.TestCase):
+    def test_disk_login_uses_installed_user(self):
+        # Regression: run 48130405799 — the disk phase called the
+        # shared wait_login() with its live-session defaults, so it
+        # typed `live` at the installed system's prompt; the
+        # installed system has no `live` user (#338 removed it),
+        # agetty asked for a password the driver never sent and
+        # timed out after 60 s, and the shell-prompt wait expired
+        # on a system that had booted fine. The disk phase must log
+        # in as the installed user (INSTALL_USER / INSTALL_PASS,
+        # as filled in the Users form).
+        vm = FakeVM()
+        with mock.patch.object(install._gui, "wait_login") as login:
+            install.disk_login(vm, 300)
+        login.assert_called_once_with(vm, 300, user=install.INSTALL_USER,
+                                      password=install.INSTALL_PASS)
 
 
 class WaitInstallTests(unittest.TestCase):
