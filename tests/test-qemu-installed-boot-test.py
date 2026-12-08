@@ -53,6 +53,42 @@ def check_serial_evidence() -> None:
             "system-profile result",
         )
         assert profile.group(1) == b"missing"
+
+        # A kernel message printed to the same console can split a probe
+        # marker in two (XFCE BIOS installed-disk boot, release run
+        # 48161702905): the timestamped line lands in the middle of the PID 1
+        # marker, so the full marker never appears on one line even though
+        # the disk booted. The matcher must rejoin it, then match the
+        # intact system-profile line, and must not match the consumed
+        # marker again.
+        guest.sendall(
+            b"[    3.579807] bochs-drm 0000:00:02.0: [drm] fb0: bochs-drmdrmfb frame buffer device\r\n"
+            b"FASEELA_BOOT_ACC[    3.726474] systemd-machine (194) used greatest stack depth: 12920 bytes left\r\n"
+            b"EPTANCE pid1=systemd\r\n"
+            b"FASEELA_BOOT_ACCEPTANCE system-profile=systemd\r\n"
+        )
+        pid1 = vm.expect_pattern(
+            rb"(?m)(?:^|\r|\x1b\\)FASEELA_BOOT_ACCEPTANCE pid1=([A-Za-z0-9_.-]+)\r?\n",
+            1,
+            "installed-disk PID 1 probe",
+        )
+        assert pid1.group(1) == b"systemd"
+        profile = vm.expect_pattern(
+            rb"(?m)(?:^|\r|\x1b\\)FASEELA_BOOT_ACCEPTANCE system-profile=([A-Za-z0-9_.-]+)\r?\n",
+            1,
+            "installed Faseela system profile",
+        )
+        assert profile.group(1) == b"systemd"
+        try:
+            vm.expect_pattern(
+                rb"(?m)(?:^|\r|\x1b\\)FASEELA_BOOT_ACCEPTANCE pid1=([A-Za-z0-9_.-]+)\r?\n",
+                0.02,
+                "fresh PID 1 probe",
+            )
+        except harness.BootTestError:
+            pass
+        else:
+            raise AssertionError("a consumed probe marker was reused")
     finally:
         guest.close()
         connection.close()

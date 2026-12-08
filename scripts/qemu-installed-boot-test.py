@@ -37,6 +37,43 @@ class BootTestError(RuntimeError):
     pass
 
 
+# A kernel or systemd message printed to the shared serial console while a
+# userspace probe writes its marker can split the marker in two: the
+# timestamped message lands in the middle of the marker line, so the full
+# marker never appears on one line. Observed on the XFCE BIOS installed-disk
+# boot (release run 48161702905): "FASEELA_BOOT_ACC" + "[    3.726474]
+# systemd-machine (194) used greatest stack depth: 12920 bytes left" +
+# "EPTANCE pid1=systemd", which the PID 1 probe waited 600 s for without
+# ever matching, even though the disk had booted to PID 1=systemd in ~4 s.
+# Matching against a view with timestamped console lines removed rejoins a
+# split marker. The serial log file keeps the raw bytes; only matching uses
+# the rejoined view.
+TIMESTAMPED_CONSOLE_LINE_RE = re.compile(rb"\[ *\d+\.\d+\][^\n]*\n")
+
+
+def deinterleave_console(raw: bytes) -> tuple[bytes, list[int]]:
+    """Remove timestamped console lines from raw serial bytes.
+
+    Returns the rejoined view plus a view->raw offset map: ``mapping[i]`` is
+    the raw offset of view byte ``i``. A match ending at view offset ``n``
+    consumes raw bytes up to ``mapping[n - 1] + 1``. A timestamped line split
+    across reads is left in the view until its newline arrives, when the next
+    read removes it.
+    """
+    view = bytearray()
+    mapping: list[int] = []
+    pos = 0
+    for match in TIMESTAMPED_CONSOLE_LINE_RE.finditer(raw):
+        for raw_index in range(pos, match.start()):
+            view.append(raw[raw_index])
+            mapping.append(raw_index)
+        pos = match.end()
+    for raw_index in range(pos, len(raw)):
+        view.append(raw[raw_index])
+        mapping.append(raw_index)
+    return bytes(view), mapping
+
+
 class SerialVM:
     def __init__(self, command: list[str], socket_path: Path, log_path: Path):
         self.command = command
@@ -130,9 +167,14 @@ class SerialVM:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             buffered = bytes(self.buffer)
-            match = re.search(pattern, buffered)
+            view, mapping = deinterleave_console(buffered)
+            match = re.search(pattern, view)
             if match is not None:
-                del self.buffer[:match.end()]
+                # Translate the view offset back to a raw offset so the
+                # matched bytes are consumed from the raw buffer and cannot
+                # be matched again.
+                raw_end = mapping[match.end() - 1] + 1 if match.end() else 0
+                del self.buffer[:raw_end]
                 return match
             panic = re.search(rb"(?m)Kernel panic - not syncing:.*", buffered)
             if panic is not None:
