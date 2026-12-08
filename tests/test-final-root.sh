@@ -77,6 +77,22 @@ check "finalize rebuilds the MIME database" "grep -qx \"$F /usr/bin/update-mime-
 mkdir -p "$F/usr/libexec"; : > "$F/usr/libexec/dbus-daemon-launch-helper"
 : > "$W/chroot-calls"
 check "finalize fixes the dbus launch-helper mode" "finalize_final_root && grep -qx \"$F /usr/bin/chown root:messagebus /usr/libexec/dbus-daemon-launch-helper\" $W/chroot-calls && grep -qx \"$F /usr/bin/chmod 4750 /usr/libexec/dbus-daemon-launch-helper\" $W/chroot-calls"
+# The messagebus group does not exist in the final root at build time — it
+# is created at first boot by systemd-sysusers from the dbus package's
+# sysusers.d fragment — so the chown above fails with "chown: invalid
+# group: 'root:messagebus'" unless finalize creates the user/group first
+# (live-proven 2026-12-08: ISO build log showed exactly that failure, the
+# shipped helper stayed root:root 4750, every User=root D-Bus activation
+# failed with Spawn.ExecFailed "Permission denied", KPMCore saw 0 devices
+# and Calamares never reached Welcome). The sysusers call is limited to
+# the dbus fragment and must run before the chown.
+mkdir -p "$F/usr/lib/sysusers.d"; : > "$F/usr/lib/sysusers.d/dbus.conf"
+: > "$F/usr/bin/systemd-sysusers"; chmod +x "$F/usr/bin/systemd-sysusers"
+: > "$W/chroot-calls"
+check "finalize creates messagebus before the dbus chown" "finalize_final_root && s=\$(grep -n 'systemd-sysusers /usr/lib/sysusers.d/dbus.conf' $W/chroot-calls | cut -d: -f1) && c=\$(grep -n 'chown root:messagebus' $W/chroot-calls | cut -d: -f1) && [[ -n \$s && -n \$c && \$s -lt \$c ]]"
+rm -f "$F/usr/bin/systemd-sysusers" "$F/usr/lib/sysusers.d/dbus.conf"
+: > "$W/chroot-calls"
+check "finalize skips sysusers without the binary" "finalize_final_root && ! grep -q systemd-sysusers $W/chroot-calls && grep -qx \"$F /usr/bin/chown root:messagebus /usr/libexec/dbus-daemon-launch-helper\" $W/chroot-calls"
 rm -f "$F/usr/libexec/dbus-daemon-launch-helper"
 : > "$W/chroot-calls"
 check "finalize skips a missing launch helper" "finalize_final_root && ! grep -q dbus-daemon-launch-helper $W/chroot-calls"
