@@ -261,9 +261,22 @@ class GuiTestError(Exception):
 # the serial console run as `live` but without the session env, so every
 # in-session command (gsettings, pactl, app launches) needs these three
 # variables — the same incantation the local round-12 retest used.
-GUEST_ENV = ("export XDG_RUNTIME_DIR=/run/user/1000 "
-             "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus "
-             "DISPLAY=:0; ")
+#
+# The runtime dir is per-UID, not per-user-name: the live user is uid
+# 1000, but the installed user is NOT — Calamares creates it with
+# `useradd` (no -u) while `live` (uid 1000) still exists in the target,
+# so it gets uid 1001, and logind mounts /run/user/1001 for it
+# (install-test run 48137937901: audio + theme checks failed in the
+# disk phase because they used /run/user/1000, which never exists on
+# the installed system). Callers that run as the installed user must
+# pass guest_env(uid) for that user's UID.
+def guest_env(uid: int = 1000) -> str:
+    return (f"export XDG_RUNTIME_DIR=/run/user/{uid} "
+            f"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus "
+            "DISPLAY=:0; ")
+
+
+GUEST_ENV = guest_env()
 
 
 # Guest-side X11 probe (shipped to the guest as base64, see
@@ -920,11 +933,17 @@ def dump_failed_unit_diagnostics(vm: VM, units: list[str]) -> None:
     dump_probes(vm, probes, "systemd-diagnostics.txt")
 
 
-def audio_check(vm: VM) -> tuple[bool, str]:
+def audio_check(vm: VM, env: str | None = None) -> tuple[bool, str]:
     """The guest has no sound card: "audio works" means the PipeWire
-    stack answers (pactl/wpctl), never audible output."""
+    stack answers (pactl/wpctl), never audible output.
+
+    `env` is the session env to run under; the live session uses
+    GUEST_ENV (uid 1000), the installed disk phase must pass the
+    installed user's env — PipeWire's sockets live under that user's
+    own /run/user/<uid>, and the wrong dir makes pactl fail on a
+    healthy stack (install-test run 48137937901)."""
     rc, out = vm.run(
-        GUEST_ENV + "pactl info >/dev/null 2>&1 && "
+        (env or GUEST_ENV) + "pactl info >/dev/null 2>&1 && "
         "wpctl status >/dev/null 2>&1 && echo AUDIO-OK || echo AUDIO-FAIL",
         timeout=60)
     return ("AUDIO-OK" in out,
@@ -983,17 +1002,22 @@ def network_check(vm: VM, flavor: str = "iso-xfce") -> tuple[bool, str]:
 
 
 def theme_check(vm: VM, schema: str = "org.gnome.desktop.interface",
-               icon: str = "Faseela") -> tuple[bool, str]:
+               icon: str = "Faseela", env: str | None = None) -> tuple[bool, str]:
     # Default icon theme is Faseela, not Papirus-Dark: faseela-repo PR
     # #320 switched the GTK flavors to icon-theme=Faseela (the proof ISO
     # gui-test 48110294703 read icon-theme='Faseela' while this check
     # still expected Papirus-Dark — stale expectation, 14/15). Cosmic
     # passes icon="Cosmic" explicitly and is unaffected.
     rc, out = vm.run(
-        GUEST_ENV + f"gsettings get {schema} gtk-theme; "
+        (env or GUEST_ENV) + f"gsettings get {schema} gtk-theme; "
         f"gsettings get {schema} icon-theme", timeout=60)
+    # gsettings prints one quoted value per line, but dconf warnings
+    # (stderr, merged into the captured output) can precede them — the
+    # proof-ISO install-test disk phase read a warning as gtk-theme
+    # (run 48137937901) while the values were present further down.
+    # Only quoted lines are values.
     lines = [ln.strip().strip("'\"") for ln in out.splitlines()
-             if ln.strip()]
+             if ln.strip().startswith("'")]
     gtk = lines[0] if lines else "?"
     ico = lines[1] if len(lines) > 1 else "?"
     ok = gtk == "Faseela-Dark" and ico == icon
@@ -1153,7 +1177,8 @@ _SCREENSAVER = {
 }
 
 
-def _set_screensaver(vm: VM, flavor: str, enable: bool) -> None:
+def _set_screensaver(vm: VM, flavor: str, enable: bool,
+                     env: str | None = None) -> None:
     """Turn the session screensaver on/off for the flavor under test.
 
     Sets both idle-activation-enabled AND lock-enabled: an idle
@@ -1174,7 +1199,7 @@ def _set_screensaver(vm: VM, flavor: str, enable: bool) -> None:
         return
     schema, _cmd = entry
     value = "true" if enable else "false"
-    vm.run(GUEST_ENV + "command -v gsettings >/dev/null 2>&1 && "
+    vm.run((env or GUEST_ENV) + "command -v gsettings >/dev/null 2>&1 && "
            f"(gsettings set {schema} idle-activation-enabled {value}; "
            f"gsettings set {schema} lock-enabled {value}) || true",
            timeout=60)
@@ -1581,7 +1606,7 @@ def test_xfce_extras(vm: VM) -> None:
              f"frame after key: black={stats.get('black_pct')}%")
 
 
-def test_mate_extras(vm: VM) -> None:
+def test_mate_extras(vm: VM, env: str | None = None) -> None:
     # Round-12: Marco cannot load the Faseela-Dark window theme.
     rc, out = vm.run(
         "journalctl -b --no-pager -g 'Failed to load theme' 2>/dev/null | "
@@ -1591,7 +1616,7 @@ def test_mate_extras(vm: VM) -> None:
     vm.check('Marco loads the "Faseela-Dark" window theme',
              not bad, out.replace("\n", " ")[:300] or "no theme-load errors")
     rc, out = vm.run(
-        GUEST_ENV + "gsettings get org.mate.Marco.general theme", timeout=60)
+        (env or GUEST_ENV) + "gsettings get org.mate.Marco.general theme", timeout=60)
     vm.check("Marco theme setting is Faseela-Dark",
              "'Faseela-Dark'" in out, out.strip())
 

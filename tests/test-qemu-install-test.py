@@ -1070,6 +1070,80 @@ class DiskLoginTests(unittest.TestCase):
                                       password=install.INSTALL_PASS)
 
 
+class InstalledEnvTests(unittest.TestCase):
+    """The disk phase must run in-session checks under the installed
+    user's runtime dir, not the live user's. Install-test run
+    48137937901 failed audio + theme in the disk phase because the
+    driver hardcoded /run/user/1000 (live, uid 1000) while Calamares
+    creates `test` with uid 1001 (useradd without -u, live still
+    exists at that point), so /run/user/1000 never exists on the
+    installed system and dconf + pactl both fail there."""
+
+    def test_resolves_installed_uid(self):
+        vm = FakeVM(run_script=["1001\n"])
+        env = install._installed_env(vm)
+        self.assertIn("XDG_RUNTIME_DIR=/run/user/1001", env)
+        self.assertIn("DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1001/bus",
+                      env)
+        self.assertEqual(vm.commands, ["id -u test"])
+
+    def test_unparseable_uid_falls_back_to_live_env(self):
+        vm = FakeVM(run_script=["garbage"])
+        self.assertEqual(install._installed_env(vm), install.GUEST_ENV)
+
+
+class PowerManagerProbeTests(unittest.TestCase):
+    """`pgrep -x mate-power-manager` can never match: the name is 19
+    characters and pgrep -x compares the 15-character comm (pgrep
+    itself warns). Run 48137937901 failed this check on a healthy
+    system for exactly this reason."""
+
+    def test_probe_uses_pgrep_f_with_bracket(self):
+        probe = install._power_manager_probe()
+        self.assertIn("pgrep -f '[m]ate-power-manager'", probe)
+        self.assertNotIn("pgrep -x mate-power-manager", probe)
+        self.assertIn("pgrep -x upowerd", probe)
+
+
+class TestInstalledTests(unittest.TestCase):
+    """End-to-end disk phase with a healthy installed system: every
+    in-session check must run under the installed user's env
+    (/run/user/1001), and the power-manager probe must use pgrep -f."""
+
+    def test_disk_checks_use_installed_uid_env(self):
+        script = [
+            "yes",  # loginctl: greeter session for test on seat0
+            "1001\n",  # id -u test
+            "",  # _set_screensaver gsettings
+            "yes", "yes", "yes", "yes",  # session procs
+            "AUDIO-OK",  # audio
+            "'Faseela-Dark'\n'Faseela'\n",  # theme
+            "",  # failed units: none
+            "NM=active EN=enabled ND=inactive NDE=disabled",  # network
+            "",  # Marco: no theme-load errors
+            "'Faseela-Dark'\n",  # Marco theme setting
+            "yes",  # power manager + upowerd
+            "id: 'live': no such user\ntest",  # live removed
+            "/boot/grub/grub.cfg\n/boot/vmlinuz\n/boot/initramfs.img",
+            "layout:     us,ara",  # setxkbmap
+        ]
+        vm = FakeVM(run_script=script)
+        with mock.patch.object(install.time, "sleep", lambda s: None):
+            install.test_installed(vm)
+        self.assertTrue(all(c["ok"] for c in vm.checks),
+                        [c for c in vm.checks if not c["ok"]])
+        session_cmds = [c for c in vm.commands
+                        if "gsettings" in c or "pactl" in c
+                        or "setxkbmap" in c]
+        self.assertTrue(session_cmds)
+        for cmd in session_cmds:
+            self.assertIn("/run/user/1001", cmd, cmd)
+            self.assertNotIn("/run/user/1000", cmd, cmd)
+        probes = [c for c in vm.commands if "ate-power-manager" in c]
+        self.assertEqual(len(probes), 1)
+        self.assertIn("pgrep -f '[m]ate-power-manager'", probes[0])
+
+
 class WaitInstallTests(unittest.TestCase):
     def test_finish_with_clean_log_passes(self):
         vm = FakeVM()

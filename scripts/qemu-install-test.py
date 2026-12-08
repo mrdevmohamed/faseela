@@ -1342,6 +1342,43 @@ def greeter_login_user(vm: VM, user: str, password: str) -> bool:
     return started
 
 
+def _installed_env(vm: VM) -> str:
+    """Session env for the installed user (disk phase).
+
+    The driver hardcodes /run/user/1000 (GUEST_ENV) for the live user,
+    but the installed user is NOT uid 1000: Calamares creates it with
+    `useradd` (no -u) while `live` (uid 1000) still exists in the
+    target, so it gets uid 1001 and logind mounts /run/user/1001 for
+    it. With the live env, dconf cannot create /run/user/1000/dconf
+    (EACCES — /run/user is mode 0755 root-owned) and pactl looks for
+    its socket in a directory that never exists (install-test run
+    48137937901: theme + audio failed in the disk phase on a healthy
+    installed system). Resolve the UID from the installed system
+    itself; fall back to the live env with a loud log line if the
+    lookup fails, so the run still produces a verdict."""
+    rc, out = vm.run(f"id -u {INSTALL_USER}", timeout=60)
+    try:
+        return _gui.guest_env(int(out.strip().split()[0]))
+    except (ValueError, IndexError):
+        log(f"installed: could not resolve uid of {INSTALL_USER} "
+            f"(got {out.strip()!r}); using live env /run/user/1000")
+        return GUEST_ENV
+
+
+def _power_manager_probe() -> str:
+    """Probe for mate-power-manager + upowerd aliveness.
+
+    `pgrep -x mate-power-manager` can never match: the name is 19
+    characters and pgrep -x compares the 15-character comm (pgrep
+    itself warns — install-test run 48137937901 failed this check on
+    a healthy system for exactly this reason). Match the full command
+    line instead, bracketed via _self_match_proof so the probe never
+    matches its own command line (same convention as
+    session_procs_alive's "~" prefix). upowerd is 7 chars, -x is fine."""
+    return (f"pgrep -f '{_gui._self_match_proof('mate-power-manager')}' "
+            ">/dev/null && pgrep -x upowerd >/dev/null && echo yes || echo no")
+
+
 def disk_login(vm: VM, timeout: int) -> None:
     """Serial login on the installed disk as the installed user.
 
@@ -1361,30 +1398,28 @@ def test_installed(vm: VM) -> None:
     """Checks on the installed system (MATE desktop as `test`)."""
     if not greeter_login_user(vm, INSTALL_USER, INSTALL_PASS):
         return
-    _gui._set_screensaver(vm, "iso-mate", False)
+    env = _installed_env(vm)
+    _gui._set_screensaver(vm, "iso-mate", False, env)
     desktop_paints(vm, "installed-desktop")
     ok, d = session_procs_alive(
         vm, ["mate-session", "marco", "mate-panel", "caja"])
     vm.check("installed session processes alive", ok, d)
-    ok, d = audio_check(vm)
+    ok, d = audio_check(vm, env)
     vm.check("installed audio stack answers (pactl/wpctl)", ok, d)
-    ok, d = theme_check(vm, schema="org.mate.interface")
+    ok, d = theme_check(vm, schema="org.mate.interface", env=env)
     vm.check("installed theme Faseela-Dark / Faseela", ok, d)
     ok, d = failed_units(vm)
     vm.check("installed systemd: 0 failed units", ok, d)
     ok, d = network_check(vm, "iso-mate")
     vm.check("installed NetworkManager active + enabled, "
              "networkd inactive", ok, d)
-    test_mate_extras(vm)
+    test_mate_extras(vm, env)
     # mate-power-manager died ~40 s after boot on pre-#83 ISOs
     # (dbus-helper not setuid); it must outlive 2 min here.
     log(f"installed: waiting {POWER_MANAGER_WAIT}s to prove "
         "mate-power-manager stays alive")
     time.sleep(POWER_MANAGER_WAIT)
-    rc, out = vm.run(
-        "pgrep -x mate-power-manager >/dev/null && "
-        "pgrep -x upowerd >/dev/null && echo yes || echo no",
-        timeout=60)
+    rc, out = vm.run(_power_manager_probe(), timeout=60)
     vm.check("mate-power-manager alive past 2 min (upowerd alive)",
              "yes" in out, out.strip())
     # The live user must be gone; only the installed user remains.
@@ -1403,7 +1438,7 @@ def test_installed(vm: VM) -> None:
     # Keyboard layout is recorded, not gated (F8: until #326 the
     # installer writes US-only 00-keyboard.conf, which wins over the
     # session's dual-layout config).
-    rc, out = vm.run(GUEST_ENV + "setxkbmap -query 2>&1", timeout=60)
+    rc, out = vm.run(env + "setxkbmap -query 2>&1", timeout=60)
     layout = ""
     for line in out.splitlines():
         if line.strip().startswith("layout:"):
