@@ -168,12 +168,23 @@ recipes ─ ci ─ plan (read flavors.toml) ─ core ─┬─ build[each select
   mate-power-manager alive past 2 min, live user removed,
   `/boot` holds kernel + initramfs + grub.cfg. The wizard page is
   read from the sidebar's gold highlight (#EBC156 on lapis #0F196C),
-  trusted only when two screendumps 5 s apart agree; install
-  failures fail fast on Calamares' own log lines (F6 unpackfs
-  `do_count`, P1 "no kernel in /boot", F7 rsync). v1 scope is MATE
-  only, BIOS only, report-only (never gates a release); the
-  installed keyboard layout is recorded, not gated (F8: US-only
-  until faseela-repo PR #326 lands). Expected runtime 60-75 min
+  trusted only when two screendumps 5 s apart agree: the driver
+  scans the sidebar band for the gold bar and reads the row grid
+  off the frame's own white label rows (measured fractions only as
+  a fallback), with the window rect in root coordinates — xwin.py
+  translates via XTranslateCoordinates, because XGetWindowAttributes
+  reports the reparented client at its offset inside the marco
+  frame, which put the old single-column sample on the desktop and
+  made the first automated run report "sidebar never showed
+  Welcome" while the screenshot proved Welcome was reached (run
+  47960479838). The click targets (the "Erase disk" radio, the
+  Users name field) are still calibrated on the manual test's
+  window and are re-proven by the next live run. Install failures
+  fail fast on Calamares' own log lines (F6 unpackfs `do_count`,
+  P1 "no kernel in /boot", F7 rsync). v1 scope is MATE only, BIOS
+  only, report-only (never gates a release); the installed keyboard
+  layout is recorded, not gated (F8: US-only until faseela-repo
+  PR #326 lands — merged 2026-12-08, so gating can follow). Expected runtime 60-75 min
   (driver deadline ~150 min, job timeout 240 min); disk usage ≈
   6.5 GB (ISO ~1.1 GB + thin disk ~5 GB + screendumps ~0.1 GB) on a
   runner with ~14 GB free, after a free-disk step. Each flavor

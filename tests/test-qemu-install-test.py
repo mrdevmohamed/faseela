@@ -11,10 +11,21 @@ in a real run:
   pick (the marco frame instead of the client, a stale line) sends
   every click to the wrong place.
 * Sidebar sampling: the wizard step is read from the gold highlight
-  (#EBC156) in the sidebar column, not from OCR and not from the
-  window title (which never changes). The gold test must reject
-  lapis (#0F196C) and the white step labels, and the row mapping
-  must land on the right step for all eight pages.
+  (#EBC156) in the sidebar, not from OCR and not from the window
+  title (which never changes). The gold test must reject lapis
+  (#0F196C) and the white step labels, and the row mapping must
+  land on the right step for all eight pages. The detector scans
+  the sidebar band for the gold bar and reads the row grid off the
+  frame's own white label rows (measured fractions only as a
+  fallback); the window rect is in root coordinates (xwin.py
+  translates via XTranslateCoordinates — the reparented client's
+  parent-relative attributes put the old single-column sample on
+  the desktop, install-test run 47960479838). RealFrameTests pins
+  this against that run's failing frame
+  (tests/fixtures/welcome-sidebar.ppm.gz, a cropped sidebar strip
+  of step-welcome-a.ppm): the old column x=113 sees no gold, the
+  fixed detector reports Welcome, and moving the bar to the Users
+  row reports Users.
 * Guest-script shipping: xwin.py / xtest.py are base64'd in 1000-char
   chunks over the serial console (a single echo longer than the tty
   input buffer is truncated). The chunks must reassemble exactly.
@@ -41,6 +52,7 @@ in a real run:
 from __future__ import annotations
 
 import base64
+import gzip
 import importlib.util
 import itertools
 import json
@@ -126,21 +138,40 @@ class FakeVM:
         self.checks.append({"name": name, "ok": bool(ok), "detail": detail})
 
 
-def make_ppm(step: int | None) -> bytes:
-    """A synthetic 1280x800 P6 screendump: lapis background, and a
-    gold band across the sidebar column at the given wizard step's
-    row (None = no highlight, e.g. a stale frame)."""
+def make_ppm(step: int | None, labels: bool = True) -> bytes:
+    """A synthetic 1280x800 P6 screendump: lapis background, a gold
+    band across the sidebar band at the given wizard step's row, and
+    (unless labels=False) white label stubs at the other seven rows
+    — the layout the detector reads off a real frame (first row
+    0.19, step 0.075 of the WIN rect). None = no highlight, e.g. a
+    stale frame. The active row's band carries a dark text stub in
+    its middle, like the real frame's dark label on gold, so the
+    gold fraction dips mid-bar and the run merge is exercised."""
     w, h = 1280, 800
     lapis = bytes((15, 25, 108))
     gold = bytes((235, 193, 86))
+    white = bytes((255, 255, 255))
+    dark = bytes((15, 25, 108))
     data = bytearray(lapis * (w * h))
     if step is not None:
-        centre = 140 + int((0.175 + 0.105 * step) * 570)
-        x0 = 128 + int(0.10 * 1024)
-        for y in range(centre - 15, centre + 15):
-            for x in range(x0 - 10, x0 + 11):
-                off = (y * w + x) * 3
-                data[off:off + 3] = gold
+        x0 = WIN["x"] + int(0.02 * WIN["w"])
+        x1 = WIN["x"] + int(0.18 * WIN["w"])
+        for i in range(len(install.WIZARD_STEPS)):
+            centre = WIN["y"] + int((0.19 + 0.075 * i) * WIN["h"])
+            if i == step:
+                for y in range(centre - 19, centre + 20):
+                    for x in range(x0, x1 + 1):
+                        off = (y * w + x) * 3
+                        data[off:off + 3] = gold
+                for y in range(centre - 5, centre + 5):
+                    for x in range(x0 + 52, x0 + 152):
+                        off = (y * w + x) * 3
+                        data[off:off + 3] = dark
+            elif labels:
+                for y in range(centre - 4, centre + 5):
+                    for x in range(x0 + 37, x0 + 77):
+                        off = (y * w + x) * 3
+                        data[off:off + 3] = white
     return b"P6\n1280 800\n255\n" + bytes(data)
 
 
@@ -169,8 +200,9 @@ class WinLineTests(unittest.TestCase):
 
     def test_calamares_window_picks_largest_match(self):
         # The walk lists the frame AND the client; the larger area
-        # wins (the client is the one the fractions are calibrated
-        # against when it is the larger mapped window).
+        # wins. The detector reads its row grid off the frame, so it
+        # works with either rect — the pick only needs to be the
+        # installer window, not one particular rect.
         vm = FakeVM(run_script=[
             "WIN 0x200002 1030x600+125+135 map=2 'Faseela Installer'\n"
             "WIN 0x400001 1024x570+128+140 map=2 "
@@ -218,6 +250,19 @@ class SidebarStepTests(unittest.TestCase):
                     got = install._sidebar_step_from_shot(vm, "s")
                 self.assertEqual(got, step)
 
+    def test_fallback_fractions_map_without_labels(self):
+        # With no white labels to read a grid from, the detector
+        # falls back to the fractions measured on the real frames
+        # (first row 0.19, step 0.075 of the client rect) — all
+        # eight steps must still map.
+        for i, step in enumerate(install.WIZARD_STEPS):
+            with self.subTest(step=step):
+                vm = FakeVM(ppm=make_ppm(i, labels=False))
+                with mock.patch.object(install, "calamares_window",
+                                       return_value=dict(WIN)):
+                    got = install._sidebar_step_from_shot(vm, "s")
+                self.assertEqual(got, step)
+
     def test_no_highlight_is_none(self):
         vm = FakeVM(ppm=make_ppm(None))
         with mock.patch.object(install, "calamares_window",
@@ -251,6 +296,79 @@ class SidebarStepTests(unittest.TestCase):
             self.assertIsNone(install.wizard_step(vm))
 
 
+class RealFrameTests(unittest.TestCase):
+    """Regression against the real failing frame of install-test run
+    47960479838 (ISO build 47954809093, head f34014a): the verdict
+    said "sidebar never showed Welcome" while the screenshot proves
+    Welcome was reached. The fixture is a cropped sidebar strip of
+    step-welcome-a.ppm (x 140..320, y 160..690), pasted onto a
+    lapis 1280x800 canvas at its real coordinates; the window is
+    mocked to the real client rect (128,167,1024,520)."""
+
+    FIXTURE = REPO / "tests" / "fixtures" / "welcome-sidebar.ppm.gz"
+    STRIP_X, STRIP_Y = 140, 160
+    REAL_WIN = {"xid": "400001", "w": 1024, "h": 520, "x": 128, "y": 167,
+                "map": 2, "name": "Faseela Installer (as superuser)"}
+    # The gold bar's rows in the strip (abs y 247..285) and the
+    # Users row's rows (abs y 405..443); both 39 px tall.
+    BAR_ROWS = (247 - STRIP_Y, 285 - STRIP_Y)
+    USERS_ROWS = (405 - STRIP_Y, 443 - STRIP_Y)
+
+    def _canvas(self, swap_bar: bool = False) -> bytes:
+        raw = gzip.decompress(self.FIXTURE.read_bytes())
+        header, pixels = raw.split(b"255\n", 1)
+        sw, sh = (int(v) for v in header.split()[1:3])
+        strip = bytearray(pixels)
+        if swap_bar:
+            row = sw * 3
+            b0, b1 = self.BAR_ROWS[0] * row, (self.BAR_ROWS[1] + 1) * row
+            u0, u1 = self.USERS_ROWS[0] * row, (self.USERS_ROWS[1] + 1) * row
+            bar, users = bytes(strip[b0:b1]), bytes(strip[u0:u1])
+            strip[b0:b1] = users
+            strip[u0:u1] = bar
+        w, h = 1280, 800
+        canvas = bytearray(bytes((15, 25, 108)) * (w * h))
+        for y in range(sh):
+            off = ((self.STRIP_Y + y) * w + self.STRIP_X) * 3
+            canvas[off:off + sw * 3] = strip[y * sw * 3:(y + 1) * sw * 3]
+        return b"P6\n1280 800\n255\n" + bytes(canvas)
+
+    def _step_on_canvas(self, ppm: bytes) -> str | None:
+        vm = FakeVM(ppm=ppm)
+        with mock.patch.object(install, "calamares_window",
+                               return_value=dict(self.REAL_WIN)):
+            return install._sidebar_step_from_shot(vm, "s")
+
+    def test_real_welcome_frame_reports_welcome(self):
+        self.assertEqual(self._step_on_canvas(self._canvas()), "Welcome")
+
+    def test_bar_moved_to_users_reports_users(self):
+        # The same real frame with the gold bar swapped onto the
+        # Users row must report Users — the detector reads the
+        # frame, it does not hardcode the Welcome row.
+        self.assertEqual(self._step_on_canvas(self._canvas(swap_bar=True)),
+                         "Users")
+
+    def test_old_column_sees_no_gold_on_real_frame(self):
+        # The regression's mechanism, pinned: the old detector
+        # sampled column x=113 (the reparented client's parent-
+        # relative x=11 + 10% of 1024) — left of the window, which
+        # starts at x=128 — and saw lapis throughout, while the
+        # gold bar sits at x=129..318.
+        ppm = self._canvas()
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "real.ppm"
+            p.write_bytes(ppm)
+            parsed = install._read_ppm(p)
+        assert parsed is not None
+        old_col = sum(1 for y in range(167, 687)
+                      if install._is_gold(install._ppm_pixel(parsed, 113, y)))
+        band = sum(1 for y in range(167, 687)
+                   if install._is_gold(install._ppm_pixel(parsed, 230, y)))
+        self.assertEqual(old_col, 0)
+        self.assertGreater(band, 0)
+
+
 class GuestScriptTests(unittest.TestCase):
     def test_guest_sources_compile(self):
         for name, src in (("xwin", install.XWIN_SOURCE),
@@ -260,6 +378,15 @@ class GuestScriptTests(unittest.TestCase):
                     p = Path(tmp) / f"{name}.py"
                     p.write_text(src, encoding="utf-8")
                     py_compile.compile(str(p), doraise=True)
+
+    def test_xwin_reports_root_coordinates(self):
+        # XGetWindowAttributes x/y are parent-relative: the
+        # reparented client reports its offset inside the marco
+        # frame, which put the old sidebar sample on the desktop.
+        # The WIN line must print the XTranslateCoordinates result.
+        self.assertIn("XTranslateCoordinates", install.XWIN_SOURCE)
+        self.assertIn("w, a.width, a.height, x, y, a.map_state,",
+                      install.XWIN_SOURCE)
 
     def test_chunked_install_reassembles_exactly(self):
         # The serial tty truncates a single long echo; the driver
