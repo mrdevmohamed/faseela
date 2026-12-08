@@ -41,10 +41,18 @@ guessed:
   * The current wizard page is read from the sidebar highlight, not
     from OCR and not from the window title (which never changes):
     the active step's sidebar row is gold (#EBC156) on lapis
-    (#0F196C). The driver samples the sidebar column of two
-    screendumps 5 s apart and trusts the step only when both agree
-    (screendumps go stale — proven byte-identical frames ~20 min
-    apart on the MATE live investigation).
+    (#0F196C). The driver scans the sidebar band of two screendumps
+    5 s apart and trusts the step only when both agree (screendumps
+    go stale — proven byte-identical frames ~20 min apart on the
+    MATE live investigation). The window rect comes from xwin.py in
+    ROOT coordinates (XTranslateCoordinates — XGetWindowAttributes
+    reports the reparented client at its offset inside the marco
+    frame, which put the old single-column sample on the desktop:
+    install-test run 47960479838). The row grid is read off the
+    frame itself — the white label rows plus the gold bar make the
+    eight slots — with measured fractions (first 0.19, step 0.075
+    of the client rect) only as a fallback when the labels cannot
+    be read, so the mapping follows the window's real size.
   * Click targets are computed from the Calamares window's live
     geometry (recursive X-tree walk, same as the GUI driver's
     xprobe.py) with fractions calibrated on the manual test's
@@ -141,12 +149,23 @@ CALAMARES_TITLE = "Faseela Installer"
 # Sidebar steps, in order (settings.conf show sequence + finished).
 WIZARD_STEPS = ("Welcome", "Location", "Keyboard", "Partitions",
                 "Users", "Summary", "Install", "Finish")
-# Sidebar highlight geometry, as fractions of the Calamares window
-# rect — calibrated on the manual test's 1280x800 screenshots
-# (window 1024x570 at (128,140): rows at y 240..660, x ~230).
-_SIDEBAR_X_FRAC = 0.10
-_SIDEBAR_FIRST_ROW_FRAC = 0.175
-_SIDEBAR_ROW_STEP_FRAC = 0.105
+# Sidebar highlight geometry. The window rect xwin.py reports is in
+# ROOT coordinates (see XWIN_SOURCE); the sidebar is the left ~19%
+# of the client (content starts at ~0.19). The detector scans that
+# band for the gold bar and reads the row grid off the frame's own
+# white label rows, so it no longer assumes one window size: the
+# manual test's window was 1024x570 with rows at 0.175 + 0.105*i,
+# the failing run 47960479838's was 1024x520 with rows at 0.19 +
+# 0.075*i, and a single-column sample at the old fractions saw
+# nothing on the latter (column x=113, left of the window). The
+# fallback fractions below are the measured 520-tall values, used
+# only when the frame's own labels cannot be read.
+_SIDEBAR_X0_FRAC = 0.02
+_SIDEBAR_X1_FRAC = 0.18
+_SIDEBAR_GOLD_FRAC = 0.5
+_SIDEBAR_LABEL_WHITE_FRAC = 0.015
+_SIDEBAR_FIRST_ROW_FRAC = 0.19
+_SIDEBAR_ROW_STEP_FRAC = 0.075
 # Click targets, same calibration: "Erase disk" radio circle and the
 # Users name field, as fractions of the window rect.
 _ERASE_RADIO_FRAC = (0.202, 0.386)
@@ -177,6 +196,15 @@ Recursive XQueryTree walk, same as the GUI driver's xprobe.py and the
 manual test's xprobe2.py: marco reparents mapped windows into frames,
 so only a recursive walk sees the toplevel. Prints one line per
 mapped window: WIN 0x<xid> <w>x<h>+<x>+<y> map=<n> '<name>'.
+
+Positions are ROOT coordinates: XGetWindowAttributes reports x/y
+relative to the window's PARENT, and the reparented client sits at
+(11,35) inside its marco frame — sampling or clicking at that
+position lands on the desktop, not the window (install-test run
+47960479838: the driver sampled column x=113 and saw no gold while
+the Welcome highlight sat at x=129..318). XTranslateCoordinates
+translates the client's origin to root coordinates, so the printed
+rect is the one screendumps and XTEST clicks use.
 """
 import ctypes
 X = ctypes.CDLL("libX11.so.6")
@@ -200,6 +228,10 @@ class Attr(ctypes.Structure):
                 ("do_not_propagate_mask", ctypes.c_long),
                 ("override_redirect", I), ("screen", VP)]
 X.XGetWindowAttributes.argtypes = [VP, UL, ctypes.POINTER(Attr)]
+X.XTranslateCoordinates.restype = I
+X.XTranslateCoordinates.argtypes = [VP, UL, UL, I, I,
+                                    ctypes.POINTER(I), ctypes.POINTER(I),
+                                    ctypes.POINTER(UL)]
 X.XFetchName.restype = I
 X.XFetchName.argtypes = [VP, UL, ctypes.POINTER(ctypes.c_char_p)]
 X.XFree.restype = I; X.XFree.argtypes = [VP]
@@ -213,8 +245,19 @@ def show(w, depth):
     if X.XGetWindowAttributes(d, w, ctypes.byref(a)) and a.map_state == 2:
         name = ctypes.c_char_p()
         X.XFetchName(d, w, ctypes.byref(name))
+        # Root coordinates of the window's origin: attributes x/y
+        # are parent-relative (the reparented client reports its
+        # offset inside the marco frame). Fall back to them only if
+        # the translation fails.
+        rx, ry, child = I(), I(), UL()
+        if X.XTranslateCoordinates(d, w, root, 0, 0,
+                                   ctypes.byref(rx), ctypes.byref(ry),
+                                   ctypes.byref(child)):
+            x, y = rx.value, ry.value
+        else:
+            x, y = a.x, a.y
         print("WIN 0x%x %dx%d+%d+%d map=%d '%s'" % (
-            w, a.width, a.height, a.x, a.y, a.map_state,
+            w, a.width, a.height, x, y, a.map_state,
             name.value.decode(errors="replace") if name.value else ""))
     r, p, kids, n = UL(), UL(), VP(), ctypes.c_uint()
     if X.XQueryTree(d, w, ctypes.byref(r), ctypes.byref(p),
@@ -298,7 +341,11 @@ def _parse_win_line(line: str) -> dict | None:
 
 
 def calamares_window(vm: VM) -> dict | None:
-    """The mapped Calamares toplevel (largest by area), or None."""
+    """The mapped Calamares toplevel (largest by area), or None.
+    The rect is in root coordinates (xwin.py translates), and is
+    the client rect when the marco frame itself carries no name —
+    the sidebar detector reads its row grid off the frame, so it
+    works with either the frame or the client rect."""
     rc, out = vm.run(GUEST_ENV + "python3 /tmp/xwin.py 2>&1", timeout=60)
     best: dict | None = None
     for line in out.splitlines():
@@ -372,42 +419,108 @@ def _is_gold(px: tuple[int, int, int] | None) -> bool:
     return r > 180 and g > 150 and b < 160
 
 
+def _is_white(px: tuple[int, int, int] | None) -> bool:
+    """White label text on lapis (the inactive sidebar rows)."""
+    if px is None:
+        return False
+    r, g, b = px
+    return r > 200 and g > 200 and b > 200
+
+
+def _gold_runs(ppm: tuple[int, int, bytes], x0: int, x1: int,
+              y0: int, y1: int) -> list[tuple[int, int]]:
+    """Runs of rows where the gold fraction across [x0, x1) exceeds
+    _SIDEBAR_GOLD_FRAC, sampled every 2 px; gaps of <= 20 px are
+    merged (the dark label text dips the fraction mid-bar). The palm
+    logo peaks at ~0.30 gold, the highlight bar holds >= 0.75, so
+    0.5 separates them with margin on both sides, and no second
+    gold bar exists to merge with."""
+    width = x1 - x0
+    runs: list[tuple[int, int]] = []
+    start: int | None = None
+    prev: int | None = None
+    y = y0
+    while y < y1:
+        gold = sum(1 for x in range(x0, x1)
+                   if _is_gold(_ppm_pixel(ppm, x, y)))
+        if width > 0 and gold / width > _SIDEBAR_GOLD_FRAC:
+            if start is None:
+                start = prev = y
+            elif prev is not None and y - prev <= 20:
+                prev = y
+            else:
+                runs.append((start, prev))
+                start = prev = y
+        y += 2
+    if start is not None and prev is not None:
+        runs.append((start, prev))
+    return runs
+
+
+def _white_row_centres(ppm: tuple[int, int, bytes], x0: int, x1: int,
+                       y0: int, y1: int) -> list[float]:
+    """Centres of the white label-text rows in the sidebar band:
+    rows with white fraction >= _SIDEBAR_LABEL_WHITE_FRAC,
+    clustered with gaps <= 8 px (one label's anti-aliased rows
+    fragment into several short runs)."""
+    width = x1 - x0
+    centres: list[float] = []
+    start: int | None = None
+    prev: int | None = None
+    y = y0
+    while y < y1:
+        white = sum(1 for x in range(x0, x1)
+                    if _is_white(_ppm_pixel(ppm, x, y)))
+        if width > 0 and white / width >= _SIDEBAR_LABEL_WHITE_FRAC:
+            if start is None:
+                start = prev = y
+            elif prev is not None and y - prev <= 8:
+                prev = y
+            else:
+                centres.append((start + prev) / 2)
+                start = prev = y
+        y += 2
+    if start is not None and prev is not None:
+        centres.append((start + prev) / 2)
+    return centres
+
+
 def _sidebar_step_from_shot(vm: VM, shot_name: str) -> str | None:
-    """The wizard step from ONE screendump: scan the sidebar column
-    for the gold highlight run and map its centre to the nearest
-    step. Returns None when no highlight is visible (stale/black
-    frame, or the installer window is gone)."""
+    """The wizard step from ONE screendump: find the gold highlight
+    bar in the sidebar band, then map its centre to the nearest
+    sidebar row. The row grid is read off the frame itself — the
+    white label rows plus the bar make the eight slots — so the
+    mapping follows the window's real size and position instead of
+    fractions calibrated on one screenshot. When the labels cannot
+    be read (too few slots), fall back to the fractions measured on
+    the real frames (first row 0.19, step 0.075 of the client rect).
+    Returns None when no highlight is visible (stale/black frame,
+    or the installer window is gone)."""
     win = calamares_window(vm)
     if win is None:
         return None
     stats = vm.shot(shot_name)
     ppm = _read_ppm(vm.out / f"{shot_name}.ppm")
-    x = win["x"] + int(_SIDEBAR_X_FRAC * win["w"])
-    # Sample the column every 4 px; find the longest gold run.
-    # run_len is measured in pixels (4 per sample) so the threshold
-    # below is a real height, not a sample count.
-    best_run = (0, 0)  # (start_y, length_px)
-    run_start: int | None = None
-    run_len = 0
-    y = win["y"]
-    while y < win["y"] + win["h"]:
-        if _is_gold(_ppm_pixel(ppm, x, y)):
-            if run_start is None:
-                run_start, run_len = y, 4
-            else:
-                run_len += 4
-        else:
-            if run_start is not None and run_len > best_run[1]:
-                best_run = (run_start, run_len)
-            run_start, run_len = None, 0
-        y += 4
-    if run_start is not None and run_len > best_run[1]:
-        best_run = (run_start, run_len)
-    if best_run[1] < 10:
+    if ppm is None:
         return None
-    centre_rel = (best_run[0] + best_run[1] / 2 - win["y"]) / win["h"]
-    idx = round((centre_rel - _SIDEBAR_FIRST_ROW_FRAC)
-                / _SIDEBAR_ROW_STEP_FRAC)
+    x0 = win["x"] + int(_SIDEBAR_X0_FRAC * win["w"])
+    x1 = win["x"] + int(_SIDEBAR_X1_FRAC * win["w"])
+    y0, y1 = win["y"], win["y"] + win["h"]
+    bars = _gold_runs(ppm, x0, x1, y0, y1)
+    if not bars:
+        return None
+    bar_start, bar_end = max(bars, key=lambda r: r[1] - r[0])
+    if bar_end - bar_start < 10:
+        return None
+    centre = (bar_start + bar_end) / 2
+    labels = _white_row_centres(ppm, x0, x1, y0, y1)
+    slots = sorted(labels + [centre])
+    if len(slots) == len(WIZARD_STEPS):
+        idx = slots.index(centre)
+    else:
+        rel = (centre - win["y"]) / win["h"]
+        idx = round((rel - _SIDEBAR_FIRST_ROW_FRAC)
+                    / _SIDEBAR_ROW_STEP_FRAC)
     if not 0 <= idx < len(WIZARD_STEPS):
         return None
     return WIZARD_STEPS[idx]
