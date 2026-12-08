@@ -190,7 +190,16 @@ recipes ─ ci ─ plan (read flavors.toml) ─ core ─┬─ build[each select
   bar was visible, the radio was clicked, and the log recorded the
   Erase choice. The Summary check keeps its OCR read of the page
   but falls back to the Calamares log (InstallChoice Config::Erase)
-  when OCR does not show it. Install failures
+  when OCR does not show it. Alt+I on the Summary page opens a
+  "Continue with Installation?" confirmation dialog and the sidebar
+  stays on Summary while it is up, so the driver confirms the
+  dialog first (Install Now is the focused default, so Enter
+  confirms it) and only then waits for the Install page — the old
+  order waited for the Install highlight first and timed out after
+  180 s on run 47996620026, never reaching the confirm. The dialog
+  is detected off the live frame (its dark title bar in the upper
+  content area), not by OCR, and a Calamares without the dialog
+  falls through to the Install wait directly. Install failures
   fail fast on Calamares' own log lines (F6 unpackfs `do_count`,
   P1 "no kernel in /boot", F7 rsync). v1 scope is MATE only, BIOS
   only, report-only (never gates a release); the installed keyboard
