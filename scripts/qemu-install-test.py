@@ -223,6 +223,28 @@ _PLAN_BAR_X0_FRAC = 0.19
 _PLAN_BAR_Y0_FRAC = 0.55
 _PLAN_BAR_MIN_WIDTH_FRAC = 0.5
 _PLAN_BAR_MIN_ROWS = 10
+# "Continue with Installation?" confirmation dialog, as fractions
+# of the window rect: on the real 1024x520 CI window (run
+# 47996620026's step-install-b.ppm) Alt+I opens the dialog and the
+# sidebar stays on Summary, so waiting for the Install highlight
+# first times out after 180 s and the confirm is never reached.
+# The dialog's title bar is a dark (46,46,46) band at 0.375..0.421
+# of the window height, 25 rows tall, holding 250..507 near-black
+# pixels per content row (the white title text dips the count
+# mid-bar but never below 250); the same band on the dialog-free
+# Summary frame holds at most 64 (plain text rows). The scan band
+# 0.30..0.55 stops above the "Current:" bar (0.59), which is
+# equally dark and would otherwise read as a title bar.
+_CONFIRM_SCAN_Y0_FRAC = 0.30
+_CONFIRM_SCAN_Y1_FRAC = 0.55
+_CONFIRM_DARK_FRAC = 0.15    # of window width, per row
+_CONFIRM_MIN_ROWS = 10
+# Confirmation-dialog polls after Alt+I: the dialog appears within
+# seconds of the mnemonic; six polls at 5 s leave margin for a
+# slow runner without letting a missing dialog stall the walk
+# (the Install wait below is the 180 s one).
+_CONFIRM_POLLS = 6
+_CONFIRM_POLL_SLEEP = 5
 
 # Failure strings in the Calamares debug log (all proven live in the
 # manual test: F6 unpackfs do_count, P1 finalize no-kernel, F7 rsync).
@@ -596,6 +618,33 @@ def _is_plan_red(px: tuple[int, int, int] | None) -> bool:
     return r > 120 and g < 110 and b < 110 and r - g > 60 and r - b > 60
 
 
+def _is_title_dark(px: tuple[int, int, int] | None) -> bool:
+    """A near-black pixel of the confirmation dialog's title bar
+    ((46,46,46) on the real frame). Only the title bar and text
+    glyphs pass: the page background (#EFEFEF) and the section
+    boxes are far brighter, and the lapis sidebar fails on blue."""
+    if px is None:
+        return False
+    r, g, b = px
+    return r < 70 and g < 70 and b < 70
+
+
+def _dark_pixel_span(ppm: tuple[int, int, bytes], y: int,
+                     x0: int, x1: int) -> tuple[int, int, int]:
+    """(first, last, count) of near-black pixels on row y between
+    x0 and x1 — (0, 0, 0) when the row holds none. A count, not a
+    longest run: the title bar's white title text splits its dark
+    rows into short runs while the count stays high."""
+    first = last = count = 0
+    for x in range(x0, x1 + 1):
+        if _is_title_dark(_ppm_pixel(ppm, x, y)):
+            if count == 0:
+                first = x
+            last = x
+            count += 1
+    return first, last, count
+
+
 def _longest_red_run(ppm: tuple[int, int, bytes], y: int,
                      x0: int, x1: int) -> tuple[int, int]:
     """The longest run of plan-red pixels on row y between x0 and
@@ -658,6 +707,50 @@ def _after_plan_bar(ppm: tuple[int, int, bytes] | None,
                             cur[1] - cur[0] > band[1] - band[0]):
         band = cur
     if band is None or band[1] - band[0] + 1 < _PLAN_BAR_MIN_ROWS:
+        return None
+    return (band[2], band[3], band[0], band[1])
+
+
+def _confirm_dialog(ppm: tuple[int, int, bytes] | None,
+                    win: dict) -> tuple[int, int, int, int] | None:
+    """The "Continue with Installation?" dialog's title bar as
+    (x0, x1, y0, y1), or None when no dialog is shown. A long dark
+    band in the upper content area IS the dialog — no OCR label
+    matching: the same tesseract weakness that missed the rendered
+    "After:" text on run 47985126246 applies to the dialog's title.
+    The "Current:" bar is not read: it is equally dark, but it
+    sits below the scan band (0.59), so it cannot read as a title
+    bar."""
+    if ppm is None:
+        return None
+    x0 = win["x"] + int(_PLAN_BAR_X0_FRAC * win["w"])
+    x1 = win["x"] + win["w"] - 1
+    y0 = win["y"] + int(_CONFIRM_SCAN_Y0_FRAC * win["h"])
+    y1 = win["y"] + int(_CONFIRM_SCAN_Y1_FRAC * win["h"])
+    min_dark = int(_CONFIRM_DARK_FRAC * win["w"])
+    # Longest run of consecutive rows that each hold enough
+    # near-black pixels (the title bar is solid dark except for
+    # its white title text, which only dips the count).
+    band: list[int] | None = None
+    cur: list[int] | None = None
+    for y in range(y0, y1 + 1):
+        first, last, count = _dark_pixel_span(ppm, y, x0, x1)
+        if count >= min_dark:
+            if cur is None:
+                cur = [y, y, first, last]
+            else:
+                cur[1] = y
+                cur[2] = min(cur[2], first)
+                cur[3] = max(cur[3], last)
+        else:
+            if cur is not None and (band is None or
+                                    cur[1] - cur[0] > band[1] - band[0]):
+                band = cur
+            cur = None
+    if cur is not None and (band is None or
+                            cur[1] - cur[0] > band[1] - band[0]):
+        band = cur
+    if band is None or band[1] - band[0] + 1 < _CONFIRM_MIN_ROWS:
         return None
     return (band[2], band[3], band[0], band[1])
 
@@ -970,6 +1063,50 @@ def _advance(vm: VM, key: str, step: str) -> bool:
     return ok
 
 
+def _confirm_install(vm: VM) -> bool:
+    """Alt+I on the Summary page, then the "Continue with
+    Installation?" confirmation dialog, then the Install page.
+    Alt+I opens the dialog and the sidebar stays on Summary while
+    it is up, so waiting for the Install highlight first times
+    out after 180 s (run 47996620026) and the confirm is never
+    reached: the dialog must be confirmed before the Install wait.
+    Install Now is the dialog's focused default, so Enter confirms
+    it. A future Calamares without the dialog falls through to the
+    Install wait directly — only fail when neither the dialog nor
+    the Install page appears."""
+    vm.sendkey("alt-i", 500)
+    win = calamares_window(vm)
+    if win is None:
+        vm.check("wizard reaches Install", False, "installer window gone")
+        return False
+    confirmed = False
+    for _ in range(_CONFIRM_POLLS):
+        vm.shot("install-confirm")
+        if _confirm_dialog(_read_ppm(vm.out / "install-confirm.ppm"),
+                           win) is not None:
+            confirmed = True
+            break
+        # No dialog: the page may already have moved on (a
+        # Calamares without the confirmation) — let the Install
+        # wait below decide instead of burning the polls.
+        if wizard_step(vm, "install-confirm") == "Install":
+            break
+        time.sleep(_CONFIRM_POLL_SLEEP)
+    if confirmed:
+        log("install confirm: dialog confirmed")
+        # "Continue with Installation?" — Install Now is the default.
+        vm.sendkey("ret", 500)
+    else:
+        log("install confirm: no dialog seen")
+    ok = wait_wizard_step(vm, "Install")
+    vm.check("wizard reaches Install", ok,
+             "sidebar highlight: Install" if ok
+             else "stuck before Install after alt-i"
+             + (" (dialog confirmed)" if confirmed
+                else " (no dialog seen)"))
+    return ok
+
+
 def walk_wizard(vm: VM) -> bool:
     """Welcome -> Location -> Keyboard -> Partitions (Erase disk) ->
     Users (test/test) -> Summary -> Install. Returns False on the
@@ -1078,11 +1215,8 @@ def walk_wizard(vm: VM) -> bool:
               else "OCR read nothing"))
     if "Erase disk" not in summary_text and summary_text and not log_choice:
         return False
-    if not _advance(vm, "alt-i", "Install"):
+    if not _confirm_install(vm):
         return False
-    # "Continue with Installation?" — Install Now is the default.
-    time.sleep(5)
-    vm.sendkey("ret", 500)
     return True
 
 

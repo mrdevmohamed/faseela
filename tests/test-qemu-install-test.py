@@ -58,6 +58,16 @@ in a real run:
   the Calamares log) is pinned the same way: OCR without the
   keyword passes when the log has the choice, and fails the walk
   when neither has it.
+* Install confirmation: Alt+I on the Summary page opens the
+  "Continue with Installation?" dialog and the sidebar stays on
+  Summary while it is up — run 47996620026 waited 180 s for the
+  Install highlight and never reached the confirm. ConfirmDialogTests
+  pins the pixel detector against the real frames (the dialog strip
+  of step-install-b.ppm and the no-dialog strip of step-summary-b.ppm
+  from the same run): the title bar is found on the former and absent
+  on the latter, and the walk test proves the walk confirms the dialog
+  and reaches the install instead of timing out — while the walk
+  without a dialog still reaches the install without pressing Enter.
 * Wizard walk: the Users form is filled by Tab navigation after one
   XTEST click + a 15 s wait (typing too soon races the serial proxy
   and garbles the form, proven live). The test pins the exact
@@ -568,6 +578,78 @@ class AfterPlanTests(unittest.TestCase):
         self.assertLess(longest, 50)
 
 
+class ConfirmDialogTests(unittest.TestCase):
+    """Regression against the real failing frame of install-test run
+    47996620026 (ISO build 47991700059, head 1ed1529): Alt+I opened
+    the "Continue with Installation?" dialog and the sidebar stayed
+    on Summary, so the old code waited 180 s for the Install
+    highlight and never reached the confirm. The fixtures are
+    cropped strips of step-install-b.ppm (dialog up) and
+    step-summary-b.ppm from the same run (before Alt+I: no dialog)
+    (x 380..900, y 355..395), pasted onto a lapis 1280x800 canvas
+    at their real coordinates; the window is the real client rect
+    (129,167,1024,520)."""
+
+    FIXTURE = REPO / "tests" / "fixtures" / "install-confirm-dialog.ppm.gz"
+    NO_DIALOG_FIXTURE = (REPO / "tests" / "fixtures"
+                         / "install-confirm-no-dialog.ppm.gz")
+    STRIP_X, STRIP_Y = 380, 355
+    REAL_WIN = {"xid": "400001", "w": 1024, "h": 520, "x": 129, "y": 167,
+                "map": 2, "name": "Faseela Installer (as superuser)"}
+
+    def _parsed_canvas(self, fixture):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "frame.ppm"
+            p.write_bytes(paste_strip(fixture, self.STRIP_X, self.STRIP_Y))
+            return install._read_ppm(p)
+
+    def test_real_frame_reports_dialog(self):
+        ppm = self._parsed_canvas(self.FIXTURE)
+        assert ppm is not None
+        self.assertEqual(install._confirm_dialog(ppm, self.REAL_WIN),
+                         (380, 890, 362, 386))
+
+    def test_summary_frame_reports_no_dialog(self):
+        # The same strip region on the dialog-free Summary frame
+        # holds only text rows — the detector must not fire there.
+        ppm = self._parsed_canvas(self.NO_DIALOG_FIXTURE)
+        assert ppm is not None
+        self.assertIsNone(install._confirm_dialog(ppm, self.REAL_WIN))
+
+    def test_no_frame_is_none(self):
+        self.assertIsNone(install._confirm_dialog(None, self.REAL_WIN))
+
+    def test_title_bar_margin_is_pinned(self):
+        # The regression's mechanism, pinned: the dialog's title
+        # bar holds >= 250 near-black pixels on each of its 25 rows
+        # (threshold: 15% of the window width = 153), while the
+        # no-dialog strip holds at most 56 on any row in the scan
+        # band — so the threshold sits between the two with margin
+        # on both sides.
+        ppm = self._parsed_canvas(self.FIXTURE)
+        assert ppm is not None
+        x0 = self.REAL_WIN["x"] + int(0.19 * self.REAL_WIN["w"])
+        x1 = self.REAL_WIN["x"] + self.REAL_WIN["w"] - 1
+        quietest = min(install._dark_pixel_span(ppm, y, x0, x1)[2]
+                       for y in range(362, 387))
+        self.assertGreaterEqual(quietest, 250)
+        self.assertGreaterEqual(
+            quietest, int(install._CONFIRM_DARK_FRAC
+                          * self.REAL_WIN["w"]))
+        ppm = self._parsed_canvas(self.NO_DIALOG_FIXTURE)
+        assert ppm is not None
+        y0 = self.REAL_WIN["y"] + int(
+            install._CONFIRM_SCAN_Y0_FRAC * self.REAL_WIN["h"])
+        y1 = self.REAL_WIN["y"] + int(
+            install._CONFIRM_SCAN_Y1_FRAC * self.REAL_WIN["h"])
+        busiest = max(install._dark_pixel_span(ppm, y, x0, x1)[2]
+                      for y in range(y0, y1 + 1))
+        self.assertLess(busiest, 100)
+        self.assertLess(
+            busiest, int(install._CONFIRM_DARK_FRAC
+                         * self.REAL_WIN["w"]))
+
+
 class UsersFieldTests(unittest.TestCase):
     """The Users name field on the real frame: the manual test's
     shot-a3-4.ppm has the 1024x520 window at (129,171), and the
@@ -716,13 +798,20 @@ class FailureRegexTests(unittest.TestCase):
 
 class WizardWalkTests(unittest.TestCase):
     def setUp(self):
+        # Seven values: the confirm step polls wizard_step once
+        # before the Install wait when no dialog is seen, so the
+        # no-dialog path consumes "Install" twice (once in the
+        # poll, once in the wait); the dialog path consumes it once.
         self.steps = iter(["Location", "Keyboard", "Partitions",
-                           "Users", "Summary", "Install"])
+                           "Users", "Summary", "Install", "Install"])
 
     def _patch_wizard(self, vm, clicks=None, mock_plan=True,
-                      ocr_overrides=None):
-        def wizard_step(vm_, label="wizard"):
-            return next(self.steps)
+                      ocr_overrides=None, wizard_step_fn=None):
+        if wizard_step_fn is None:
+            def wizard_step(vm_, label="wizard"):
+                return next(self.steps)
+        else:
+            wizard_step = wizard_step_fn
         # The walk no longer OCRs the "After:" check (it reads the
         # plan bar off the frame), so no erase-check entry: only the
         # Summary OCR remains.
@@ -755,7 +844,15 @@ class WizardWalkTests(unittest.TestCase):
             self.addCleanup(p.stop)
 
     def test_full_walk_reaches_install(self):
-        vm = FakeVM()
+        # The walk takes the dialog path here: the real dialog
+        # frame is the install-confirm shot, so the confirm step
+        # finds the dialog and presses Enter (Install Now is the
+        # focused default) before waiting for Install.
+        vm = FakeVM(ppm_by_shot={
+            "install-confirm": paste_strip(
+                ConfirmDialogTests.FIXTURE,
+                ConfirmDialogTests.STRIP_X,
+                ConfirmDialogTests.STRIP_Y)})
         self._patch_wizard(vm)
         self.assertTrue(install.walk_wizard(vm))
         self.assertTrue(all(c["ok"] for c in vm.checks),
@@ -767,6 +864,73 @@ class WizardWalkTests(unittest.TestCase):
         # each, hostname left at its default.
         self.assertEqual(vm.typed, ["Test User", "test", "test", "test"])
         self.assertEqual(vm.keys.count("tab"), 4)
+
+    def test_install_confirm_dialog_must_be_confirmed(self):
+        # The regression: run 47996620026 — Alt+I opened the
+        # "Continue with Installation?" dialog and the sidebar
+        # stayed on Summary, so a walk that waits for the Install
+        # highlight first never gets there. The sidebar mock below
+        # models the real behaviour: Summary while the dialog is up,
+        # Install only once it is confirmed. With the real dialog
+        # frame as the install-confirm shot the walk must confirm
+        # the dialog (Enter) and then reach Install; the fake clock
+        # keeps the test fast if the walk ever waits out a timeout
+        # (the old code would burn the full 180 s here).
+        clock = [0.0]
+
+        def fake_sleep(s):
+            clock[0] += s
+
+        steps = iter(["Location", "Keyboard", "Partitions",
+                      "Users", "Summary"])
+
+        vm = FakeVM(ppm_by_shot={
+            "partitions": paste_strip(EraseRadioTests.FIXTURE,
+                                     EraseRadioTests.STRIP_X,
+                                     EraseRadioTests.STRIP_Y),
+            "erase-check": paste_strip(AfterPlanTests.PLAN_FIXTURE,
+                                      AfterPlanTests.STRIP_X,
+                                      AfterPlanTests.STRIP_Y),
+            "users": paste_strip(UsersFieldTests.FIXTURE,
+                                 UsersFieldTests.STRIP_X,
+                                 UsersFieldTests.STRIP_Y),
+            "install-confirm": paste_strip(
+                ConfirmDialogTests.FIXTURE,
+                ConfirmDialogTests.STRIP_X,
+                ConfirmDialogTests.STRIP_Y)})
+
+        def wizard_step(vm_, label="wizard"):
+            if "ret" in vm.keys:
+                return "Install"
+            try:
+                return next(steps)
+            except StopIteration:
+                return "Summary"
+
+        self._patch_wizard(vm, mock_plan=False,
+                           wizard_step_fn=wizard_step)
+        with mock.patch.object(install.time, "sleep", fake_sleep), \
+             mock.patch.object(install.time, "monotonic",
+                               lambda: clock[0]):
+            self.assertTrue(install.walk_wizard(vm))
+        self.assertIn("ret", vm.keys)
+        self.assertEqual(vm.keys.count("alt-i"), 1)
+        self.assertTrue(all(c["ok"] for c in vm.checks),
+                        [c for c in vm.checks if not c["ok"]])
+
+    def test_walk_reaches_install_without_dialog(self):
+        # The robustness branch: a future Calamares without the
+        # confirmation dialog. No install-confirm fixture, so the
+        # dialog detector sees nothing and the walk must still
+        # reach Install — without pressing Enter for a dialog that
+        # never appeared.
+        vm = FakeVM()
+        self._patch_wizard(vm)
+        self.assertTrue(install.walk_wizard(vm))
+        self.assertTrue(all(c["ok"] for c in vm.checks),
+                        [c for c in vm.checks if not c["ok"]])
+        self.assertEqual(vm.keys.count("alt-i"), 1)
+        self.assertNotIn("ret", vm.keys)
 
     def test_walk_clicks_detected_targets(self):
         # The walk reads the Erase radio and the Users name field off
