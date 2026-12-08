@@ -66,6 +66,22 @@ guessed:
     registered ("No partitioning choice has been made yet"). The
     measured CI fractions survive only as fallbacks, used when the
     frame cannot be read, and the log says which path was taken.
+  * The "After:" plan is read off the live frame, not OCR: the plan
+    bar is a long red bar in the lower content area (a red run of
+    at least half the window width on >= 10 consecutive rows), so
+    its presence IS the plan — before a mode is chosen the page
+    holds no red run at all. The old check gated on tesseract
+    returning the literal "After:" and missed it on run 47985126246
+    although the bar was rendered, the radio was clicked, and the
+    log recorded the Erase choice. The "Current:" bar is not read:
+    it exists both before and after a choice (it only moves up when
+    the plan appears). The Summary check keeps its OCR read of the
+    page but falls back to the Calamares log (InstallChoice
+    Config::Erase) when OCR does not show it; OCR reading nothing
+    stays inconclusive, as before. The remaining OCR uses are
+    failure detectors, not gates (Welcome "does not satisfy" and
+    install-poll "Installation Failed" only fail the run when the
+    text IS found, and the log check runs first in the install poll).
   * The Users form is filled by Tab navigation (proven reliable once
     focus is in the form): the name field gets one XTEST click, then
     a 15 s wait before typing — XTEST clicks race the serial proxy,
@@ -192,6 +208,21 @@ _RADIO_STRIP_Y1_FRAC = 0.75
 # same radio measured (0.202, 0.386) on the manual 1024x570 window.
 _ERASE_RADIO_FRAC = (0.201, 0.137)
 _USERS_NAME_FRAC = (0.296, 0.096)
+# "After:" plan bar, as fractions of the window rect: on the real
+# 1024x520 CI window (run 47985126246's erase-check.ppm) the bar
+# spans 0.247..0.987 of the window width and 0.737..0.792 of its
+# height, solid (192,57,43) with a highlight to ~(207,105,95), 30
+# rows tall. The scan starts below the radios (0.55) and requires
+# a red run of at least half the window width on >= 10 consecutive
+# rows. Before a mode is chosen the page holds no red run at all
+# (step-partitions-b.ppm: zero red runs in the content area); the
+# small red texts ("delete" in the Erase description, the "Faseela"
+# label swatch) never exceed a 19 px run, so the threshold has an
+# order of magnitude of margin on both sides.
+_PLAN_BAR_X0_FRAC = 0.19
+_PLAN_BAR_Y0_FRAC = 0.55
+_PLAN_BAR_MIN_WIDTH_FRAC = 0.5
+_PLAN_BAR_MIN_ROWS = 10
 
 # Failure strings in the Calamares debug log (all proven live in the
 # manual test: F6 unpackfs do_count, P1 finalize no-kernel, F7 rsync).
@@ -553,6 +584,84 @@ def _find_erase_radio(ppm: tuple[int, int, bytes] | None,
     return rings[0] if rings else None
 
 
+def _is_plan_red(px: tuple[int, int, int] | None) -> bool:
+    """A pixel of the red "After:" plan bar: Calamares renders the
+    to-be-created partition as a red gradient, solid (192,57,43)
+    with a highlight to ~(207,105,95). Red-dominant with low green
+    and blue separates it from the page (#EFEFEF), the dark-gray
+    "Current:" bar, the gold sidebar, and the yellow warning icon."""
+    if px is None:
+        return False
+    r, g, b = px
+    return r > 120 and g < 110 and b < 110 and r - g > 60 and r - b > 60
+
+
+def _longest_red_run(ppm: tuple[int, int, bytes], y: int,
+                     x0: int, x1: int) -> tuple[int, int]:
+    """The longest run of plan-red pixels on row y between x0 and
+    x1, as (start, length) — (0, 0) when the row holds no red."""
+    best_start = best_len = 0
+    cur_start: int | None = None
+    cur_len = 0
+    for x in range(x0, x1 + 1):
+        if _is_plan_red(_ppm_pixel(ppm, x, y)):
+            if cur_start is None:
+                cur_start, cur_len = x, 1
+            else:
+                cur_len += 1
+        else:
+            if cur_len > best_len:
+                best_start, best_len = cur_start, cur_len
+            cur_start, cur_len = None, 0
+    if cur_len > best_len:
+        best_start, best_len = cur_start, cur_len
+    return best_start, best_len
+
+
+def _after_plan_bar(ppm: tuple[int, int, bytes] | None,
+                    win: dict) -> tuple[int, int, int, int] | None:
+    """The red "After:" plan bar on the Partitions page as
+    (x0, x1, y0, y1), or None when no plan is shown. The bar
+    appears only once a partitioning mode is chosen, so a long red
+    bar in the lower content area IS the plan — no OCR label
+    matching: tesseract never returned the literal "After:" for the
+    rendered frame on run 47985126246 although the bar was visible,
+    the radio was clicked, and the log recorded the Erase choice.
+    The "Current:" bar is not read: it exists both before and after
+    a choice (it only moves up when the plan appears), so it cannot
+    tell plan from no-plan."""
+    if ppm is None:
+        return None
+    x0 = win["x"] + int(_PLAN_BAR_X0_FRAC * win["w"])
+    x1 = win["x"] + win["w"] - 1
+    y0 = win["y"] + int(_PLAN_BAR_Y0_FRAC * win["h"])
+    y1 = win["y"] + win["h"] - 1
+    min_len = int(_PLAN_BAR_MIN_WIDTH_FRAC * win["w"])
+    # Longest run of consecutive rows that each hold a long red run.
+    band: list[int] | None = None
+    cur: list[int] | None = None
+    for y in range(y0, y1 + 1):
+        start, length = _longest_red_run(ppm, y, x0, x1)
+        if length >= min_len:
+            if cur is None:
+                cur = [y, y, start, start + length - 1]
+            else:
+                cur[1] = y
+                cur[2] = min(cur[2], start)
+                cur[3] = max(cur[3], start + length - 1)
+        else:
+            if cur is not None and (band is None or
+                                    cur[1] - cur[0] > band[1] - band[0]):
+                band = cur
+            cur = None
+    if cur is not None and (band is None or
+                            cur[1] - cur[0] > band[1] - band[0]):
+        band = cur
+    if band is None or band[1] - band[0] + 1 < _PLAN_BAR_MIN_ROWS:
+        return None
+    return (band[2], band[3], band[0], band[1])
+
+
 def _longest_pure_white_run(ppm: tuple[int, int, bytes], y: int,
                             x0: int, x1: int) -> tuple[int, int] | None:
     """The longest run of pure-white pixels on row y between x0 and
@@ -778,6 +887,19 @@ def install_log_failures(vm: VM) -> list[str]:
     return [ln for ln in out.splitlines() if ln.strip()]
 
 
+def _log_has_erase_choice(vm: VM) -> bool:
+    """Whether the Calamares debug log recorded the Erase choice
+    (ChoicePage::applyActionChoice, InstallChoice Config::Erase).
+    The Summary page renders from the same choice state, so the log
+    is the fallback when OCR misreads the page — the same weakness
+    as the old "After:" check on run 47985126246, where tesseract
+    never returned the rendered text."""
+    rc, out = vm.run(
+        "grep -a 'InstallChoice Config::Erase \"erase\"' "
+        "/tmp/calamares-ci.log 2>/dev/null | tail -1", timeout=60)
+    return 'InstallChoice Config::Erase "erase"' in out
+
+
 # --------------------------------------------------------------------------
 # Live phase: boot, log in, launch Calamares, walk the wizard.
 # --------------------------------------------------------------------------
@@ -877,17 +999,23 @@ def walk_wizard(vm: VM) -> bool:
         how = "radio not detected, fallback fraction"
     report = xtest_click(vm, x, y)
     log(f"erase-disk click: {report} ({how})")
-    # The "After:" plan bar appears only once a mode is chosen.
+    # The "After:" plan bar appears only once a mode is chosen: read
+    # it off the live frame (a long red bar in the lower content
+    # area), not from OCR — the old substring check gated on
+    # tesseract returning the literal "After:" and missed it on run
+    # 47985126246 although the bar was rendered, the radio was
+    # clicked, and the log recorded the Erase choice.
     chosen = False
     for _ in range(6):
         vm.shot("erase-check")
-        if "After:" in ocr_text(vm, "erase-check"):
+        if _after_plan_bar(_read_ppm(vm.out / "erase-check.ppm"),
+                           win) is not None:
             chosen = True
             break
         time.sleep(10)
     vm.check("Erase disk selected (After: plan appears)", chosen,
              report if chosen
-             else f"no 'After:' plan after the click at {x},{y} ({how})")
+             else f"no red After: plan bar after the click at {x},{y} ({how})")
     if not chosen:
         return False
     if not _advance(vm, "alt-n", "Users"):
@@ -933,13 +1061,22 @@ def walk_wizard(vm: VM) -> bool:
         return False
     vm.check("Users form accepted (wizard reaches Summary)", True,
              f"user {INSTALL_USER}, hostname {INSTALL_HOSTNAME}")
-    # Summary must show the erase-disk plan before installing.
+    # Summary must show the erase-disk plan before installing. OCR
+    # reads the page itself, but it misreads rendered text (same
+    # weakness as the old "After:" check on run 47985126246), so the
+    # Calamares log — which records the choice at choice time — is
+    # the fallback when OCR does not show it. OCR reading nothing
+    # stays inconclusive (as before: never fail the walk on unreadable
+    # OCR alone); only positive evidence of absence fails it.
     vm.shot("summary")
     summary_text = ocr_text(vm, "summary")
-    vm.check("Summary shows Erase disk plan",
-             "Erase disk" in summary_text,
-             summary_text.replace("\n", " ")[:200] or "OCR read nothing")
-    if "Erase disk" not in summary_text and summary_text:
+    log_choice = _log_has_erase_choice(vm)
+    shown = "Erase disk" in summary_text or log_choice
+    vm.check("Summary shows Erase disk plan", shown,
+             summary_text.replace("\n", " ")[:200] or
+             ("log: InstallChoice Erase recorded" if log_choice
+              else "OCR read nothing"))
+    if "Erase disk" not in summary_text and summary_text and not log_choice:
         return False
     if not _advance(vm, "alt-i", "Install"):
         return False

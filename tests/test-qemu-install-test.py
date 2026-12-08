@@ -45,6 +45,19 @@ in a real run:
   screenshot): the fixed target lands ON the radio / inside the
   field, the old target does NOT, and the measured CI fractions
   survive only as fallbacks.
+* Plan detection: the "After:" plan bar is a long red bar, not an
+  OCR substring — run 47985126246 clicked the detected radio and
+  the bar rendered, but tesseract never returned "After:" and the
+  run failed at exactly that check. AfterPlanTests pins the pixel
+  detector against the real frames (the plan strip of
+  erase-check.ppm and the no-plan strip of step-partitions-b.ppm
+  from the same run): the bar is found on the former and absent on
+  the latter, and the walk test proves the walk reaches the install
+  with the real plan frame even when OCR returns nothing for it.
+  The Summary check's log fallback (InstallChoice Config::Erase in
+  the Calamares log) is pinned the same way: OCR without the
+  keyword passes when the log has the choice, and fails the walk
+  when neither has it.
 * Wizard walk: the Users form is filled by Tab navigation after one
   XTEST click + a 15 s wait (typing too soon races the serial proxy
   and garbles the form, proven live). The test pins the exact
@@ -493,6 +506,68 @@ class EraseRadioTests(unittest.TestCase):
         self.assertIsNone(install._find_users_name_field(None, self.REAL_WIN))
 
 
+class AfterPlanTests(unittest.TestCase):
+    """Regression against the real failing frame of install-test run
+    47985126246 (ISO build 47978024636, head 21749c4): the wizard
+    reached Partitions, the Erase radio was detected and clicked at
+    (334,237), the "After:" plan rendered (red bar, "Faseela,
+    12.00 GiB ext4", bootloader line, Next enabled) and the
+    Calamares log recorded InstallChoice Config::Erase "erase" —
+    but the harness reported "no 'After:' plan" because it gated on
+    tesseract OCR returning the literal string "After:". The
+    fixtures are cropped strips of erase-check.ppm (plan present)
+    and step-partitions-b.ppm from the same run (before the click:
+    no plan) (x 320..1160, y 420..600), pasted onto a lapis
+    1280x800 canvas at their real coordinates; the window is the
+    real client rect (129,167,1024,520)."""
+
+    PLAN_FIXTURE = REPO / "tests" / "fixtures" / "partitions-after-plan.ppm.gz"
+    NO_PLAN_FIXTURE = REPO / "tests" / "fixtures" / "partitions-no-plan.ppm.gz"
+    STRIP_X, STRIP_Y = 320, 420
+    REAL_WIN = {"xid": "400001", "w": 1024, "h": 520, "x": 129, "y": 167,
+                "map": 2, "name": "Faseela Installer (as superuser)"}
+
+    def _parsed_canvas(self, fixture):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "frame.ppm"
+            p.write_bytes(paste_strip(fixture, self.STRIP_X, self.STRIP_Y))
+            return install._read_ppm(p)
+
+    def test_real_frame_reports_plan_bar(self):
+        ppm = self._parsed_canvas(self.PLAN_FIXTURE)
+        assert ppm is not None
+        self.assertEqual(install._after_plan_bar(ppm, self.REAL_WIN),
+                         (381, 1143, 550, 579))
+
+    def test_pre_click_frame_reports_no_plan(self):
+        ppm = self._parsed_canvas(self.NO_PLAN_FIXTURE)
+        assert ppm is not None
+        self.assertIsNone(install._after_plan_bar(ppm, self.REAL_WIN))
+
+    def test_no_frame_is_none(self):
+        self.assertIsNone(install._after_plan_bar(None, self.REAL_WIN))
+
+    def test_red_runs_separate_plan_from_noise(self):
+        # The regression's mechanism, pinned: the plan bar's rows
+        # each hold a red run of ~760 px (>= half the window width),
+        # while the no-plan strip holds no red run longer than 1 px
+        # (the red "delete" in the Erase description sits outside
+        # the strip; the "Current:" bar is dark gray, not red).
+        ppm = self._parsed_canvas(self.PLAN_FIXTURE)
+        assert ppm is not None
+        x0 = self.REAL_WIN["x"] + int(0.19 * self.REAL_WIN["w"])
+        x1 = self.REAL_WIN["x"] + self.REAL_WIN["w"] - 1
+        self.assertGreaterEqual(
+            install._longest_red_run(ppm, 552, x0, x1)[1],
+            int(0.5 * self.REAL_WIN["w"]))
+        ppm = self._parsed_canvas(self.NO_PLAN_FIXTURE)
+        assert ppm is not None
+        longest = max(install._longest_red_run(ppm, y, x0, x1)[1]
+                      for y in range(self.REAL_WIN["y"],
+                                     self.REAL_WIN["y"] + self.REAL_WIN["h"]))
+        self.assertLess(longest, 50)
+
+
 class UsersFieldTests(unittest.TestCase):
     """The Users name field on the real frame: the manual test's
     shot-a3-4.ppm has the 1024x520 window at (129,171), and the
@@ -644,11 +719,16 @@ class WizardWalkTests(unittest.TestCase):
         self.steps = iter(["Location", "Keyboard", "Partitions",
                            "Users", "Summary", "Install"])
 
-    def _patch_wizard(self, vm, clicks=None):
+    def _patch_wizard(self, vm, clicks=None, mock_plan=True,
+                      ocr_overrides=None):
         def wizard_step(vm_, label="wizard"):
             return next(self.steps)
-        ocr = {"erase-check": "After: erase disk\n",
-               "summary": "This is an overview\nErase disk\n"}
+        # The walk no longer OCRs the "After:" check (it reads the
+        # plan bar off the frame), so no erase-check entry: only the
+        # Summary OCR remains.
+        ocr = {"summary": "This is an overview\nErase disk\n"}
+        if ocr_overrides:
+            ocr.update(ocr_overrides)
 
         def xtest_click(vm_, x, y):
             if clicks is not None:
@@ -666,6 +746,10 @@ class WizardWalkTests(unittest.TestCase):
                               side_effect=xtest_click),
             mock.patch.object(install.time, "sleep", lambda s: None),
         ]
+        if mock_plan:
+            patches.append(mock.patch.object(
+                install, "_after_plan_bar",
+                return_value=(381, 1143, 550, 579)))
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
@@ -702,6 +786,48 @@ class WizardWalkTests(unittest.TestCase):
         self._patch_wizard(vm, clicks)
         self.assertTrue(install.walk_wizard(vm))
         self.assertEqual(clicks, [(334, 237), (432, 221)])
+
+    def test_walk_detects_plan_from_pixels_not_ocr(self):
+        # The regression: run 47985126246 clicked the detected radio
+        # and the plan rendered, but the old OCR substring check
+        # missed it. With the real plan frame as the erase-check
+        # shot and OCR returning nothing for it, the walk must still
+        # reach the install — the pixel detector, not OCR, decides.
+        clicks: list[tuple[int, int]] = []
+        vm = FakeVM(ppm_by_shot={
+            "partitions": paste_strip(EraseRadioTests.FIXTURE,
+                                     EraseRadioTests.STRIP_X,
+                                     EraseRadioTests.STRIP_Y),
+            "erase-check": paste_strip(AfterPlanTests.PLAN_FIXTURE,
+                                      AfterPlanTests.STRIP_X,
+                                      AfterPlanTests.STRIP_Y),
+            "users": paste_strip(UsersFieldTests.FIXTURE,
+                                 UsersFieldTests.STRIP_X,
+                                 UsersFieldTests.STRIP_Y)})
+        self._patch_wizard(vm, clicks, mock_plan=False)
+        self.assertTrue(install.walk_wizard(vm))
+        self.assertEqual(clicks, [(334, 237), (432, 221)])
+
+    def test_summary_falls_back_to_log_when_ocr_misreads(self):
+        # OCR reads the Summary page but misses "Erase disk" (the
+        # same misread class as the old "After:" check); the
+        # Calamares log recorded the Erase choice, so the walk must
+        # still reach the install.
+        vm = FakeVM(run_script=[
+            "06:24:08 [6]: InstallChoice Config::Erase \"erase\"\n"])
+        self._patch_wizard(
+            vm, ocr_overrides={"summary": "This is an overview\n"})
+        self.assertTrue(install.walk_wizard(vm))
+
+    def test_summary_without_plan_evidence_fails_the_walk(self):
+        # OCR reads the Summary page without "Erase disk" and the
+        # log has no Erase choice: positive evidence the plan is
+        # absent, so the walk must stop instead of installing blind.
+        vm = FakeVM()
+        self._patch_wizard(
+            vm, ocr_overrides={"summary": "This is an overview\n"})
+        self.assertFalse(install.walk_wizard(vm))
+        self.assertTrue(any(not c["ok"] for c in vm.checks))
 
     def test_stuck_page_fails_the_walk(self):
         vm = FakeVM()

@@ -183,7 +183,14 @@ recipes ─ ci ─ plan (read flavors.toml) ─ core ─┬─ build[each select
   fractions only as fallbacks), because the wizard pages reflow
   with the window height — fractions calibrated on the manual
   test's 1024x570 window clicked empty space on the CI window and
-  run 47971447884 registered no partitioning choice. Install failures
+  run 47971447884 registered no partitioning choice. The "After:"
+  plan is read off the live frame the same way — a long red bar in
+  the lower content area, not an OCR substring: tesseract never
+  returned the rendered "After:" on run 47985126246 although the
+  bar was visible, the radio was clicked, and the log recorded the
+  Erase choice. The Summary check keeps its OCR read of the page
+  but falls back to the Calamares log (InstallChoice Config::Erase)
+  when OCR does not show it. Install failures
   fail fast on Calamares' own log lines (F6 unpackfs `do_count`,
   P1 "no kernel in /boot", F7 rsync). v1 scope is MATE only, BIOS
   only, report-only (never gates a release); the installed keyboard
