@@ -1327,7 +1327,7 @@ def test_installed(vm: VM) -> None:
     ok, d = audio_check(vm)
     vm.check("installed audio stack answers (pactl/wpctl)", ok, d)
     ok, d = theme_check(vm, schema="org.mate.interface")
-    vm.check("installed theme Faseela-Dark / Papirus-Dark", ok, d)
+    vm.check("installed theme Faseela-Dark / Faseela", ok, d)
     ok, d = failed_units(vm)
     vm.check("installed systemd: 0 failed units", ok, d)
     ok, d = network_check(vm, "iso-mate")

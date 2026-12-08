@@ -407,6 +407,40 @@ class NetworkCheckTests(unittest.TestCase):
         self.assertFalse(ok)
 
 
+class ThemeCheckTests(unittest.TestCase):
+    """Proof ISO gui-test 48110294703 went 14/15: the only failure was
+    the theme check — the ISO read icon-theme='Faseela' while the
+    driver still expected Papirus-Dark. faseela-repo PR #320 switched
+    the GTK flavors to icon-theme=Faseela, so the driver's default
+    expectation is Faseela now; Cosmic keeps its own icon="Cosmic"
+    (cosmic-desktop hardcodes cosmic-icons)."""
+
+    def test_faseela_icons_pass(self):
+        vm = FakeVM(run_script=["'Faseela-Dark'\n'Faseela'\n"])
+        ok, detail = driver.theme_check(vm)
+        self.assertTrue(ok, detail)
+        self.assertEqual(detail, "gtk-theme='Faseela-Dark' "
+                                 "icon-theme='Faseela'")
+
+    def test_old_papirus_icons_fail(self):
+        vm = FakeVM(run_script=["'Faseela-Dark'\n'Papirus-Dark'\n"])
+        ok, _ = driver.theme_check(vm)
+        self.assertFalse(ok)
+
+    def test_wrong_gtk_theme_fails(self):
+        vm = FakeVM(run_script=["'Adwaita-dark'\n'Faseela'\n"])
+        ok, _ = driver.theme_check(vm)
+        self.assertFalse(ok)
+
+    def test_cosmic_keeps_own_icon(self):
+        vm = FakeVM(run_script=["'Faseela-Dark'\n'Cosmic'\n"])
+        ok, _ = driver.theme_check(vm, icon="Cosmic")
+        self.assertTrue(ok)
+        vm = FakeVM(run_script=["'Faseela-Dark'\n'Faseela'\n"])
+        ok, _ = driver.theme_check(vm, icon="Cosmic")
+        self.assertFalse(ok)
+
+
 class FirefoxCheckTests(unittest.TestCase):
     """Bug 4: the Firefox check judged by screendump pixels (stale/black)
     and by the process alone (a frozen Firefox stays alive). The check
