@@ -231,6 +231,19 @@ finalize_final_root() {
         chroot "$FINAL_ROOT" /usr/bin/chmod 4755 /usr/bin/pkexec \
             || echo "final-root: WARNING chmod pkexec failed" >&2
     fi
+    # polkit-agent-helper-1 must be setuid root or it refuses to run at all
+    # ("needs to be setuid root"). Same bug class as pkexec above: the
+    # polkit recipe's install step and post_install hook both chmod it
+    # 4755, but the bit is lost on the way into the final image
+    # (live-proven 2026-12-08: helper was 0755 root:root, so every
+    # interactive polkit authentication failed and `pkexec true` printed
+    # "needs to be setuid root"). Without it the auth agent cannot
+    # authenticate anyone — e.g. mounting a partition from Caja. Restore
+    # the setuid bit here, once, after every package is present.
+    if [ -e "$FINAL_ROOT/usr/lib/polkit-1/polkit-agent-helper-1" ]; then
+        chroot "$FINAL_ROOT" /usr/bin/chmod 4755 /usr/lib/polkit-1/polkit-agent-helper-1 \
+            || echo "final-root: WARNING chmod polkit-agent-helper-1 failed" >&2
+    fi
     install_recipes_snapshot
     # the final root must stand on its own: nothing of the seed or of the build
     # may have leaked in
