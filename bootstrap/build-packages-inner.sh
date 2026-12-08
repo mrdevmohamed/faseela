@@ -69,6 +69,20 @@ rid() {
               print n "-" v["version"] "-" (v["rel"] == "" ? 1 : v["rel"]) }' "$f"
 }
 
+# name of the recipe whose id is $1 (reverse of rid); prints nothing if none.
+# The id is "name-version-rel", so the name is a prefix of it: only recipe
+# dirs that are a prefix can match, and rid() verifies the full id.
+name_of_id() {
+    local want="$1" d n
+    for d in "$REPO"/recipes/*/*/; do
+        n="${d%/}"; n="${n##*/}"
+        case "$want" in
+            "$n"-*) [[ $(rid "$n" 2>/dev/null) == "$want" ]] && { echo "$n"; return 0; } ;;
+        esac
+    done
+    return 1
+}
+
 # Install the published archive of <id> into the build root. When nawa refuses
 # it because "installed packages do not satisfy runtime requirement X", X is
 # usually a package the build root already has in an OLDER release (the seed
@@ -181,6 +195,13 @@ for p in $ORDER; do
             install_published "$d" \
                 || { echo "-- dependency $d: the published archive cannot be installed; it will be compiled"; missing+=("$d"); }
         else
+            # LOUD on purpose: this used to fail silently, and a single
+            # member here sends the target down `nawa install --build`,
+            # which compiles the whole install closure from source (run
+            # 48018739805: one missing base-devel member rebuilt 110
+            # packages, LLVM included, although 109 of them were already
+            # published). Grep the log for "NO archive in" to find it.
+            echo "-- dependency $d: NO archive in $OUT ($d.nawa.tar.zst not found); it will be built from source"
             missing+=("$d")
         fi
     done
@@ -191,6 +212,39 @@ for p in $ORDER; do
         note "SKIPPED  $id (dependency $depfail failed)"
         skipped_l+=("$id"); failed[$id]=1
         continue
+    fi
+
+    # A dependency with no published archive is usually a base-devel member
+    # the shard download never fetched: the planner's closure does not seed
+    # from base-devel, but `nawa deps` does, and the seed rootfs predates
+    # its rel bumps (run 48018739805: base-devel, diffutils, file, gawk,
+    # make, patch). Compile ONLY that member, install its fresh archive,
+    # and keep the target on the plain `nawa build` path — that is all the
+    # compilation this target needs. If a member cannot be built or its
+    # archive cannot be installed, leave it unresolved and fall through to
+    # `nawa install --build` below (the old behaviour) instead of failing.
+    if (( ${#missing[@]} )); then
+        still_missing=()
+        for m in "${missing[@]}"; do
+            mn="$(name_of_id "$m")" || {
+                echo "-- missing dependency $m: no recipe with this id; leaving it for install --build"
+                still_missing+=("$m"); continue; }
+            echo "-- missing dependency $m: building $mn from source (no archive in $OUT)"
+            if nawa build --isolation "$ISOLATION" "$mn" && [[ -f $OUT/$m.nawa.tar.zst ]]; then
+                if install_published "$m"; then
+                    echo "-- missing dependency $m: built and installed"
+                    prune_work
+                else
+                    echo "-- missing dependency $m: built but its archive cannot be installed; leaving it for install --build"
+                    still_missing+=("$m")
+                fi
+            else
+                echo "-- missing dependency $m: could not be built from source; leaving it for install --build"
+                keep_failed_work
+                still_missing+=("$m")
+            fi
+        done
+        missing=("${still_missing[@]}")
     fi
 
     ok=0

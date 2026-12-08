@@ -28,16 +28,18 @@ mk() { # name version rel
 mk libz 1.3 1; mk libpng 1.6 2; mk app 2.0 ""; mk bad 1.0 1; mk needs-bad 1.0 1; mk solo 3.1 1
 mk service 1.0 1; mk provider 1.0 1; mk consumer 1.0 1
 mk base 1.0 2; mk svc 1.0 1; mk ui 1.0 1
+mk hyph 1.0-rc1 2; mk tophyph 1.0 1
 mkdir -p "$WORK/repo/profiles"
 
 # topological order and dependencies of the fake tree
-printf '%s\n' libz libpng app bad needs-bad solo service provider consumer base svc ui > "$WORK/order"
+printf '%s\n' libz libpng app bad needs-bad solo service provider consumer base svc ui hyph tophyph > "$WORK/order"
 cat > "$WORK/deps" <<'D'
 libpng: libz
-app: libpng libz
+app: libz libpng
 needs-bad: bad
 consumer: service provider
 ui: svc
+tophyph: hyph
 D
 
 # ---- stub nawa ---------------------------------------------------------------
@@ -145,12 +147,17 @@ run "bad solo" KEEP_GOING=0; rc=$?
 check "exit 1 and solo NOT built" "[[ $rc -eq 1 && ! -f $WORK/out/solo-3.1-1.nawa.tar.zst ]]"
 
 # 6 ---------------------------------------------------------------------------
-echo "== TEST: package with unbuilt dependencies uses 'install' (builds them too)"
+echo "== TEST: a package with unbuilt dependencies builds them one by one, not the whole closure"
 reset
 run "app"; rc=$?
-check "install-build app" "grep -qx 'install-build app' $WORK/calls"
+check "exit 0" "[[ $rc -eq 0 ]]"
+check "no install --build: the missing dependencies are compiled individually" "! grep -q '^install-build' $WORK/calls"
+check "dependencies built in order, then the target" \
+    "[[ \$(grep -n '^build' $WORK/calls | cut -d' ' -f2 | tr '\n' ' ') == 'libz libpng app ' ]]"
 check "dependency archives were produced too" \
     "[[ -f $WORK/out/libz-1.3-1.nawa.tar.zst && -f $WORK/out/libpng-1.6-2.nawa.tar.zst ]]"
+check "the missing dependencies were logged loudly" \
+    "grep -q 'NO archive in .*libz-1.3-1' $WORK/log && grep -q 'NO archive in .*libpng-1.6-2' $WORK/log"
 
 # 6b --------------------------------------------------------------------------
 echo "== TEST: newly built packages are not imported before their runtime closure"
@@ -162,9 +169,11 @@ check "provider archive remains in OUT after its build" "[[ -f $WORK/out/provide
 check "runtime service is imported before provider" "[[ $(grep -n 'install-archive service-' $WORK/calls | cut -d: -f1) -lt $(grep -n 'install-archive provider-' $WORK/calls | cut -d: -f1) ]]"
 check "provider is imported before consumer build" "[[ $(grep -n 'install-archive provider-' $WORK/calls | cut -d: -f1) -lt $(grep -n 'build consumer' $WORK/calls | cut -d: -f1) ]]"
 check "new package was not self-imported immediately after its build" "[[ $(grep -n 'build provider' $WORK/calls | cut -d: -f1) -lt $(grep -n 'install-archive provider-' $WORK/calls | cut -d: -f1) ]]"
-reset; touch "$WORK/trusted"
+reset; touch "$WORK/trusted"; echo libz > "$WORK/fail"
 run "app"; rc=$?
-check "install --build fallback still works" "[[ $rc -eq 0 ]] && grep -qx 'install-build app' $WORK/calls"
+check "install --build fallback still works when a missing dependency cannot be built" "[[ $rc -eq 0 ]] && grep -qx 'install-build app' $WORK/calls"
+check "the unbuildable dependency was logged" "grep -q 'could not be built from source' $WORK/log"
+check "the failed dependency's work tree stays" "[[ -f $WORK/libz-1.3-1/compile.log ]]"
 
 # 6c --------------------------------------------------------------------------
 echo "== TEST: a stale runtime requirement is fixed from the published archive, not by compiling"
@@ -220,6 +229,28 @@ reset
 run "libz solo" KEEP_WORK=1; rc=$?
 check "exit 0 and both trees are still there" \
     "[[ $rc -eq 0 && -d $WORK/libz-1.3-1/src && -d $WORK/solo-3.1-1/src ]]"
+
+# 11 --------------------------------------------------------------------------
+echo "== TEST: one missing dependency among published archives is built alone (run 48018739805)"
+reset
+touch "$WORK/out/libz-1.3-1.nawa.tar.zst"
+run "app"; rc=$?
+check "exit 0" "[[ $rc -eq 0 ]]"
+check "only libpng is compiled besides app" \
+    "[[ \$(grep -c '^build' $WORK/calls) -eq 2 ]] && grep -qx 'build libpng' $WORK/calls && grep -qx 'build app' $WORK/calls"
+check "libz came from its archive" "grep -qx 'install-archive libz-1.3-1.nawa.tar.zst' $WORK/calls"
+check "no install --build" "! grep -q '^install-build' $WORK/calls"
+check "the missing member was logged as built and installed" \
+    "grep -q 'missing dependency libpng-1.6-2: built and installed' $WORK/log"
+
+# 12 --------------------------------------------------------------------------
+echo "== TEST: a missing id whose version contains a hyphen still maps to its recipe"
+reset
+run "tophyph"; rc=$?
+check "exit 0" "[[ $rc -eq 0 ]]"
+check "hyph was built by name, not by a mangled id" "grep -qx 'build hyph' $WORK/calls"
+check "its archive is named with the full hyphenated version" "[[ -f $WORK/out/hyph-1.0-rc1-2.nawa.tar.zst ]]"
+check "no install --build" "! grep -q '^install-build' $WORK/calls"
 
 echo
 echo "build-packages-inner tests: $PASS passed, $FAIL failed"
