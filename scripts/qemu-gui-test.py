@@ -962,7 +962,12 @@ def network_check(vm: VM, flavor: str = "iso-xfce") -> tuple[bool, str]:
 
 
 def theme_check(vm: VM, schema: str = "org.gnome.desktop.interface",
-               icon: str = "Papirus-Dark") -> tuple[bool, str]:
+               icon: str = "Faseela") -> tuple[bool, str]:
+    # Default icon theme is Faseela, not Papirus-Dark: faseela-repo PR
+    # #320 switched the GTK flavors to icon-theme=Faseela (the proof ISO
+    # gui-test 48110294703 read icon-theme='Faseela' while this check
+    # still expected Papirus-Dark — stale expectation, 14/15). Cosmic
+    # passes icon="Cosmic" explicitly and is unaffected.
     rc, out = vm.run(
         GUEST_ENV + f"gsettings get {schema} gtk-theme; "
         f"gsettings get {schema} icon-theme", timeout=60)
@@ -1474,7 +1479,7 @@ def test_x11(vm: VM, flavor: str) -> None:
     schema = "org.mate.interface" if flavor == "iso-mate" \
         else "org.gnome.desktop.interface"
     ok, d = theme_check(vm, schema=schema)
-    vm.check("theme Faseela-Dark / Papirus-Dark", ok, d)
+    vm.check("theme Faseela-Dark / Faseela", ok, d)
     ok, d = failed_units(vm)
     vm.check("systemd: 0 failed units", ok, d)
     ok, d = network_check(vm, flavor)
@@ -1716,7 +1721,7 @@ def test_sway(vm: VM) -> None:
     ok, d = audio_check(vm)
     vm.check("audio stack answers post-sway (pactl/wpctl)", ok, d)
     ok, d = theme_check(vm)
-    vm.check("theme Faseela-Dark / Papirus-Dark (post-sway)", ok, d)
+    vm.check("theme Faseela-Dark / Faseela (post-sway)", ok, d)
     ok, d = failed_units(vm)
     vm.check("systemd: 0 failed units", ok, d)
     ok, d = network_check(vm, "iso-sway")
