@@ -148,6 +148,17 @@ class FakeVM:
         self.checks.append({"name": name, "ok": bool(ok), "detail": detail})
 
 
+class BlackThenPaintedVM(FakeVM):
+    """FakeVM whose first idle-poll frame is solid black (the
+    screensaver activated) and every later frame is painted."""
+
+    def shot(self, name):
+        self.shots.append(name)
+        if name == "idle-poll":
+            return {"distinct": 1, "black_pct": 100.0}
+        return {"distinct": 5, "black_pct": 10}
+
+
 class SelfMatchProofTests(unittest.TestCase):
     def test_bracket_first_char(self):
         self.assertEqual(driver._self_match_proof("cinnamon-session-binary"),
@@ -671,8 +682,9 @@ class FirefoxCheckTests(unittest.TestCase):
     def test_screensaver_helpers_are_flavor_scoped(self):
         # Direct unit tests of the helpers: MATE gets both keys +
         # the deactivate command; Cinnamon gets its own schema;
-        # XFCE gets nothing (its saver is off by default per PR #307
-        # and its idle test exercises it).
+        # XFCE gets the xfconf pair on its channel (PR #344 ships
+        # the saver on by default, so the driver must control it
+        # the same way) + its own deactivate command.
         vm = FakeVM()
         driver._set_screensaver(vm, "iso-cinnamon", False)
         self.assertEqual(len(vm.commands), 1)
@@ -683,8 +695,15 @@ class FirefoxCheckTests(unittest.TestCase):
         self.assertIn("cinnamon-screensaver-command -d", vm.commands[1])
         vm2 = FakeVM()
         driver._set_screensaver(vm2, "iso-xfce", False)
+        self.assertEqual(len(vm2.commands), 1)
+        self.assertIn("xfconf-query -c xfce4-screensaver "
+                      "-p /saver/enabled -s false", vm2.commands[0])
+        self.assertIn("-p /lock/enabled -s false", vm2.commands[0])
+        driver._set_screensaver(vm2, "iso-xfce", True)
+        self.assertIn("-p /saver/enabled -s true", vm2.commands[1])
+        self.assertIn("-p /lock/enabled -s true", vm2.commands[1])
         driver._deactivate_screensaver(vm2, "iso-xfce")
-        self.assertEqual(vm2.commands, [])
+        self.assertIn("xfce4-screensaver-command -d", vm2.commands[2])
 
     def test_frozen_window(self):
         vm = FakeVM()
@@ -710,15 +729,53 @@ class FirefoxCheckTests(unittest.TestCase):
                              for c in vm.checks))
         self.assertTrue((vm.out / "firefox-diagnostics.txt").exists())
 
-    def test_xfce_screensaver_left_alone(self):
-        # XFCE's idle test exercises the saver; the Firefox check must
-        # not touch it there.
+    def test_xfce_screensaver_controlled_via_xfconf(self):
+        # PR #344 ships the XFCE saver on by default, so the Firefox
+        # check controls it via xfconf (disable around the check,
+        # deactivate any grab, restore after) — it must NOT touch
+        # gsettings keys, which XFCE does not use.
         vm = FakeVM()
         vm.probe_outputs = [self.PROBE_FIREFOX]
         vm.hash_outputs = [self.HASH_CHANGED]
         driver.firefox_x11_check(vm, "iso-xfce", wait=1, poll_interval=0.01)
+        xfconf = [c for c in vm.commands if "xfconf-query" in c]
+        self.assertEqual(len(xfconf), 2)
+        self.assertIn("-p /saver/enabled -s false", xfconf[0])
+        self.assertIn("-p /lock/enabled -s false", xfconf[0])
+        self.assertIn("-p /saver/enabled -s true", xfconf[1])
+        self.assertIn("-p /lock/enabled -s true", xfconf[1])
+        deact = [c for c in vm.commands
+                 if "xfce4-screensaver-command -d" in c]
+        self.assertEqual(len(deact), 1)
         self.assertFalse(any("idle-activation-enabled" in c
                              for c in vm.commands))
+
+
+class XfceExtrasTests(unittest.TestCase):
+    """PR #344 ships the XFCE saver on by default, so the idle test
+    must FAIL when no blank appears within 7 min idle (it used to
+    pass: the saver shipped disabled per PR #307, so there was no
+    blank to recover). A blank that recovers on keypress still
+    passes."""
+
+    def _check(self, name, vm):
+        return next(c for c in vm.checks if c["name"] == name)
+
+    def test_no_blank_is_now_a_failure(self):
+        vm = FakeVM()
+        with mock.patch.object(driver, "IDLE_WAIT", 0):
+            driver.test_xfce_extras(vm)
+        blank = self._check("screensaver blank recovers on keypress", vm)
+        self.assertFalse(blank["ok"])
+        self.assertIn("did not activate", blank["detail"])
+
+    def test_blank_recovers_on_keypress(self):
+        vm = BlackThenPaintedVM()
+        with mock.patch.object(driver, "IDLE_WAIT", 600):
+            driver.test_xfce_extras(vm)
+        blank = self._check("screensaver blank recovers on keypress", vm)
+        self.assertTrue(blank["ok"])
+        self.assertEqual(vm.keys, ["spc"])
 
 
 class XprobeRecursiveWalkTests(unittest.TestCase):
