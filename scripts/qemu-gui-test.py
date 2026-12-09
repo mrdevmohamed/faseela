@@ -1111,9 +1111,14 @@ def launch_x11_app(vm: VM, cmd: str, proc: str, label: str,
 
 
 def launch_wayland_app(vm: VM, cmd: str, proc: str, label: str,
-                       wait: int = APP_WAIT) -> tuple[bool, str]:
+                       wait: int = APP_WAIT,
+                       display: str = "wayland-1") -> tuple[bool, str]:
+    # `display` defaults to wayland-1 (cosmic-comp's socket). GNOME's
+    # mutter takes the first free display name, normally wayland-0 —
+    # callers that know the session's display (see
+    # gnome_wayland_display) pass it explicitly.
     env = ("export XDG_RUNTIME_DIR=/run/user/1000 "
-           "WAYLAND_DISPLAY=wayland-1 "
+           f"WAYLAND_DISPLAY={display} "
            "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus; ")
     return _launch_app(vm, env, cmd, proc, label, wait)
 
@@ -1652,6 +1657,232 @@ def test_mate_extras(vm: VM, env: str | None = None) -> None:
              "'Faseela-Dark'" in out, out.strip())
 
 
+def _set_gnome_idle_delay(vm: VM, delay: int) -> None:
+    """Set org.gnome.desktop.session idle-delay for the live session.
+
+    Best effort and never fatal, like _set_screensaver. This is the
+    GNOME equivalent of disabling the screensaver for the session: the
+    X11 pair (org.gnome.desktop.screensaver idle-activation-enabled +
+    lock-enabled) cannot gate GNOME, because idle-activation-enabled is
+    DEPRECATED and IGNORED in current gsettings-desktop-schemas — its
+    own description says to set org.gnome.desktop.session idle-delay
+    to 0 instead. `delay` is seconds; 0 means the session is never
+    considered idle, 300 is the schema default."""
+    vm.run(GUEST_ENV + "command -v gsettings >/dev/null 2>&1 && "
+           f"gsettings set org.gnome.desktop.session idle-delay {delay} "
+           "|| true", timeout=60)
+
+
+def gnome_wayland_display(vm: VM) -> str:
+    """WAYLAND_DISPLAY of the live GNOME session, read from
+    gnome-shell's environ. Mutter takes the first free display name —
+    normally wayland-0 — so read it instead of assuming it (Cosmic's
+    wayland-1 default would be wrong here). Falls back to wayland-0,
+    mutter's default, when the read fails."""
+    rc, out = vm.run(
+        "S=$(pgrep -u live -x gnome-shell | head -n1); "
+        "tr '\\0' '\\n' < /proc/$S/environ 2>/dev/null | "
+        "grep ^WAYLAND_DISPLAY= | cut -d= -f2", timeout=60)
+    name = out.strip().splitlines()[-1] if out.strip() else ""
+    return name or "wayland-0"
+
+
+def dump_gnome_login_diagnostics(vm: VM) -> None:
+    """Why did the GDM greeter login not start a session? The GDM
+    analogue of dump_login_diagnostics: logind sessions, GDM +
+    shell processes, the gdm unit journal, PAM/auth lines."""
+    probes = [
+        ("sessions", "loginctl list-sessions --no-legend 2>&1"),
+        ("processes",
+         "ps -eo pid,etimes,user,args | grep -E "
+         "'gdm|gnome-shell|gnome-session|mutter|greeter' "
+         "| grep -v grep | cut -c1-160"),
+        ("gdm.service", "journalctl -u gdm -b --no-pager 2>&1 | tail -25"),
+        ("pam/audit", "journalctl -b --no-pager -g 'gdm.*(auth|session)|pam_' "
+                      "2>&1 | tail -20"),
+        ("live ~/.xsession-errors", "tail -n 30 /home/live/.xsession-errors 2>&1"),
+    ]
+    dump_probes(vm, probes, "login-diagnostics.txt")
+
+
+def greeter_login_gnome(vm: VM) -> bool:
+    """Wait for the GDM greeter to paint, then log in with Enter
+    presses (passwordless live user). Returns False if the greeter
+    never painted or the session never started.
+
+    GDM is gnome-shell in greeter mode on Wayland (GDM 46+ defaults to
+    Wayland): there is no separate greeter binary and no LightDM. The
+    greeter runs as user `gdm`, so — as with LightDM — the live session
+    is told apart from the greeter's by loginctl (user `live` on
+    seat0), with the same pgrep fallback over the session binaries.
+    Two Enters: the first picks the user / focuses the password entry,
+    the second submits the empty password (pam_unix nullok, as on the
+    other flavors); a stray extra Enter on the desktop is harmless,
+    and the poll — not the key count — decides the verdict."""
+    rc, out = vm.run("systemctl is-active gdm", timeout=60)
+    # Exact match: "inactive" contains "active" as a substring, so a
+    # loose `in` check would mistake a dead gdm for a live one.
+    if out.strip() != "active":
+        vm.check("greeter: gdm active", False, out.strip())
+        return False
+    ok, stats, name = vm.wait_shot(is_painted, GREETER_WAIT, 30, "greeter")
+    vm.check("greeter paints", ok,
+             f"frame {name}: distinct={stats.get('distinct')} "
+             f"dominant={stats.get('dominant_pct')}% "
+             f"black={stats.get('black_pct')}%")
+    if not ok:
+        return False
+    vm.shot("greeter")
+    vm.sendkey("ret", 500)
+    time.sleep(10)
+    vm.sendkey("ret", 500)
+    deadline = time.monotonic() + 180
+    started = False
+    # Fallback when logind has no session yet: a `pgrep -f` over the
+    # session binaries, bracketed so the probe cannot match its own
+    # command line (see _self_match_proof). SESSION_BINARIES already
+    # carries "gnome-session", which matches gnome-session-binary's
+    # command line.
+    fallback = ("pgrep -u live -f '"
+                + "|".join(_self_match_proof(p) for p in SESSION_BINARIES)
+                + "' >/dev/null && echo yes || echo no")
+    while time.monotonic() < deadline:
+        rc, out = vm.run(
+            "{ " + LOGINCTL_LIVE_SEAT0 + "; } || " + fallback,
+            timeout=30)
+        if "yes" in out:
+            started = True
+            break
+        time.sleep(10)
+    vm.check("greeter login starts a session", started,
+             "live session on seat0" if started else "no session after Enter")
+    if not started:
+        vm.shot("greeter-after-enter")
+        dump_gnome_login_diagnostics(vm)
+    return started
+
+
+def test_gnome_extras(vm: VM) -> None:
+    # The session must be Wayland: GNOME on Xorg would mean the
+    # wayland-sessions entry never ran. Mutter is a library inside
+    # gnome-shell, not a separate process — like muffin in cinnamon —
+    # so there is no compositor proc to gate on instead.
+    rc, out = vm.run(
+        "loginctl show-session $(cat /tmp/session.id) -p Type", timeout=60)
+    vm.check("session type is wayland",
+             "Type=wayland" in out, out.strip())
+    # v1 ships no shell extensions: a non-empty list means something
+    # pulled one in (or the session defaulted one on).
+    rc, out = vm.run(
+        GUEST_ENV + "gsettings get org.gnome.shell enabled-extensions",
+        timeout=60)
+    vm.check("no shell extensions enabled by default",
+             "@as []" in out, out.strip())
+
+
+def test_gnome(vm: VM) -> None:
+    """iso-gnome: GDM greeter + GNOME Shell on Wayland. Modelled on
+    test_cosmic (Wayland, greeter + session-proc + app + lock flow),
+    not test_x11 (LightDM + X11-only procs/screensaver control).
+
+    Session processes (upstream names, not guesses): gnome-shell is
+    the compositor + shell (mutter is a library inside it, like muffin
+    in cinnamon — no separate mutter process); gnome-session-binary is
+    the session leader (20 chars, so the `~` full-cmdline probe, as
+    for cinnamon-session-binary); gnome-settings-daemon runs one
+    libexec binary per plugin (gsd-power, gsd-media-keys, ...) each as
+    its own systemd user service, and which plugins exist depends on
+    the build (v1 disables the color plugin), so the check gates on
+    any gsd-* child rather than one plugin name.
+
+    Idle/lock: GNOME has no separate screensaver — the lock is the
+    shell's screen shield — so iso-gnome has NO _SCREENSAVER entry:
+    the X11 gsettings pair cannot gate it, because
+    org.gnome.desktop.screensaver idle-activation-enabled is DEPRECATED
+    and IGNORED in current gsettings-desktop-schemas ("Set
+    org.gnome.desktop.session idle-delay to 0 if you do not want to
+    activate the screensaver"). The live knob is idle-delay; the driver
+    sets it to 0 (never idle) for the session and restores the schema
+    default 300 s afterwards. The lock itself is exercised explicitly
+    (loginctl lock-session + Enter), exactly as in test_cosmic."""
+    if not greeter_login_gnome(vm):
+        return  # further checks are meaningless without a session
+    _set_gnome_idle_delay(vm, 0)
+    desktop_paints(vm)
+    ok, d = session_procs_alive(
+        vm, ["gnome-shell", "~gnome-session-binary", "~gsd-"])
+    vm.check("session processes alive", ok, d)
+    ok, d = audio_check(vm)
+    vm.check("audio stack answers (pactl/wpctl)", ok, d)
+    ok, d = theme_check(vm)
+    vm.check("theme Faseela-Dark / Faseela", ok, d)
+    ok, d = failed_units(vm)
+    vm.check("systemd: 0 failed units", ok, d)
+    ok, d = network_check(vm, "iso-gnome")
+    vm.check("NetworkManager active + enabled, networkd inactive", ok, d)
+    display = gnome_wayland_display(vm)
+    # Apps launch into the Wayland session from the serial console.
+    # nautilus is the v1 file manager, kgx (GNOME Console) the v1
+    # terminal (survey: Wave 2 apps).
+    ok, d = launch_wayland_app(vm, "nautilus", "nautilus", "app-nautilus",
+                               display=display)
+    vm.check("nautilus opens", ok, d)
+    ok, d = launch_wayland_app(vm, "kgx", "kgx", "app-kgx", display=display)
+    vm.check("kgx opens", ok, d)
+    rc, out = vm.run("command -v firefox || echo none", timeout=60)
+    vm.check("firefox installed", "none" not in out, out.strip())
+    if "firefox" in out:
+        # No xprobe on Wayland (X11-only): judge by the process, as
+        # Cosmic judges its apps by launch_wayland_app. The main
+        # process comm is `firefox-bin`, not `firefox` (see
+        # _firefox_diagnostics). MOZ_ENABLE_WAYLAND=1, as in test_sway.
+        ok, d = launch_wayland_app(
+            vm, "MOZ_ENABLE_WAYLAND=1 firefox about:blank", "firefox-bin",
+            "app-firefox", display=display)
+        vm.check("firefox opens (firefox-bin alive)", ok, d)
+
+    # Lock: gnome-shell's shield authenticates against the
+    # `gdm-password` PAM service for both login and unlock
+    # (gnome-shell source: _PASSWORD_SERVICE_NAME = 'gdm-password';
+    # there is no separate gnome-screensaver service), so — as Cosmic
+    # checks /etc/pam.d/other — GNOME checks gdm-password exists and
+    # carries nullok for the passwordless live user (the gdm recipe
+    # ships self-contained PAM files; cf. cinnamon #341).
+    rc, out = vm.run(
+        "test -f /etc/pam.d/gdm-password && "
+        "grep -q nullok /etc/pam.d/gdm-password && echo yes || echo no",
+        timeout=60)
+    vm.check("PAM gdm-password service exists (nullok)",
+             "yes" in out,
+             "gdm-password present with nullok" if "yes" in out
+             else "gdm-password missing or without nullok")
+    # Lock the session, then unlock with Enter on the empty password.
+    # Two Enters again: the first lifts the shield curtain to the
+    # password prompt, the second submits the empty password.
+    rc, out = vm.run(
+        "S=$(loginctl --no-legend list-sessions | awk '$3==\"live\"{print $1}' "
+        "| head -n1); echo $S > /tmp/session.id; loginctl lock-session $S; "
+        "echo locked", timeout=60)
+    time.sleep(20)
+    stats = vm.shot("lock-screen")
+    vm.check("lock screen paints", is_painted(stats) or not is_solid_black(stats),
+             f"black={stats.get('black_pct')}%")
+    vm.sendkey("ret", 800)
+    time.sleep(10)
+    vm.sendkey("ret", 800)
+    time.sleep(20)
+    rc, out = vm.run(
+        "loginctl show-session $(cat /tmp/session.id) -p LockedHint",
+        timeout=60)
+    unlocked = "LockedHint=no" in out
+    stats = vm.shot("after-unlock")
+    vm.check("lock screen unlocks with empty password",
+             unlocked and not is_solid_black(stats),
+             f"{out.strip()} black={stats.get('black_pct')}%")
+    test_gnome_extras(vm)
+    _set_gnome_idle_delay(vm, 300)
+
+
 def test_cosmic(vm: VM) -> None:
     # greetd + cosmic-greeter; the live session auto-starts. Round 12 never
     # captured a painted greeter/desktop, so paint is gated on frames.
@@ -1867,6 +2098,7 @@ FLAVORS = {
     "iso-mate": ("mate", None),
     "iso-cinnamon": ("cinnamon", None),
     "iso-cosmic": ("cosmic", test_cosmic),
+    "iso-gnome": ("gnome", test_gnome),
     "iso-nogui": ("nogui", test_nogui),
 }
 
