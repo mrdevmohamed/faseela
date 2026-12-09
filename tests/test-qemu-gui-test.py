@@ -459,6 +459,7 @@ class GnomeTests(unittest.TestCase):
         self.assertIn("MOZ_ENABLE_WAYLAND=1 firefox about:blank", joined)
         self.assertIn("firefox-bin", joined)
         self.assertIn("gdm-password", joined)
+        self.assertIn("pgrep -x gnome-session", joined)
         self.assertIn("lock-session", joined)
         # GNOME is Wayland + GDM: nothing X11/LightDM-shaped may run.
         self.assertNotIn("lightdm", joined)
