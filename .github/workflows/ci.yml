@@ -91,6 +91,8 @@ jobs:
         run: bash tests/test-build-packages-inner.sh
       - name: rootfs artifact + self-hosting seed tests
         run: bash tests/test-rootfs.sh
+      - name: stage1 essential-dirs tests (dangling-symlink seed dirs)
+        run: bash tests/test-stage1-inner.sh
       - name: final-root helper tests
         run: bash tests/test-final-root.sh
       - name: sync-repo.sh tests (ships dist/nawa.pub into the chroot)
