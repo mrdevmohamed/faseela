@@ -1741,8 +1741,8 @@ def greeter_login_gnome(vm: VM) -> bool:
     # Fallback when logind has no session yet: a `pgrep -f` over the
     # session binaries, bracketed so the probe cannot match its own
     # command line (see _self_match_proof). SESSION_BINARIES already
-    # carries "gnome-session", which matches gnome-session-binary's
-    # command line.
+    # carries "gnome-session", the session leader's name since
+    # gnome-session 51 (renamed from gnome-session-binary).
     fallback = ("pgrep -u live -f '"
                 + "|".join(_self_match_proof(p) for p in SESSION_BINARIES)
                 + "' >/dev/null && echo yes || echo no")
@@ -1787,9 +1787,10 @@ def test_gnome(vm: VM) -> None:
 
     Session processes (upstream names, not guesses): gnome-shell is
     the compositor + shell (mutter is a library inside it, like muffin
-    in cinnamon — no separate mutter process); gnome-session-binary is
-    the session leader (20 chars, so the `~` full-cmdline probe, as
-    for cinnamon-session-binary); gnome-settings-daemon runs one
+    in cinnamon — no separate mutter process); gnome-session is the
+    session leader (renamed from gnome-session-binary in gnome-session
+    51; 13 chars, so plain `pgrep -x` matches it);
+    gnome-settings-daemon runs one
     libexec binary per plugin (gsd-power, gsd-media-keys, ...) each as
     its own systemd user service, and which plugins exist depends on
     the build (v1 disables the color plugin), so the check gates on
@@ -1810,7 +1811,7 @@ def test_gnome(vm: VM) -> None:
     _set_gnome_idle_delay(vm, 0)
     desktop_paints(vm)
     ok, d = session_procs_alive(
-        vm, ["gnome-shell", "~gnome-session-binary", "~gsd-"])
+        vm, ["gnome-shell", "gnome-session", "~gsd-"])
     vm.check("session processes alive", ok, d)
     ok, d = audio_check(vm)
     vm.check("audio stack answers (pactl/wpctl)", ok, d)
