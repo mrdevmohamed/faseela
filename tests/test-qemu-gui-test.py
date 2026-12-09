@@ -270,6 +270,204 @@ class LoginctlTests(unittest.TestCase):
         self.assertTrue(driver.greeter_login_x11(vm))
 
 
+class GnomeFakeVM(FakeVM):
+    """FakeVM that answers GNOME guest probes by command content
+    (same style as FakeVM's lightdm/xprobe special cases)."""
+
+    def run(self, cmd, timeout=60):
+        self.commands.append(cmd)
+        if "systemctl is-active gdm" in cmd:
+            return 0, "active"
+        if "WAYLAND_DISPLAY" in cmd:
+            return 0, "wayland-0\n"
+        if "LockedHint" in cmd:
+            return 0, "LockedHint=no"
+        if "-p Type" in cmd:
+            return 0, "Type=wayland"
+        if "lock-session" in cmd:
+            return 0, "locked"
+        if "gdm-password" in cmd:
+            return 0, "yes"
+        if "command -v firefox" in cmd:
+            return 0, "/usr/bin/firefox"
+        if "NetworkManager" in cmd:
+            return 0, "NM=active EN=enabled ND=inactive NDE=disabled"
+        if "systemctl --failed" in cmd:
+            return 0, ""
+        if "gtk-theme" in cmd:
+            return 0, "'Faseela-Dark'\n'Faseela'\n"
+        if "enabled-extensions" in cmd:
+            return 0, "@as []\n"
+        if "pactl info" in cmd:
+            return 0, "AUDIO-OK"
+        if "pgrep" in cmd:
+            return 0, "yes"
+        return 0, ""
+
+
+class GnomeTests(unittest.TestCase):
+    """iso-gnome driver support, modelled on test_cosmic (Wayland),
+    not test_x11. No QEMU, no network: sleeps are stubbed out, so
+    the full-flow test exercises wiring, not wall-clock waits."""
+
+    def _check(self, name, vm):
+        return next(c for c in vm.checks if c["name"] == name)
+
+    def test_flavors_entry(self):
+        self.assertEqual(driver.FLAVORS["iso-gnome"],
+                         ("gnome", driver.test_gnome))
+        self.assertIn("iso-gnome", sorted(driver.FLAVORS))
+        # Modelled on test_cosmic, not aliased to it (and not X11).
+        self.assertIsNot(driver.test_gnome, driver.test_cosmic)
+        self.assertIsNot(driver.test_gnome, driver.test_x11)
+
+    def test_no_screensaver_entry(self):
+        # GNOME's lock is the shell shield, not a separate saver, and
+        # the X11 gsettings pair cannot gate it (idle-activation-
+        # enabled is deprecated/ignored upstream) — so iso-gnome must
+        # NOT be in _SCREENSAVER and the helpers must be no-ops for it.
+        self.assertNotIn("iso-gnome", driver._SCREENSAVER)
+        vm = FakeVM()
+        driver._set_screensaver(vm, "iso-gnome", False)
+        driver._deactivate_screensaver(vm, "iso-gnome")
+        self.assertEqual(vm.commands, [])
+
+    def test_idle_delay_helper(self):
+        vm = FakeVM()
+        driver._set_gnome_idle_delay(vm, 0)
+        self.assertEqual(len(vm.commands), 1)
+        self.assertIn("gsettings set org.gnome.desktop.session "
+                      "idle-delay 0", vm.commands[0])
+        driver._set_gnome_idle_delay(vm, 300)
+        self.assertIn("idle-delay 300", vm.commands[1])
+
+    def test_wayland_display_read_from_shell_environ(self):
+        # Fixture is the guest command's output AFTER its
+        # `grep ^WAYLAND_DISPLAY= | cut -d= -f2` (bare display name).
+        vm = FakeVM(run_script=["wayland-0\n"])
+        self.assertEqual(driver.gnome_wayland_display(vm), "wayland-0")
+        self.assertIn("gnome-shell", vm.commands[0])
+        self.assertIn("environ", vm.commands[0])
+        # Whatever the session reports is used, not a hardcoded name.
+        vm = FakeVM(run_script=["wayland-1\n"])
+        self.assertEqual(driver.gnome_wayland_display(vm), "wayland-1")
+        # Unreadable -> mutter's default.
+        vm = FakeVM(run_script=[""])
+        self.assertEqual(driver.gnome_wayland_display(vm), "wayland-0")
+
+    def test_launch_wayland_app_display_param(self):
+        # Default stays wayland-1 (Cosmic unchanged); GNOME passes
+        # the display gnome_wayland_display read.
+        with mock.patch.object(driver.time, "sleep", lambda _s: None):
+            vm = FakeVM()
+            driver.launch_wayland_app(vm, "cosmic-files", "cosmic-files",
+                                      "app-cosmic-files", wait=0.01)
+            self.assertIn("WAYLAND_DISPLAY=wayland-1", vm.commands[0])
+            vm = FakeVM()
+            driver.launch_wayland_app(vm, "nautilus", "nautilus",
+                                      "app-nautilus", wait=0.01,
+                                      display="wayland-0")
+            self.assertIn("WAYLAND_DISPLAY=wayland-0", vm.commands[0])
+            self.assertNotIn("WAYLAND_DISPLAY=wayland-1", vm.commands[0])
+
+    def test_greeter_login_gnome_happy_path(self):
+        with mock.patch.object(driver.time, "sleep", lambda _s: None):
+            vm = FakeVM(run_script=["active", "yes"])
+            self.assertTrue(driver.greeter_login_gnome(vm))
+        self.assertIn("systemctl is-active gdm", vm.commands[0])
+        # Two Enters: pick the user, then submit the empty password.
+        self.assertEqual(vm.keys, ["ret", "ret"])
+        probe = next(c for c in vm.commands if "loginctl" in c)
+        self.assertIn("[g]nome-session", probe)
+        check = self._check("greeter login starts a session", vm)
+        self.assertTrue(check["ok"])
+        self.assertIn("live session on seat0", check["detail"])
+
+    def test_greeter_login_gnome_gdm_inactive(self):
+        vm = FakeVM(run_script=["inactive"])
+        self.assertFalse(driver.greeter_login_gnome(vm))
+        check = self._check("greeter: gdm active", vm)
+        self.assertFalse(check["ok"])
+        self.assertEqual(vm.keys, [])
+        self.assertFalse(any(c["name"] == "greeter login starts a session"
+                             for c in vm.checks))
+
+    def test_greeter_login_gnome_never_paints(self):
+        vm = GnomeFakeVM()
+        vm.wait_shot = lambda *a: (
+            False, {"distinct": 1, "dominant_pct": 100, "black_pct": 100},
+            "greeter")
+        self.assertFalse(driver.greeter_login_gnome(vm))
+        self.assertFalse(self._check("greeter paints", vm)["ok"])
+        self.assertEqual(vm.keys, [])
+
+    def test_gnome_extras(self):
+        vm = FakeVM(run_script=["Type=wayland\n", "@as []\n"])
+        driver.test_gnome_extras(vm)
+        self.assertTrue(self._check("session type is wayland", vm)["ok"])
+        self.assertTrue(
+            self._check("no shell extensions enabled by default",
+                        vm)["ok"])
+
+    def test_gnome_extras_x11_session_fails(self):
+        vm = FakeVM(run_script=["Type=x11\n", "@as []\n"])
+        driver.test_gnome_extras(vm)
+        self.assertFalse(self._check("session type is wayland", vm)["ok"])
+
+    def test_gnome_extras_extension_enabled_fails(self):
+        vm = FakeVM(run_script=["Type=wayland\n",
+                                "@as ['dash-to-dock@micxgx.gmail.com']\n"])
+        driver.test_gnome_extras(vm)
+        self.assertFalse(
+            self._check("no shell extensions enabled by default",
+                        vm)["ok"])
+
+    def test_full_gnome_flow(self):
+        with mock.patch.object(driver.time, "sleep", lambda _s: None):
+            vm = GnomeFakeVM()
+            driver.test_gnome(vm)
+        self.assertEqual(
+            [c["name"] for c in vm.checks],
+            ["greeter paints",
+             "greeter login starts a session",
+             "desktop paints",
+             "session processes alive",
+             "audio stack answers (pactl/wpctl)",
+             "theme Faseela-Dark / Faseela",
+             "systemd: 0 failed units",
+             "NetworkManager active + enabled, networkd inactive",
+             "nautilus opens",
+             "kgx opens",
+             "firefox installed",
+             "firefox opens (firefox-bin alive)",
+             "PAM gdm-password service exists (nullok)",
+             "lock screen paints",
+             "lock screen unlocks with empty password",
+             "session type is wayland",
+             "no shell extensions enabled by default"])
+        self.assertTrue(all(c["ok"] for c in vm.checks))
+        # Two Enters at the greeter, two at the lock screen.
+        self.assertEqual(vm.keys, ["ret", "ret", "ret", "ret"])
+        self.assertEqual(vm.shots, ["greeter", "app-nautilus", "app-kgx",
+                                    "app-firefox", "lock-screen",
+                                    "after-unlock"])
+        joined = "\n".join(vm.commands)
+        self.assertIn("systemctl is-active gdm", joined)
+        self.assertIn("idle-delay 0", joined)
+        self.assertIn("idle-delay 300", joined)
+        self.assertIn("WAYLAND_DISPLAY=wayland-0", joined)
+        self.assertIn("MOZ_ENABLE_WAYLAND=1 firefox about:blank", joined)
+        self.assertIn("firefox-bin", joined)
+        self.assertIn("gdm-password", joined)
+        self.assertIn("lock-session", joined)
+        # GNOME is Wayland + GDM: nothing X11/LightDM-shaped may run.
+        self.assertNotIn("lightdm", joined)
+        self.assertNotIn("xprobe", joined)
+        self.assertNotIn("wayland-1", joined)
+        self.assertNotIn("org.mate", joined)
+        self.assertNotIn("xfconf", joined)
+
+
 class DumpProbesTests(unittest.TestCase):
     def test_dump_probes_writes_file(self):
         with tempfile.TemporaryDirectory() as tmp:
