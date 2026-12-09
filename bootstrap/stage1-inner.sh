@@ -20,6 +20,16 @@ LFS="${LFS%/}"
 # ==========================================================================
 echo "== [1/3] essential dirs, merged-usr symlinks, minimal /etc"
 for d in boot dev etc home media mnt opt proc root run srv sys tmp var/log var/spool var/cache var/lib var/local var/lock var/mail var/opt var/run usr/bin usr/include usr/lib usr/sbin usr/share usr/src; do
+    # A rootfs seed may ship a dir as a symlink to a path that does not
+    # exist yet (release build-20261209-0426-r219: var/lock -> /run/lock,
+    # while /run is tmpfs-populated at boot so the target is absent from
+    # the packed rootfs). mkdir -p fails on a dangling symlink ("File
+    # exists"), so create the target first; the link then resolves. ('run'
+    # precedes every var/* entry in this list, so a ../run/... target's
+    # parent already exists when we get here.)
+    if [ -L "$LFS/$d" ] && [ ! -d "$LFS/$d" ]; then
+        mkdir -p "$(readlink -f "$LFS/$d")"
+    fi
     mkdir -p "$LFS/$d"
 done
 chmod 1777 "$LFS/tmp"
