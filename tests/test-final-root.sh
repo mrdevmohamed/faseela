@@ -107,6 +107,15 @@ check "finalize fixes the pkexec mode" "finalize_final_root && grep -qx \"$F /us
 rm -f "$F/usr/bin/pkexec"
 : > "$W/chroot-calls"
 check "finalize skips a missing pkexec" "finalize_final_root && ! grep -q 'bin/pkexec' $W/chroot-calls"
+# unix_chkpwd must be setuid root (4755) or no user-run PAM client can
+# authenticate — live-proven 2026-12-09: the MATE unlock dialog rejected
+# the empty password until the bit was restored in the live guest.
+mkdir -p "$F/usr/sbin"; : > "$F/usr/sbin/unix_chkpwd"
+: > "$W/chroot-calls"
+check "finalize fixes the unix_chkpwd mode" "finalize_final_root && grep -qx \"$F /usr/bin/chmod 4755 /usr/sbin/unix_chkpwd\" $W/chroot-calls"
+rm -f "$F/usr/sbin/unix_chkpwd"
+: > "$W/chroot-calls"
+check "finalize skips a missing unix_chkpwd" "finalize_final_root && ! grep -q unix_chkpwd $W/chroot-calls"
 # without the tools (or the dirs) finalize skips the rebuilds silently
 rm -rf "$F/usr/share/glib-2.0/schemas" "$F/usr/share/mime" "$F/usr/bin/glib-compile-schemas" "$F/usr/bin/update-mime-database"
 : > "$W/chroot-calls"
