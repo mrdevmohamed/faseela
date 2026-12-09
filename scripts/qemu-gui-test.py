@@ -1164,16 +1164,23 @@ def _install_xprobe(vm: VM) -> None:
         raise GuiTestError(f"xprobe install failed: {out[:200]}")
 
 
-# Screensaver control per X11 flavor: the gsettings schema that owns
-# the idle switch, and the command that deactivates an already-running
-# saver. xset is NOT in the guest image, so there is no xset s off /
-# -dpms to call. XFCE has no entry on purpose: its saver is off by
-# default in the image (PR #307) and its idle test exercises the saver,
-# so the driver must not touch it there.
+# Screensaver control per X11 flavor: how to flip the idle switch, and
+# the command that deactivates an already-running saver. xset is NOT in
+# the guest image, so there is no xset s off / -dpms to call. Each entry
+# is (setter, target, deactivate-command): "gsettings" flips the two
+# keys on the schema, "xfconf" flips /saver/enabled + /lock/enabled on
+# the xfconf channel. XFCE used to have no entry on purpose — its saver
+# shipped disabled (PR #307) and its idle test exercises the saver.
+# PR #344 flipped the shipped defaults to saver on + lock on, so XFCE
+# now needs the same disable-during-test treatment as MATE/Cinnamon;
+# the idle test re-enables it first (see test_x11 / test_xfce_extras).
 _SCREENSAVER = {
-    "iso-mate": ("org.mate.screensaver", "mate-screensaver-command -d"),
-    "iso-cinnamon": ("org.cinnamon.desktop.screensaver",
+    "iso-mate": ("gsettings", "org.mate.screensaver",
+                 "mate-screensaver-command -d"),
+    "iso-cinnamon": ("gsettings", "org.cinnamon.desktop.screensaver",
                      "cinnamon-screensaver-command -d"),
+    "iso-xfce": ("xfconf", "xfce4-screensaver",
+                 "xfce4-screensaver-command -d"),
 }
 
 
@@ -1186,7 +1193,9 @@ def _set_screensaver(vm: VM, flavor: str, enable: bool,
     keyboard grab, so no key event reaches any client — including
     Firefox (retest-13-firefox: XGrabKeyboard -> AlreadyGrabbed,
     org.mate.ScreenSaver GetActive -> true, zero events in 30 s with
-    focus confirmed; deactivating restored input instantly). The
+    focus confirmed; deactivating restored input instantly). For XFCE
+    the same pair is /saver/enabled + /lock/enabled on the
+    xfce4-screensaver xfconf channel. The
     disable must happen at SESSION start, not around the Firefox
     check: the session idles for minutes before the check (boot,
     login, desktop, file manager, terminal), and a saver that already
@@ -1197,11 +1206,23 @@ def _set_screensaver(vm: VM, flavor: str, enable: bool,
     entry = _SCREENSAVER.get(flavor)
     if not entry:
         return
-    schema, _cmd = entry
+    setter, target, _cmd = entry
     value = "true" if enable else "false"
+    if setter == "xfconf":
+        # xfce4-screensaver's defaults live in the xfconf channel of
+        # the same name (PR #344 ships /saver/enabled + /lock/enabled
+        # = true in /etc/xdg/xfce4/xfconf/xfce-perchannel-xml/
+        # xfce4-screensaver.xml). Flip both, mirroring the gsettings
+        # idle-activation-enabled + lock-enabled pair: /saver/enabled
+        # gates the idle listener, /lock/enabled the automatic lock.
+        vm.run((env or GUEST_ENV) + "command -v xfconf-query >/dev/null 2>&1 && "
+               f"(xfconf-query -c {target} -p /saver/enabled -s {value}; "
+               f"xfconf-query -c {target} -p /lock/enabled -s {value}) || true",
+               timeout=60)
+        return
     vm.run((env or GUEST_ENV) + "command -v gsettings >/dev/null 2>&1 && "
-           f"(gsettings set {schema} idle-activation-enabled {value}; "
-           f"gsettings set {schema} lock-enabled {value}) || true",
+           f"(gsettings set {target} idle-activation-enabled {value}; "
+           f"gsettings set {target} lock-enabled {value}) || true",
            timeout=60)
 
 
@@ -1213,7 +1234,7 @@ def _deactivate_screensaver(vm: VM, flavor: str) -> None:
     entry = _SCREENSAVER.get(flavor)
     if not entry:
         return
-    _schema, cmd = entry
+    _setter, _target, cmd = entry
     vm.run(GUEST_ENV + f"command -v {cmd.split()[0]} >/dev/null 2>&1 && "
            f"{cmd} || true", timeout=60)
 
@@ -1304,9 +1325,8 @@ def firefox_x11_check(vm: VM, flavor: str, wait: int = APP_WAIT,
         Enter (the modal's default Continue button) once the window
         maps, before Ctrl+T. Enter is harmless when no modal is up
         (about:blank has nothing focused).
-    The screensaver is restored afterwards. XFCE is skipped: its idle
-    test exercises the saver, and PR #307 already disables it by
-    default there."""
+    The screensaver is restored afterwards (the finally re-enables it,
+    which is also what the XFCE idle test needs — see test_x11)."""
     _set_screensaver(vm, flavor, False)
     try:
         _install_xprobe(vm)
@@ -1513,9 +1533,9 @@ def test_x11(vm: VM, flavor: str) -> None:
     # AlreadyGrabbed, zero events delivered), and the session idles
     # for minutes before the Firefox check runs. Disabling it only
     # around that check is too late — a saver that already activated
-    # is not cleared by flipping the idle key. XFCE is untouched
-    # (its saver is off by default per PR #307, and its idle test
-    # exercises it).
+    # is not cleared by flipping the idle key. XFCE included since
+    # PR #344 ships its saver on by default; its idle test
+    # re-enables it first (see below).
     _set_screensaver(vm, flavor, False)
     desktop_paints(vm)
     ok, d = session_procs_alive(vm, procs)
@@ -1548,6 +1568,12 @@ def test_x11(vm: VM, flavor: str) -> None:
     if flavor == "iso-cinnamon":
         test_cinnamon_extras(vm)
     elif flavor == "iso-xfce":
+        # The idle test needs the saver ON (PR #344 ships it on by
+        # default). The Firefox check's finally already re-enabled it
+        # when Firefox ran, but an image without Firefox would leave
+        # it disabled — re-enable explicitly; setting it twice is
+        # harmless.
+        _set_screensaver(vm, flavor, True)
         test_xfce_extras(vm)
     elif flavor == "iso-mate":
         test_mate_extras(vm)
@@ -1582,6 +1608,10 @@ def test_cinnamon_extras(vm: VM) -> None:
 def test_xfce_extras(vm: VM) -> None:
     # Round-12 NEW defect: after ~5 min idle the screensaver blanks into a
     # state no input can recover. Check the blank recovers with a keypress.
+    # The saver runs for this test: test_x11 re-enabled it before calling
+    # here, and PR #344 ships it on by default — so no blank within 7 min
+    # idle is now a REGRESSION (it used to pass: the saver shipped
+    # disabled per PR #307, so there was no blank to recover).
     log("xfce: waiting up to 7 min idle for the screensaver to activate")
     blanked = False
     start = time.monotonic()
@@ -1592,8 +1622,9 @@ def test_xfce_extras(vm: VM) -> None:
             break
         time.sleep(30)
     if not blanked:
-        vm.check("screensaver blank recovers on keypress", True,
-                 "screensaver did not activate within 7 min idle (no blank to recover)")
+        vm.check("screensaver blank recovers on keypress", False,
+                 "screensaver did not activate within 7 min idle "
+                 "(PR #344 ships saver on by default — no blank is a regression)")
         return
     vm.sendkey("spc", 500)
     time.sleep(30)
