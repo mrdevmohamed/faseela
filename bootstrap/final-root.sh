@@ -244,6 +244,20 @@ finalize_final_root() {
         chroot "$FINAL_ROOT" /usr/bin/chmod 4755 /usr/lib/polkit-1/polkit-agent-helper-1 \
             || echo "final-root: WARNING chmod polkit-agent-helper-1 failed" >&2
     fi
+    # unix_chkpwd (linux-pam) must be setuid root or no user-run PAM client
+    # can authenticate: mate-screensaver-dialog, cinnamon-screensaver,
+    # xfce4-screensaver and swaylock all run as the user, so pam_unix
+    # cannot read /etc/shadow directly and execs this helper instead.
+    # Same bug class as pkexec above: the bit is lost on the way into the
+    # final image (live-proven 2026-12-09: helper was 0755, so the MATE
+    # unlock dialog rejected the empty password with "authentication
+    # failure" even though /etc/pam.d/mate-screensaver carries nullok;
+    # chmod 4755 in the live guest made the same dialog unlock). Restore
+    # the setuid bit here, once, after every package is present.
+    if [ -e "$FINAL_ROOT/usr/sbin/unix_chkpwd" ]; then
+        chroot "$FINAL_ROOT" /usr/bin/chmod 4755 /usr/sbin/unix_chkpwd \
+            || echo "final-root: WARNING chmod unix_chkpwd failed" >&2
+    fi
     install_recipes_snapshot
     # the final root must stand on its own: nothing of the seed or of the build
     # may have leaked in
