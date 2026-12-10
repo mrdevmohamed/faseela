@@ -935,6 +935,7 @@ class KdeTests(unittest.TestCase):
              "konsole opens",
              "firefox installed",
              "firefox opens (firefox-bin alive)",
+             "no QML shell-load errors (panel/overview load)",
              "PAM sddm + kde services exist (nullok)",
              "lock screen paints",
              "lock screen unlocks with empty password",
@@ -964,6 +965,7 @@ class KdeTests(unittest.TestCase):
         self.assertIn("konsole", joined)
         self.assertIn("/etc/pam.d/sddm", joined)
         self.assertIn("/etc/pam.d/kde", joined)
+        self.assertIn("journalctl -b", joined)
         # The session-manager probe is pgrep -f on the Plasma
         # session binaries; the transient startplasma leader must
         # not be probed, and no other flavor's session binary may
@@ -1002,6 +1004,40 @@ class KdeTests(unittest.TestCase):
         check = self._check("lock screen unlocks with empty password", vm)
         self.assertTrue(check["ok"])
         self.assertIn("LockedHint=yes", check["detail"])
+
+
+class QmlShellErrorsTests(unittest.TestCase):
+    """Bug 12 (gui-test run 48636351052, iso-kde): the driver passed
+    16/16 with a dead panel — Panel.qml failed to load (missing
+    org.kde.kwindowsystem QML module) and the KWin overview failed
+    (missing org.kde.milou), but every check only tested that
+    processes exist. The journal is the reliable signal:
+    org.kde.PlasmaShell.evaluateScript does NOT exist in Plasma
+    6.8.4, so panels().length cannot be probed that way."""
+
+    def test_clean_journal_passes(self):
+        vm = FakeVM(run_script=[""])
+        ok, detail = driver.qml_shell_errors(vm)
+        self.assertTrue(ok, detail)
+        self.assertIn("journalctl -b", vm.commands[0])
+
+    def test_panel_qml_error_fails(self):
+        vm = FakeVM(run_script=[
+            "Dec 10 23:03:24 faseela plasmashell[465]: There was a problem "
+            "loading QUrl(\"file:///usr/share/plasma/shells/org.kde.plasma.desktop/contents/views/Panel.qml\") "
+            "Please check your installation. QList(file:///usr/share/plasma/shells/org.kde.plasma.desktop/contents/views/Panel.qml:15:1: "
+            "module \"org.kde.kwindowsystem\" is not installed\n"])
+        ok, detail = driver.qml_shell_errors(vm)
+        self.assertFalse(ok)
+        self.assertIn("kwindowsystem", detail)
+
+    def test_overview_milou_error_fails(self):
+        vm = FakeVM(run_script=[
+            "Dec 10 23:01:42 faseela kwin_wayland_wrapper[441]: Failed to load overview: "
+            "\"qrc:/qt/qml/org/kde/kwin/overview/Main.qml:15:1: module \"org.kde.milou\" is not installed\"\n"])
+        ok, detail = driver.qml_shell_errors(vm)
+        self.assertFalse(ok)
+        self.assertIn("milou", detail)
 
 
 class DumpProbesTests(unittest.TestCase):

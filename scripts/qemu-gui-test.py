@@ -1164,6 +1164,38 @@ def session_procs_alive(vm: VM, procs: list[str], wait: int = 180,
         time.sleep(poll_interval)
 
 
+# Patterns that prove a Plasma shell view failed to load. plasmashell
+# logs `There was a problem loading QUrl("...Panel.qml")` when a shell
+# view's QML fails, QML logs `module "org.kde...." is not installed`
+# for a missing QML module, and kwin logs `Failed to load overview`
+# when an effect's QML fails. All three are real defects even when
+# every process is alive: gui-test 48636351052 passed 16/16 with a
+# dead panel (Panel.qml:15:1: module "org.kde.kwindowsystem" is not
+# installed) and a broken overview (module "org.kde.milou" is not
+# installed). `journalctl --user` is empty from the serial console,
+# so read the system journal. `org.kde.PlasmaShell.evaluateScript`
+# does NOT exist in Plasma 6.8.4, so panels().length cannot be
+# probed that way — the journal is the reliable signal.
+_QML_SHELL_ERROR_RE = (
+    "There was a problem loading|module \".*\" is not installed|"
+    "Failed to load overview"
+)
+
+
+def qml_shell_errors(vm: VM) -> tuple[bool, str]:
+    """No Plasma shell-load failures in the system journal.
+
+    Returns (True, ...) when the journal holds no QML shell-load
+    error, else (False, the first few error lines)."""
+    rc, out = vm.run(
+        "journalctl -b --no-pager 2>&1 | grep -aE "
+        f"'{_QML_SHELL_ERROR_RE}' | head -5", timeout=120)
+    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    if lines:
+        return False, "; ".join(lines)[:400]
+    return True, "no QML shell-load errors in the journal"
+
+
 def _launch_app(vm: VM, env: str, cmd: str, proc: str, label: str,
                 wait: int) -> tuple[bool, str]:
     vm.run(env + f"({cmd} >/tmp/{label}.log 2>&1 &); echo launched",
@@ -2248,6 +2280,12 @@ def test_kde(vm: VM) -> None:
             vm, "MOZ_ENABLE_WAYLAND=1 firefox about:blank", "firefox-bin",
             "app-firefox", display=display)
         vm.check("firefox opens (firefox-bin alive)", ok, d)
+
+    # The shell can fail to load a view while every process stays
+    # alive (gui-test 48636351052 passed 16/16 with no panel):
+    # fail the run on any QML shell-load error in the journal.
+    ok, d = qml_shell_errors(vm)
+    vm.check("no QML shell-load errors (panel/overview load)", ok, d)
 
     # Lock: kscreenlocker authenticates against the `kde` PAM service
     # (kscreenlocker 6.8.4 README.pam: "Plasma by default uses the PAM
