@@ -76,6 +76,16 @@ Covers the two things that failed silently in real runs:
   VM.run() now accumulates stripped leading lines while they extend
   the sent line (stripping a leading shell prompt from line 0) and
   drops a re-rendered duplicate of the echo's tail.
+* Bug 10 (gui-test run 48449549073, iso-gnome): `greeter paints`
+  PASSED on a frame that was 98.1% black with 2 distinct colours —
+  a black screen with sparse kernel text, while GDM had never
+  painted. The old rule (distinct >= 2 and black < 99%) cannot tell
+  a dead screen from a greeter. is_painted() now also requires a
+  real non-black share (black < 90%), and the greeter checks use
+  is_greeter_painted(), which additionally requires >= 10 distinct
+  colours (a painted greeter has ~40+; kernel text has 2). The
+  desktop keeps the looser rule: a flat-lapis Sway desktop
+  legitimately has only 2-3 colours.
 """
 from __future__ import annotations
 
@@ -143,11 +153,11 @@ class FakeVM:
         return 0, ""
 
     def wait_shot(self, predicate, timeout, interval, label):
-        return True, {"distinct": 5, "dominant_pct": 10, "black_pct": 10}, label
+        return True, {"distinct": 42, "dominant_pct": 35, "black_pct": 12}, label
 
     def shot(self, name):
         self.shots.append(name)
-        return {"distinct": 5, "black_pct": 10}
+        return {"distinct": 42, "black_pct": 12}
 
     def sendkey(self, key, hold_ms=500):
         self.keys.append(key)
@@ -164,7 +174,7 @@ class BlackThenPaintedVM(FakeVM):
         self.shots.append(name)
         if name == "idle-poll":
             return {"distinct": 1, "black_pct": 100.0}
-        return {"distinct": 5, "black_pct": 10}
+        return {"distinct": 42, "black_pct": 12}
 
 
 class SelfMatchProofTests(unittest.TestCase):
@@ -313,6 +323,66 @@ class GnomeFakeVM(FakeVM):
         return 0, ""
 
 
+class PollingFakeVM(GnomeFakeVM):
+    """GnomeFakeVM whose wait_shot polls scripted frames with the real
+    predicate, like VM.wait_shot — frames that never satisfy it fail."""
+
+    def __init__(self, frames, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.frames = list(frames)
+
+    def wait_shot(self, predicate, timeout, interval, label):
+        for i, stats in enumerate(self.frames, 1):
+            if predicate(stats):
+                return True, stats, f"poll-{label}-{i}"
+        return False, self.frames[-1], f"poll-{label}-{len(self.frames)}"
+
+
+class PaintPredicateTests(unittest.TestCase):
+    """Bug 10 (run 48449549073): a 98.1%-black frame with 2 colours
+    passed as a painted greeter. The predicates now require a real
+    non-black share, and the greeter one requires colour diversity."""
+
+    # The exact frame stats from the failed run's checks.json.
+    BLACK_KERNEL_TEXT = {"distinct": 2, "dominant_pct": 98.1,
+                         "black_pct": 98.1}
+    # A painted greeter per the round-12 calibration (~40+ colours).
+    PAINTED_GREETER = {"distinct": 42, "dominant_pct": 35.0,
+                       "black_pct": 12.0}
+    # A flat-lapis Sway desktop: 2-3 colours, ~0% black.
+    FLAT_DESKTOP = {"distinct": 3, "black_pct": 0.0}
+    SOLID_BLACK = {"distinct": 1, "dominant_pct": 100,
+                   "black_pct": 100.0}
+
+    def test_black_kernel_text_frame_is_not_painted(self):
+        self.assertFalse(driver.is_painted(self.BLACK_KERNEL_TEXT))
+        self.assertFalse(
+            driver.is_greeter_painted(self.BLACK_KERNEL_TEXT))
+
+    def test_dense_kernel_text_frame_is_not_a_greeter(self):
+        # Even if the boot log were dense enough to pass the black
+        # share, 2 colours is kernel text, not a greeter. The desktop
+        # predicate stays lenient here on purpose (flat desktops).
+        dense = {"distinct": 2, "black_pct": 85.0}
+        self.assertFalse(driver.is_greeter_painted(dense))
+        self.assertTrue(driver.is_painted(dense))
+
+    def test_realistic_greeter_frame_paints(self):
+        self.assertTrue(driver.is_painted(self.PAINTED_GREETER))
+        self.assertTrue(driver.is_greeter_painted(self.PAINTED_GREETER))
+
+    def test_flat_lapis_desktop_still_paints(self):
+        self.assertTrue(driver.is_painted(self.FLAT_DESKTOP))
+        # ...but a flat desktop is not a greeter: the predicates are
+        # split for exactly this reason.
+        self.assertFalse(driver.is_greeter_painted(self.FLAT_DESKTOP))
+
+    def test_solid_black_frame_is_not_painted(self):
+        self.assertFalse(driver.is_painted(self.SOLID_BLACK))
+        self.assertFalse(driver.is_greeter_painted(self.SOLID_BLACK))
+        self.assertTrue(driver.is_solid_black(self.SOLID_BLACK))
+
+
 class GnomeTests(unittest.TestCase):
     """iso-gnome driver support, modelled on test_cosmic (Wayland),
     not test_x11. No QEMU, no network: sleeps are stubbed out, so
@@ -408,6 +478,30 @@ class GnomeTests(unittest.TestCase):
         self.assertFalse(driver.greeter_login_gnome(vm))
         self.assertFalse(self._check("greeter paints", vm)["ok"])
         self.assertEqual(vm.keys, [])
+
+    def test_greeter_login_gnome_black_frames_only_fails(self):
+        # Bug 10 replay (run 48449549073): every polled frame is the
+        # 98.1%-black kernel-text frame, so the greeter never paints
+        # and no keys go in.
+        vm = PollingFakeVM([
+            PaintPredicateTests.BLACK_KERNEL_TEXT,
+            PaintPredicateTests.BLACK_KERNEL_TEXT,
+        ])
+        self.assertFalse(driver.greeter_login_gnome(vm))
+        check = self._check("greeter paints", vm)
+        self.assertFalse(check["ok"])
+        self.assertIn("98.1", check["detail"])
+        self.assertEqual(vm.keys, [])
+
+    def test_greeter_login_gnome_black_then_painted_passes(self):
+        vm = PollingFakeVM([
+            PaintPredicateTests.BLACK_KERNEL_TEXT,
+            PaintPredicateTests.PAINTED_GREETER,
+        ])
+        with mock.patch.object(driver.time, "sleep", lambda _s: None):
+            self.assertTrue(driver.greeter_login_gnome(vm))
+        self.assertTrue(self._check("greeter paints", vm)["ok"])
+        self.assertEqual(vm.keys, ["ret", "ret"])
 
     def test_gnome_extras(self):
         vm = FakeVM(run_script=["Type=wayland\n", "@as []\n"])

@@ -865,13 +865,27 @@ class VM:
 # --------------------------------------------------------------------------
 # Paint predicates (from analyze_ppm stats). Calibrated on real round-12
 # frames: a painted greeter has ~40+ distinct colours, a flat-lapis
-# Sway desktop 2-3, a solid black frame exactly 1. "Painted" therefore
-# means more than one colour and not (near-)solid black — never a
-# single-colour frame, which is just the background with no UI yet.
+# Sway desktop 2-3, a solid black frame exactly 1.
+#
+# Run 48449549073 (iso-gnome) proved the old rule — distinct >= 2 and
+# black < 99% — lets a dead screen pass: a black frame with sparse
+# kernel text has 2 colours and is 98.1% black, so "greeter paints"
+# passed while GDM had never painted. "Painted" therefore also needs
+# a real non-black share: at 90%+ near-black the frame is a dead
+# screen, not UI. A greeter needs colour diversity too — kernel text
+# has 2 colours, a painted greeter 40+ — so the greeter check
+# additionally requires >= 10 distinct colours. The desktop keeps the
+# looser rule because a flat-lapis Sway desktop legitimately has
+# only 2-3 colours (and ~0% black).
 # --------------------------------------------------------------------------
 def is_painted(stats: dict) -> bool:
     return (stats.get("distinct", 0) >= 2
-            and stats.get("black_pct", 100.0) < 99.0)
+            and stats.get("black_pct", 100.0) < 90.0)
+
+
+def is_greeter_painted(stats: dict) -> bool:
+    return (stats.get("distinct", 0) >= 10
+            and stats.get("black_pct", 100.0) < 90.0)
 
 
 def is_solid_black(stats: dict) -> bool:
@@ -1511,7 +1525,8 @@ def greeter_login_x11(vm: VM) -> bool:
     if "active" not in out:
         vm.check("greeter: lightdm active", False, out.strip())
         return False
-    ok, stats, name = vm.wait_shot(is_painted, GREETER_WAIT, 30, "greeter")
+    ok, stats, name = vm.wait_shot(is_greeter_painted, GREETER_WAIT, 30,
+                                    "greeter")
     vm.check("greeter paints", ok,
              f"frame {name}: distinct={stats.get('distinct')} "
              f"dominant={stats.get('dominant_pct')}% "
@@ -1765,7 +1780,8 @@ def greeter_login_gnome(vm: VM) -> bool:
     if out.strip() != "active":
         vm.check("greeter: gdm active", False, out.strip())
         return False
-    ok, stats, name = vm.wait_shot(is_painted, GREETER_WAIT, 30, "greeter")
+    ok, stats, name = vm.wait_shot(is_greeter_painted, GREETER_WAIT, 30,
+                                    "greeter")
     vm.check("greeter paints", ok,
              f"frame {name}: distinct={stats.get('distinct')} "
              f"dominant={stats.get('dominant_pct')}% "
