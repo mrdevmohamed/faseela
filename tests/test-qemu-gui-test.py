@@ -746,19 +746,31 @@ class KdeTests(unittest.TestCase):
     def test_wayland_display_read_from_shell_environ(self):
         # Fixture is the guest command's output AFTER its
         # `grep ^WAYLAND_DISPLAY= | cut -d= -f2` (bare display name).
-        vm = FakeVM(run_script=["wayland-0\n"])
-        self.assertEqual(driver.kde_wayland_display(vm), "wayland-0")
-        self.assertIn("kwin_wayland", vm.commands[0])
-        self.assertIn("environ", vm.commands[0])
-        # Whatever the session reports is used, not a hardcoded name.
+        # The probe reads plasmashell's environ, NOT kwin_wayland's:
+        # kwin never carries WAYLAND_DISPLAY (it creates the socket),
+        # so the old probe returned "" on a healthy session
+        # (gui-test 48602965375: session alive, wayland-1 present).
         vm = FakeVM(run_script=["wayland-1\n"])
         self.assertEqual(driver.kde_wayland_display(vm), "wayland-1")
-        # Unreadable -> "" (no live compositor): the old wayland-0
-        # fallback was the GREETER's display, so app launches ran
-        # against a socket the live user cannot reach and each burned
-        # its whole wait (gui-test 48563325529).
-        vm = FakeVM(run_script=[""])
+        self.assertIn("plasmashell", vm.commands[0])
+        self.assertIn("environ", vm.commands[0])
+        self.assertNotIn("kwin_wayland", "\n".join(vm.commands))
+        # Whatever the session reports is used, not a hardcoded name.
+        vm = FakeVM(run_script=["wayland-0\n"])
+        self.assertEqual(driver.kde_wayland_display(vm), "wayland-0")
+        # Fallback: plasmashell alive but the var missing from its
+        # environ -> the wayland-* socket in /run/user/1000/.
+        vm = FakeVM(run_script=["", "wayland-1\n"])
+        self.assertEqual(driver.kde_wayland_display(vm), "wayland-1")
+        self.assertEqual(len(vm.commands), 2)
+        self.assertIn("wayland-*", vm.commands[1])
+        # Dead session -> "" (no live compositor): both probes empty,
+        # and the old wayland-0 fallback was the GREETER's display, so
+        # app launches ran against a socket the live user cannot reach
+        # and each burned its whole wait (gui-test 48563325529).
+        vm = FakeVM(run_script=["", ""])
         self.assertEqual(driver.kde_wayland_display(vm), "")
+        self.assertEqual(len(vm.commands), 2)
 
     def test_launch_wayland_app_fails_fast_without_display(self):
         # An empty display means no live compositor: the launch must
