@@ -1995,23 +1995,39 @@ def test_gnome(vm: VM) -> None:
 
 def kde_wayland_display(vm: VM) -> str:
     """WAYLAND_DISPLAY of the live Plasma session, read from
-    kwin_wayland's environ. The greeter compositor is kwin_wayland
-    too (user `sddm`), so it takes the first free display name and
-    the session compositor takes the next — which one the session
-    lands on depends on whether the greeter compositor has exited
-    yet — so read it instead of assuming it (Cosmic's wayland-1
-    default would be wrong here, as it is for GNOME). Returns "" when
-    no live compositor exists: the session is dead, and the old
-    wayland-0 fallback was the GREETER's display, so app launches
-    ran against a socket the live user cannot reach and each burned
-    its whole wait (gui-test 48563325529). Callers must treat "" as
-    \"no session\", never as a display name (launch_wayland_app fails
+    plasmashell's environ (falling back to the wayland-* socket in
+    /run/user/1000/). kwin_wayland NEVER carries WAYLAND_DISPLAY: it
+    creates the socket but does not need the variable, so reading its
+    environ always returns "" even on a healthy session — the greeter
+    compositor is kwin_wayland too (user `sddm`), so it takes the
+    first free display name and the session compositor takes the next,
+    which one the session lands on depends on whether the greeter
+    compositor has exited yet — so read it instead of assuming it
+    (Cosmic's wayland-1 default would be wrong here, as it is for
+    GNOME). The session's clients do carry it (plasmashell/ksmserver/
+    kded6 environ and the systemd user environment all show
+    WAYLAND_DISPLAY=wayland-1 on a live session; gui-test 48602965375
+    had the socket present and all four session processes alive yet
+    the old probe returned ""). Returns "" when no live compositor
+    exists: the session is dead. Callers must treat "" as
+    "no session", never as a display name (launch_wayland_app fails
     fast on it)."""
     rc, out = vm.run(
-        "S=$(pgrep -u live -x kwin_wayland | head -n1); "
+        "S=$(pgrep -u live -x plasmashell | head -n1); "
         "tr '\\0' '\\n' < /proc/$S/environ 2>/dev/null | "
         "grep ^WAYLAND_DISPLAY= | cut -d= -f2", timeout=60)
     name = out.strip().splitlines()[-1] if out.strip() else ""
+    if not name:
+        # plasmashell alive but the var missing from its environ
+        # (paranoia): the socket in the live user's runtime dir is
+        # the session's — but only trust it while plasmashell is
+        # alive, so a stale socket left by a dead session cannot
+        # pass as a live display.
+        rc, out = vm.run(
+            "pgrep -u live -x plasmashell >/dev/null && "
+            "ls /run/user/1000/wayland-* 2>/dev/null | grep -v '\\.lock$' | "
+            "head -n1 | xargs -n1 basename 2>/dev/null; true", timeout=60)
+        name = out.strip().splitlines()[-1] if out.strip() else ""
     return name
 
 
