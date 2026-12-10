@@ -1125,7 +1125,8 @@ LOGINCTL_LIVE_SEAT0 = (
 
 
 def session_procs_alive(vm: VM, procs: list[str], wait: int = 180,
-                        poll_interval: int = 10) -> tuple[bool, str]:
+                        poll_interval: int = 10,
+                        user: str = "live") -> tuple[bool, str]:
     """Session processes, polled until all are alive or `wait` expires.
 
     A single sample is a race: xfdesktop is the LAST session
@@ -1134,7 +1135,13 @@ def session_procs_alive(vm: VM, procs: list[str], wait: int = 180,
     check 1 s after "desktop paints" called it missing on a healthy
     session (gui-test 47751828821). Poll every `poll_interval` until
     every proc is alive. A wait of 0 keeps the old single-sample
-    behaviour (used by the tests)."""
+    behaviour (used by the tests).
+
+    Only processes of `user` count: the greeter runs the SAME
+    compositor as another user (SDDM's kwin_wayland, GDM's
+    gnome-shell), so an unfiltered pgrep passes on a dead session —
+    gui-test 48563325529 recorded the KDE session alive on the
+    greeter's kwin_wayland after the live session had died."""
     deadline = time.monotonic() + wait
     while True:
         missing: list[str] = []
@@ -1143,10 +1150,10 @@ def session_procs_alive(vm: VM, procs: list[str], wait: int = 180,
             # 15-character process name, which cannot hold
             # cinnamon-session-binary, the process the session really runs.
             if proc.startswith("~"):
-                probe = (f"pgrep -f '{_self_match_proof(proc[1:])}' "
+                probe = (f"pgrep -u {user} -f '{_self_match_proof(proc[1:])}' "
                          ">/dev/null && echo yes || echo no")
             else:
-                probe = f"pgrep -x {proc} >/dev/null && echo yes || echo no"
+                probe = f"pgrep -u {user} -x {proc} >/dev/null && echo yes || echo no"
             rc, out = vm.run(probe, timeout=60)
             if "yes" not in out:
                 missing.append(proc)
@@ -1184,7 +1191,14 @@ def launch_wayland_app(vm: VM, cmd: str, proc: str, label: str,
     # `display` defaults to wayland-1 (cosmic-comp's socket). GNOME's
     # mutter takes the first free display name, normally wayland-0 —
     # callers that know the session's display (see
-    # gnome_wayland_display) pass it explicitly.
+    # gnome_wayland_display) pass it explicitly. An EMPTY display
+    # means no live compositor was found (kde_wayland_display returns
+    # "" when the session is dead): fail fast instead of launching
+    # into a guessed display — the guess used to be wayland-0, the
+    # GREETER's socket, so the app could never appear and each check
+    # burned its whole 600 s wait (gui-test 48563325529).
+    if not display:
+        return False, "no live Wayland display (session is dead)"
     env = ("export XDG_RUNTIME_DIR=/run/user/1000 "
            f"WAYLAND_DISPLAY={display} "
            "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus; ")
@@ -1986,14 +2000,19 @@ def kde_wayland_display(vm: VM) -> str:
     the session compositor takes the next — which one the session
     lands on depends on whether the greeter compositor has exited
     yet — so read it instead of assuming it (Cosmic's wayland-1
-    default would be wrong here, as it is for GNOME). Falls back to
-    wayland-0."""
+    default would be wrong here, as it is for GNOME). Returns "" when
+    no live compositor exists: the session is dead, and the old
+    wayland-0 fallback was the GREETER's display, so app launches
+    ran against a socket the live user cannot reach and each burned
+    its whole wait (gui-test 48563325529). Callers must treat "" as
+    \"no session\", never as a display name (launch_wayland_app fails
+    fast on it)."""
     rc, out = vm.run(
         "S=$(pgrep -u live -x kwin_wayland | head -n1); "
         "tr '\\0' '\\n' < /proc/$S/environ 2>/dev/null | "
         "grep ^WAYLAND_DISPLAY= | cut -d= -f2", timeout=60)
     name = out.strip().splitlines()[-1] if out.strip() else ""
-    return name or "wayland-0"
+    return name
 
 
 def _set_kde_autolock(vm: VM, enable: bool) -> None:
