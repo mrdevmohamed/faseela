@@ -1109,6 +1109,14 @@ def _self_match_proof(pattern: str) -> str:
 SESSION_BINARIES = ("lightdm-session", "cinnamon-session", "xfce4-session",
                     "mate-session", "gnome-session-service")
 
+# Plasma session binaries for greeter_login_sddm's fallback (same
+# role as SESSION_BINARIES for X11/GNOME): startplasma-wayland
+# starts kwin_wayland (the compositor), ksmserver (the session
+# manager) and plasmashell (the shell) as user `live`; the SDDM
+# greeter runs as user `sddm`. kded6 is a session child, not a
+# leader, so it is gated by session_procs_alive instead.
+KDE_SESSION_BINARIES = ("kwin_wayland", "plasmashell", "ksmserver")
+
 # loginctl lists sessions as "ID UID USER SEAT ..."; a live session on
 # seat0 is the logged-in user, the greeter's own session is user `lightdm`.
 LOGINCTL_LIVE_SEAT0 = (
@@ -1971,6 +1979,284 @@ def test_gnome(vm: VM) -> None:
     _set_gnome_idle_delay(vm, 300)
 
 
+def kde_wayland_display(vm: VM) -> str:
+    """WAYLAND_DISPLAY of the live Plasma session, read from
+    kwin_wayland's environ. The greeter compositor is kwin_wayland
+    too (user `sddm`), so it takes the first free display name and
+    the session compositor takes the next — which one the session
+    lands on depends on whether the greeter compositor has exited
+    yet — so read it instead of assuming it (Cosmic's wayland-1
+    default would be wrong here, as it is for GNOME). Falls back to
+    wayland-0."""
+    rc, out = vm.run(
+        "S=$(pgrep -u live -x kwin_wayland | head -n1); "
+        "tr '\\0' '\\n' < /proc/$S/environ 2>/dev/null | "
+        "grep ^WAYLAND_DISPLAY= | cut -d= -f2", timeout=60)
+    name = out.strip().splitlines()[-1] if out.strip() else ""
+    return name or "wayland-0"
+
+
+def _set_kde_autolock(vm: VM, enable: bool) -> None:
+    """Set kscreenlocker's [Daemon] Autolock for the live session.
+
+    Best effort and never fatal, like _set_gnome_idle_delay. This is
+    the KDE equivalent of disabling the screensaver for the session:
+    ksld arms its idle timer only when Autolock is true AND Timeout
+    is > 0 (kscreenlocker 6.8.4 ksldapp.cpp updateIdleTimeout;
+    defaults Autolock=true, Timeout=5 min), so flipping Autolock to
+    false stops the session locking itself mid-test. The user config
+    is written with plain shell (no kwriteconfig6 dependency — the
+    serial console runs as `live`), then the running daemon is told
+    to re-read it: ksld exposes `configure()` on
+    org.kde.screensaver, which reloads the settings and re-applies
+    the idle timeout (ksldapp.cpp configure()). dbus-send is used
+    for the call (dbus is a kde-session run dep; qdbus6 is not)."""
+    value = "true" if enable else "false"
+    vm.run(
+        "C=~/.config/kscreenlockerrc; mkdir -p ~/.config; "
+        "if grep -q '^Autolock=' \"$C\" 2>/dev/null; then "
+        f"sed -i 's/^Autolock=.*/Autolock={value}/' \"$C\"; "
+        "else "
+        f"printf '[Daemon]\\nAutolock={value}\\n' >> \"$C\"; "
+        "fi; "
+        + GUEST_ENV +
+        "command -v dbus-send >/dev/null 2>&1 && "
+        "dbus-send --session --dest=org.kde.screensaver "
+        "--type=method_call /ScreenSaver "
+        "org.kde.screensaver.configure >/dev/null 2>&1 || true",
+        timeout=60)
+
+
+def kde_theme_check(vm: VM) -> tuple[bool, str]:
+    """Plasma + GTK theme: BreezeDark + Faseela icons in Plasma,
+    Faseela-Dark + Faseela for GTK apps.
+
+    Plasma does not read gsettings — the kde-session recipe ships
+    the defaults in /etc/xdg/kdeglobals ([General] Name=BreezeDark,
+    [Icons] Theme=Faseela), so that file is read directly (no
+    kreadconfig6 dependency). The GTK side goes through the shared
+    theme_check(): the recipe also ships a 90-faseela-kde gschema
+    override (gtk-theme Faseela-Dark, icon-theme Faseela)."""
+    rc, out = vm.run(
+        "grep -E '^(Name|Theme)=' /etc/xdg/kdeglobals 2>/dev/null "
+        "|| echo none", timeout=60)
+    vals = out.replace("\n", " ").strip()
+    plasma_ok = "Name=BreezeDark" in out and "Theme=Faseela" in out
+    ok, d = theme_check(vm)
+    return (plasma_ok and ok,
+            f"plasma {vals}; gtk {d}")
+
+
+def dump_kde_login_diagnostics(vm: VM) -> None:
+    """Why did the SDDM login not start a session? The SDDM analogue
+    of dump_gnome_login_diagnostics: logind sessions, SDDM + Plasma
+    processes, the sddm unit journal, PAM/auth lines."""
+    probes = [
+        ("sessions", "loginctl list-sessions --no-legend 2>&1"),
+        ("processes",
+         "ps -eo pid,etimes,user,args | grep -E "
+         "'sddm|plasmashell|kwin_wayland|ksmserver|kded6|greeter' "
+         "| grep -v grep | cut -c1-160"),
+        ("sddm.service", "journalctl -u sddm -b --no-pager 2>&1 | tail -25"),
+        ("pam/audit", "journalctl -b --no-pager -g 'sddm.*(auth|session)|pam_' "
+                      "2>&1 | tail -20"),
+        ("live ~/.xsession-errors",
+         "tail -n 30 /home/live/.xsession-errors 2>&1"),
+    ]
+    dump_probes(vm, probes, "login-diagnostics.txt")
+
+
+def _sddm_session_started(vm: VM, timeout: int = 180) -> bool:
+    """Poll logind (fallback: pgrep over the Plasma session binaries)
+    until the live session on seat0 exists. Same shape as the GNOME /
+    X11 login polls: the fallback covers a session logind has not
+    listed yet (see greeter_login_x11)."""
+    fallback = ("pgrep -u live -f '"
+                + "|".join(_self_match_proof(p) for p in KDE_SESSION_BINARIES)
+                + "' >/dev/null && echo yes || echo no")
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        rc, out = vm.run(
+            "{ " + LOGINCTL_LIVE_SEAT0 + "; } || " + fallback,
+            timeout=30)
+        if "yes" in out:
+            return True
+        time.sleep(10)
+    return False
+
+
+def greeter_login_sddm(vm: VM, autologin_timeout: int = 180) -> bool:
+    """Wait for SDDM's autologin to start the live Plasma session;
+    fall back to the greeter when it does not. Returns False if no
+    session ever starts.
+
+    The live ISO autologins (the sddm recipe ships [Autologin]
+    User=live Session=plasma): SDDM 0.21.0's
+    Display::displayServerStarted() calls attemptAutologin() and
+    returns WITHOUT starting the greeter, so on a healthy live boot
+    the greeter never paints and there is no "greeter paints" check
+    to make — the autologin poll IS the greeter check. The session
+    entry resolves: plasma-workspace installs
+    /usr/share/wayland-sessions/plasma.desktop, which is what
+    Session=plasma looks up. When autologin fails SDDM falls back to
+    the greeter instead (handleAutologinFailure ->
+    startSocketServerAndGreeter), so the fallback waits for the
+    greeter to paint and logs in by hand (type `live`, Enter, Enter
+    for the empty password — pam_unix nullok, as on the other
+    flavors). The autologin check is recorded as failed on that path
+    even when the greeter login works: the shipped live behavior is
+    autologin, and a manual login must not mask that it broke."""
+    rc, out = vm.run("systemctl is-active sddm", timeout=60)
+    # Exact match: "inactive" contains "active" as a substring, so a
+    # loose `in` check would mistake a dead sddm for a live one.
+    if out.strip() != "active":
+        vm.check("greeter: sddm active", False, out.strip())
+        return False
+    if _sddm_session_started(vm, autologin_timeout):
+        vm.check("sddm autologin starts a session", True,
+                 "live session on seat0")
+        return True
+    vm.check("sddm autologin starts a session", False,
+             "no session after autologin wait")
+    ok, stats, name = vm.wait_shot(is_greeter_painted, GREETER_WAIT, 30,
+                                    "greeter")
+    vm.check("greeter paints", ok,
+             f"frame {name}: distinct={stats.get('distinct')} "
+             f"dominant={stats.get('dominant_pct')}% "
+             f"black={stats.get('black_pct')}%")
+    if not ok:
+        return False
+    vm.shot("greeter")
+    vm.type_text("live")
+    vm.sendkey("ret", 500)
+    time.sleep(10)
+    vm.sendkey("ret", 500)
+    started = _sddm_session_started(vm, autologin_timeout)
+    vm.check("sddm greeter login starts a session", started,
+             "live session on seat0" if started else "no session after Enter")
+    if not started:
+        vm.shot("greeter-after-enter")
+        dump_kde_login_diagnostics(vm)
+    return started
+
+
+def test_kde_extras(vm: VM) -> None:
+    # The session must be Wayland: Plasma 6.8 is Wayland-only, so an
+    # X11 session would mean the wrong session entry ran. And the
+    # session must actually be Plasma: startplasma-wayland runs the
+    # plasma.desktop entry (DesktopNames=KDE), so XDG_SESSION_DESKTOP
+    # is KDE — a fallback session would not carry it.
+    rc, out = vm.run(
+        "loginctl show-session $(cat /tmp/session.id) -p Type", timeout=60)
+    vm.check("session type is wayland",
+             "Type=wayland" in out, out.strip())
+    rc, out = vm.run(
+        "S=$(pgrep -u live -x plasmashell | head -n1); "
+        "tr '\\0' '\\n' < /proc/$S/environ 2>/dev/null | "
+        "grep ^XDG_SESSION_DESKTOP= | cut -d= -f2", timeout=60)
+    vm.check("session desktop is KDE",
+             "KDE" in out, out.strip())
+
+
+def test_kde(vm: VM) -> None:
+    """iso-kde: SDDM autologin + Plasma 6 on Wayland. Modelled on
+    test_gnome (Wayland, session-proc + app + lock flow), not
+    test_x11 (LightDM + X11-only procs/screensaver control).
+
+    Session processes (upstream names, not guesses): kwin_wayland is
+    the compositor (Plasma 6.8 is Wayland-only), plasmashell is the
+    shell (the plasma-desktop PACKAGE — there is no process called
+    plasma-desktop), ksmserver is the session manager started by
+    startplasma-wayland, kded6 the session daemon. All four are
+    short enough for `pgrep -x` (12/11/9/5 chars).
+
+    Idle/lock: Plasma has no separate screensaver — the lock is
+    kscreenlocker (ksld), which arms its idle timer only when
+    [Daemon] Autolock=true and Timeout>0 (kscreenlocker 6.8.4
+    ksldapp.cpp updateIdleTimeout; defaults true/5 min) — so
+    iso-kde has NO _SCREENSAVER entry: the driver disables autolock
+    for the session (and restores it afterwards) instead. The lock
+    itself is exercised explicitly (loginctl lock-session + Enter),
+    exactly as in test_gnome/test_cosmic."""
+    if not greeter_login_sddm(vm):
+        return  # further checks are meaningless without a session
+    _set_kde_autolock(vm, False)
+    desktop_paints(vm)
+    ok, d = session_procs_alive(
+        vm, ["kwin_wayland", "plasmashell", "ksmserver", "kded6"])
+    vm.check("session processes alive", ok, d)
+    ok, d = audio_check(vm)
+    vm.check("audio stack answers (pactl/wpctl)", ok, d)
+    ok, d = kde_theme_check(vm)
+    vm.check("theme Faseela-Dark / Faseela", ok, d)
+    ok, d = failed_units(vm)
+    vm.check("systemd: 0 failed units", ok, d)
+    ok, d = network_check(vm, "iso-kde")
+    vm.check("NetworkManager active + enabled, networkd inactive", ok, d)
+    display = kde_wayland_display(vm)
+    # Apps launch into the Wayland session from the serial console.
+    # dolphin is the v1 file manager, konsole the v1 terminal.
+    ok, d = launch_wayland_app(vm, "dolphin", "dolphin", "app-dolphin",
+                               display=display)
+    vm.check("dolphin opens", ok, d)
+    ok, d = launch_wayland_app(vm, "konsole", "konsole", "app-konsole",
+                               display=display)
+    vm.check("konsole opens", ok, d)
+    rc, out = vm.run("command -v firefox || echo none", timeout=60)
+    vm.check("firefox installed", "none" not in out, out.strip())
+    if "firefox" in out:
+        # No xprobe on Wayland (X11-only): judge by the process, as
+        # Cosmic judges its apps by launch_wayland_app. The main
+        # process comm is `firefox-bin`, not `firefox` (see
+        # _firefox_diagnostics). MOZ_ENABLE_WAYLAND=1, as in test_sway.
+        ok, d = launch_wayland_app(
+            vm, "MOZ_ENABLE_WAYLAND=1 firefox about:blank", "firefox-bin",
+            "app-firefox", display=display)
+        vm.check("firefox opens (firefox-bin alive)", ok, d)
+
+    # Lock: kscreenlocker authenticates against the `kde` PAM service
+    # (kscreenlocker 6.8.4 README.pam: "Plasma by default uses the PAM
+    # service kde"), and SDDM login against `sddm` (sddm 0.21.0
+    # PamBackend.cpp). Both ship self-contained with nullok for the
+    # passwordless live user (same class as cinnamon #341).
+    rc, out = vm.run(
+        "test -f /etc/pam.d/sddm && grep -q nullok /etc/pam.d/sddm && "
+        "test -f /etc/pam.d/kde && grep -q nullok /etc/pam.d/kde && "
+        "echo yes || echo no",
+        timeout=60)
+    vm.check("PAM sddm + kde services exist (nullok)",
+             "yes" in out,
+             "sddm + kde present with nullok" if "yes" in out
+             else "sddm or kde PAM service missing or without nullok")
+    # Lock the session, then unlock with Enter on the empty password.
+    # (Same shape as test_gnome: seat0 awk, Shift wake, two Enters,
+    # frame evidence — LockedHint is diagnostic only, it read "no"
+    # while the GNOME shield was visibly up on the proving run.)
+    rc, out = vm.run(
+        "S=$(loginctl --no-legend list-sessions | awk '$3==\"live\" && $4==\"seat0\"{print $1}' "
+        "| head -n1); echo $S > /tmp/session.id; loginctl lock-session $S; "
+        "echo locked", timeout=60)
+    time.sleep(20)
+    vm.sendkey("shift", 500)
+    time.sleep(5)
+    stats = vm.shot("lock-screen")
+    vm.check("lock screen paints", is_painted(stats) or not is_solid_black(stats),
+             f"black={stats.get('black_pct')}%")
+    vm.sendkey("ret", 800)
+    time.sleep(10)
+    vm.sendkey("ret", 800)
+    time.sleep(20)
+    rc, out = vm.run(
+        "loginctl show-session $(cat /tmp/session.id) -p LockedHint",
+        timeout=60)
+    stats = vm.shot("after-unlock")
+    vm.check("lock screen unlocks with empty password",
+             not is_solid_black(stats),
+             f"{out.strip()} black={stats.get('black_pct')}%")
+    test_kde_extras(vm)
+    _set_kde_autolock(vm, True)
+
+
 def test_cosmic(vm: VM) -> None:
     # greetd + cosmic-greeter; the live session auto-starts. Round 12 never
     # captured a painted greeter/desktop, so paint is gated on frames.
@@ -2189,6 +2475,7 @@ FLAVORS = {
     "iso-cinnamon": ("cinnamon", None),
     "iso-cosmic": ("cosmic", test_cosmic),
     "iso-gnome": ("gnome", test_gnome),
+    "iso-kde": ("kde", test_kde),
     "iso-nogui": ("nogui", test_nogui),
 }
 
