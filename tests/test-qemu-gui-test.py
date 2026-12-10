@@ -86,6 +86,16 @@ Covers the two things that failed silently in real runs:
   colours (a painted greeter has ~40+; kernel text has 2). The
   desktop keeps the looser rule: a flat-lapis Sway desktop
   legitimately has only 2-3 colours.
+* Bug 11 (gui-test run 48563325529, iso-kde): the driver misjudged a
+  DEAD session as alive. `session_procs_alive` ran an unfiltered
+  `pgrep -x kwin_wayland`, which matched the GREETER's compositor
+  (user sddm) after the live session died, and `kde_wayland_display`
+  fell back to wayland-0 — the greeter's socket — so the Dolphin /
+  Konsole / Firefox launches ran against a display the live user
+  cannot reach and each burned its whole 600 s wait. The probe now
+  scopes to the session user (`pgrep -u live`), `kde_wayland_display`
+  returns "" when no live compositor exists, and
+  `launch_wayland_app` fails fast on an empty display.
 """
 from __future__ import annotations
 
@@ -209,14 +219,31 @@ class SelfMatchProofTests(unittest.TestCase):
         ok, detail = driver.session_procs_alive(vm, ["~cinnamon-session-binary"],
                                                 wait=0)
         self.assertFalse(ok)
-        self.assertIn("[c]innamon-session-binary", vm.commands[0])
+        self.assertIn("pgrep -u live -f '[c]innamon-session-binary'",
+                      vm.commands[0])
         self.assertNotIn("'cinnamon-session-binary'", vm.commands[0])
 
     def test_session_procs_alive_exact_match_unchanged(self):
         vm = FakeVM(run_script=["yes"])
         ok, _ = driver.session_procs_alive(vm, ["cinnamon"], wait=0)
         self.assertTrue(ok)
-        self.assertIn("pgrep -x cinnamon", vm.commands[0])
+        self.assertIn("pgrep -u live -x cinnamon", vm.commands[0])
+
+    def test_session_procs_alive_scoped_to_session_user(self):
+        # gui-test 48563325529: the greeter runs the same compositor
+        # as another user (SDDM's kwin_wayland), so an unfiltered
+        # pgrep passed on a dead session. The probe must scope to the
+        # session user, and the caller can override it.
+        vm = FakeVM(run_script=["yes"])
+        ok, _ = driver.session_procs_alive(vm, ["kwin_wayland"], wait=0)
+        self.assertTrue(ok)
+        self.assertIn("pgrep -u live -x kwin_wayland", vm.commands[0])
+        vm = FakeVM(run_script=["yes"])
+        ok, _ = driver.session_procs_alive(vm, ["kwin_wayland"], wait=0,
+                                           user="sddm")
+        self.assertTrue(ok)
+        self.assertIn("pgrep -u sddm -x kwin_wayland", vm.commands[0])
+        self.assertNotIn("pgrep -u live", vm.commands[0])
 
 
 class SessionProcsRetryTests(unittest.TestCase):
@@ -639,7 +666,7 @@ class GnomeTests(unittest.TestCase):
         # The session-manager probe is pgrep -f on the 21-char
         # gnome-session-service comm (pgrep -x can never match it);
         # the transient gnome-session leader must not be probed.
-        self.assertIn("pgrep -f '[g]nome-session-service'", joined)
+        self.assertIn("pgrep -u live -f '[g]nome-session-service'", joined)
         self.assertNotIn("pgrep -x gnome-session", joined)
         # The lock awk takes the live session on seat0 explicitly —
         # session numbering varies between boots.
@@ -726,9 +753,25 @@ class KdeTests(unittest.TestCase):
         # Whatever the session reports is used, not a hardcoded name.
         vm = FakeVM(run_script=["wayland-1\n"])
         self.assertEqual(driver.kde_wayland_display(vm), "wayland-1")
-        # Unreadable -> the session compositor's usual name.
+        # Unreadable -> "" (no live compositor): the old wayland-0
+        # fallback was the GREETER's display, so app launches ran
+        # against a socket the live user cannot reach and each burned
+        # its whole wait (gui-test 48563325529).
         vm = FakeVM(run_script=[""])
-        self.assertEqual(driver.kde_wayland_display(vm), "wayland-0")
+        self.assertEqual(driver.kde_wayland_display(vm), "")
+
+    def test_launch_wayland_app_fails_fast_without_display(self):
+        # An empty display means no live compositor: the launch must
+        # fail immediately instead of waiting out APP_WAIT against a
+        # guessed display. No guest command is sent at all.
+        with mock.patch.object(driver.time, "sleep", lambda _s: None):
+            vm = FakeVM()
+            ok, detail = driver.launch_wayland_app(
+                vm, "dolphin", "dolphin", "app-dolphin", wait=600,
+                display="")
+            self.assertFalse(ok)
+            self.assertIn("no live Wayland display", detail)
+            self.assertEqual(vm.commands, [])
 
     def test_kde_theme_check(self):
         vm = KdeFakeVM()
