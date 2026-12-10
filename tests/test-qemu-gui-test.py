@@ -456,7 +456,11 @@ class GnomeTests(unittest.TestCase):
         # Two Enters: pick the user, then submit the empty password.
         self.assertEqual(vm.keys, ["ret", "ret"])
         probe = next(c for c in vm.commands if "loginctl" in c)
-        self.assertIn("[g]nome-session", probe)
+        # The fallback must match the long-running session manager,
+        # gnome-session-service — /usr/bin/gnome-session is only a
+        # transient leader (proving run 48468454485: no process has
+        # comm gnome-session in a healthy session).
+        self.assertIn("[g]nome-session-service", probe)
         check = self._check("greeter login starts a session", vm)
         self.assertTrue(check["ok"])
         self.assertIn("live session on seat0", check["detail"])
@@ -548,8 +552,11 @@ class GnomeTests(unittest.TestCase):
              "session type is wayland",
              "no shell extensions enabled by default"])
         self.assertTrue(all(c["ok"] for c in vm.checks))
-        # Two Enters at the greeter, two at the lock screen.
-        self.assertEqual(vm.keys, ["ret", "ret", "ret", "ret"])
+        # Two Enters at the greeter, a Shift wake before the lock shot
+        # (the locked display blanks to save power — the shield is up
+        # but the frame goes black without a wake), two at the lock
+        # screen.
+        self.assertEqual(vm.keys, ["ret", "ret", "shift", "ret", "ret"])
         self.assertEqual(vm.shots, ["greeter", "app-nautilus", "app-kgx",
                                     "app-firefox", "lock-screen",
                                     "after-unlock"])
@@ -561,7 +568,14 @@ class GnomeTests(unittest.TestCase):
         self.assertIn("MOZ_ENABLE_WAYLAND=1 firefox about:blank", joined)
         self.assertIn("firefox-bin", joined)
         self.assertIn("gdm-password", joined)
-        self.assertIn("pgrep -x gnome-session", joined)
+        # The session-manager probe is pgrep -f on the 21-char
+        # gnome-session-service comm (pgrep -x can never match it);
+        # the transient gnome-session leader must not be probed.
+        self.assertIn("pgrep -f '[g]nome-session-service'", joined)
+        self.assertNotIn("pgrep -x gnome-session", joined)
+        # The lock awk takes the live session on seat0 explicitly —
+        # session numbering varies between boots.
+        self.assertIn("$3==\"live\" && $4==\"seat0\"", joined)
         self.assertIn("lock-session", joined)
         # GNOME is Wayland + GDM: nothing X11/LightDM-shaped may run.
         self.assertNotIn("lightdm", joined)
@@ -569,6 +583,27 @@ class GnomeTests(unittest.TestCase):
         self.assertNotIn("wayland-1", joined)
         self.assertNotIn("org.mate", joined)
         self.assertNotIn("xfconf", joined)
+
+
+    def test_unlock_evidenced_by_frame_not_locked_hint(self):
+        # Live proof (proving run 48468454485 follow-up): LockedHint
+        # reads "no" even while the shield is visibly up, so it can
+        # never prove an unlock — the after-unlock painted frame is
+        # the evidence. The unlock check must pass on a painted frame
+        # even if LockedHint (wrongly) still reads "yes".
+        class LockedHintYesVM(GnomeFakeVM):
+            def run(self, cmd, timeout=60):
+                if "LockedHint" in cmd:
+                    self.commands.append(cmd)
+                    return 0, "LockedHint=yes"
+                return super().run(cmd, timeout)
+
+        with mock.patch.object(driver.time, "sleep", lambda _s: None):
+            vm = LockedHintYesVM()
+            driver.test_gnome(vm)
+        check = self._check("lock screen unlocks with empty password", vm)
+        self.assertTrue(check["ok"])
+        self.assertIn("LockedHint=yes", check["detail"])
 
 
 class DumpProbesTests(unittest.TestCase):

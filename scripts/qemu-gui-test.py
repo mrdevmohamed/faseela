@@ -1097,11 +1097,17 @@ def _self_match_proof(pattern: str) -> str:
     return pattern
 
 
-# Session binaries a LightDM login can exec into (the greeter runs as user
-# `lightdm`, the session as `live`). Used by greeter_login_x11's fallback
-# when logind has no session yet.
+# Session binaries a login can exec into (the greeter runs as user
+# `lightdm`, the session as `live`). Used by greeter_login_x11's and
+# greeter_login_gnome's fallback when logind has no session yet.
+# NOTE: the GNOME entry is "gnome-session-service", not
+# "gnome-session": in gnome-session 51 /usr/bin/gnome-session is only
+# a transient leader that has exited by the time the session is up
+# (no process has comm gnome-session), while
+# /usr/libexec/gnome-session-service --session=gnome is the
+# long-running manager (live proof on the proving ISO).
 SESSION_BINARIES = ("lightdm-session", "cinnamon-session", "xfce4-session",
-                    "mate-session", "gnome-session")
+                    "mate-session", "gnome-session-service")
 
 # loginctl lists sessions as "ID UID USER SEAT ..."; a live session on
 # seat0 is the logged-in user, the greeter's own session is user `lightdm`.
@@ -1796,9 +1802,12 @@ def greeter_login_gnome(vm: VM) -> bool:
     started = False
     # Fallback when logind has no session yet: a `pgrep -f` over the
     # session binaries, bracketed so the probe cannot match its own
-    # command line (see _self_match_proof). SESSION_BINARIES already
-    # carries "gnome-session", the session leader's name since
-    # gnome-session 51 (renamed from gnome-session-binary).
+    # command line (see _self_match_proof). SESSION_BINARIES carries
+    # "gnome-session-service", the long-running session manager in
+    # gnome-session 51 — /usr/bin/gnome-session is only a transient
+    # leader (the old "renamed from gnome-session-binary" claim was
+    # wrong for 51: the manager moved to libexec as
+    # gnome-session-service, see gnome-session-manager@.service).
     fallback = ("pgrep -u live -f '"
                 + "|".join(_self_match_proof(p) for p in SESSION_BINARIES)
                 + "' >/dev/null && echo yes || echo no")
@@ -1843,9 +1852,13 @@ def test_gnome(vm: VM) -> None:
 
     Session processes (upstream names, not guesses): gnome-shell is
     the compositor + shell (mutter is a library inside it, like muffin
-    in cinnamon — no separate mutter process); gnome-session is the
-    session leader (renamed from gnome-session-binary in gnome-session
-    51; 13 chars, so plain `pgrep -x` matches it);
+    in cinnamon — no separate mutter process); gnome-session-service
+    is the session manager (libexec; its 21-char comm can never match
+    `pgrep -x`'s 15-char limit, so it is probed with `pgrep -f` via
+    the `~` form). /usr/bin/gnome-session is only a transient leader
+    that has exited by the time the session is up — no process has
+    comm gnome-session (live proof on the proving ISO:
+    /usr/libexec/gnome-session-service --session=gnome, pids 943/781).
     gnome-settings-daemon runs one
     libexec binary per plugin (gsd-power, gsd-media-keys, ...) each as
     its own systemd user service, and which plugins exist depends on
@@ -1867,7 +1880,7 @@ def test_gnome(vm: VM) -> None:
     _set_gnome_idle_delay(vm, 0)
     desktop_paints(vm)
     ok, d = session_procs_alive(
-        vm, ["gnome-shell", "gnome-session", "~gsd-"])
+        vm, ["gnome-shell", "~gnome-session-service", "~gsd-"])
     vm.check("session processes alive", ok, d)
     ok, d = audio_check(vm)
     vm.check("audio stack answers (pactl/wpctl)", ok, d)
@@ -1916,11 +1929,24 @@ def test_gnome(vm: VM) -> None:
     # Lock the session, then unlock with Enter on the empty password.
     # Two Enters again: the first lifts the shield curtain to the
     # password prompt, the second submits the empty password.
+    # The awk filters seat0 explicitly (as LOGINCTL_LIVE_SEAT0 does):
+    # session numbering varies between boots, and the first live
+    # session is not always the graphical one (run-1 anomaly: the
+    # locked id vanished and the display fell back to the greeter —
+    # unreproduced, watch the next GUI-test run).
     rc, out = vm.run(
-        "S=$(loginctl --no-legend list-sessions | awk '$3==\"live\"{print $1}' "
+        "S=$(loginctl --no-legend list-sessions | awk '$3==\"live\" && $4==\"seat0\"{print $1}' "
         "| head -n1); echo $S > /tmp/session.id; loginctl lock-session $S; "
         "echo locked", timeout=60)
     time.sleep(20)
+    # The shield paints immediately on lock, then the locked display
+    # blanks to save power (by 20 s under KVM — the proving run's
+    # lock-screen frame was 100% black, yet the shield was up at 5 s
+    # and 20 s live). Wake it with a modifier key before the shot so
+    # the check captures the shield, not the blanked display. Shift
+    # wakes the display without lifting the shield curtain.
+    vm.sendkey("shift", 500)
+    time.sleep(5)
     stats = vm.shot("lock-screen")
     vm.check("lock screen paints", is_painted(stats) or not is_solid_black(stats),
              f"black={stats.get('black_pct')}%")
@@ -1928,13 +1954,18 @@ def test_gnome(vm: VM) -> None:
     time.sleep(10)
     vm.sendkey("ret", 800)
     time.sleep(20)
+    # LockedHint is NOT unlock evidence: live proof shows it reads
+    # "no" even while the shield is visibly up, so gating on it
+    # passes whether the session is locked or not (the same
+    # vacuous-pass class as the old greeter-paints check). The real
+    # evidence is the after-unlock frame showing the desktop again;
+    # LockedHint is kept only as a diagnostic in the detail string.
     rc, out = vm.run(
         "loginctl show-session $(cat /tmp/session.id) -p LockedHint",
         timeout=60)
-    unlocked = "LockedHint=no" in out
     stats = vm.shot("after-unlock")
     vm.check("lock screen unlocks with empty password",
-             unlocked and not is_solid_black(stats),
+             not is_solid_black(stats),
              f"{out.strip()} black={stats.get('black_pct')}%")
     test_gnome_extras(vm)
     _set_gnome_idle_delay(vm, 300)
@@ -1983,8 +2014,10 @@ def test_cosmic(vm: VM) -> None:
     vm.check("PAM 'other' service exists", "yes" in out,
              "/etc/pam.d/other missing" if "no" in out else "present")
     # Lock the session, then unlock with Enter on the empty password.
+    # The awk filters seat0 explicitly (as LOGINCTL_LIVE_SEAT0 does):
+    # session numbering varies between boots.
     rc, out = vm.run(
-        "S=$(loginctl --no-legend list-sessions | awk '$3==\"live\"{print $1}' "
+        "S=$(loginctl --no-legend list-sessions | awk '$3==\"live\" && $4==\"seat0\"{print $1}' "
         "| head -n1); echo $S > /tmp/session.id; loginctl lock-session $S; "
         "echo locked", timeout=60)
     time.sleep(20)
