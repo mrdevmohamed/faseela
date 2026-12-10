@@ -68,6 +68,14 @@ Covers the two things that failed silently in real runs:
   so agetty asked for a password the driver never sent and timed
   out after 60 s. wait_login() now takes user/password (defaults:
   live, passwordless) and fails fast on "Login incorrect".
+* Bug 9 (gui-test run 48445777152, iso-gnome): the first check failed
+  even though GDM was active — `greeter: gdm active` saw `D\n\nactive`
+  instead of `active`. The serial terminal re-renders the long echoed
+  command (cursor movements + 80-col wrap), so after strip_ansi the
+  echo spans several leading lines; the old skip only dropped line 0.
+  VM.run() now accumulates stripped leading lines while they extend
+  the sent line (stripping a leading shell prompt from line 0) and
+  drops a re-rendered duplicate of the echo's tail.
 """
 from __future__ import annotations
 
@@ -740,6 +748,14 @@ class SerialFakeVM:
         if self._replies:
             self._serial_text += self._replies.pop(0)
 
+    def _serial_len(self):
+        with self._buf_lock:
+            return len(self._serial_text)
+
+    def _serial_since(self, offset):
+        with self._buf_lock:
+            return self._serial_text[offset:]
+
 
 class WaitLoginTests(unittest.TestCase):
     """Bug 8 (install-test run 48130405799): wait_login() hardcoded
@@ -788,6 +804,66 @@ class WaitLoginTests(unittest.TestCase):
                 driver.wait_login(vm, 300)
         self.assertIn("serial login prompt never appeared",
                       str(cm.exception))
+
+
+class VmRunEchoTests(unittest.TestCase):
+    """Bug 9: VM.run() runs the real method (unbound) against
+    SerialFakeVM's canned transcript. The marker is pinned via
+    secrets.token_hex so the transcripts can contain it."""
+
+    MARKER = "__END__QGT1B2FD86D"
+    SENT = "systemctl is-active gdm; echo __RC__=$?; echo " + MARKER
+
+    def _run(self, vm, cmd="systemctl is-active gdm"):
+        with mock.patch.object(driver.secrets, "token_hex",
+                               return_value="1b2fd86d"):
+            return driver.VM.run(vm, cmd)
+
+    def test_rerendered_tail_fragment_skipped(self):
+        # The real serial.log from run 48445777152, from the echo to
+        # the marker line (OSC prompt sequences omitted — they strip
+        # to nothing): cursor up + 79 cursor-forwards + erase +
+        # re-printed `D`, then the bracketed-paste-off newline.
+        reply = (
+            "systemctl is-active gdm; echo __RC__=$?; echo "
+            "__END__QGT1B2FD86D \n"
+            "\x1b[A" + "\x1b[C" * 79 + "\x1b[KD\n"
+            "\x1b[?2004l\n"
+            "active\n__RC__=0\n" + self.MARKER + "\n")
+        vm = SerialFakeVM("live@faseela:~$ ", replies=[reply])
+        rc, out = self._run(vm)
+        self.assertEqual((rc, out), (0, "active"))
+        self.assertEqual(vm.sent, [self.SENT + "\n"])
+
+    def test_wrapped_echo_split_marker(self):
+        # Narrower terminal: the echo wraps mid-marker, so the
+        # marker's last char lands on the next line.
+        reply = (
+            "systemctl is-active gdm; echo __RC__=$?; echo "
+            "__END__QGT1B2FD86\n"
+            "D\nactive\n__RC__=0\n" + self.MARKER + "\n")
+        vm = SerialFakeVM("live@faseela:~$ ", replies=[reply])
+        self.assertEqual(self._run(vm), (0, "active"))
+
+    def test_prompt_prefixed_wrapped_echo(self):
+        # The shell prompt lands in the same line as the echo (offset
+        # taken before it was printed): strip it, then accumulate.
+        reply = (
+            "live@faseela:~$ systemctl is-active gdm; echo __RC__=$?; "
+            "echo __END__QGT1B2FD86\n"
+            "D\nactive\n__RC__=0\n" + self.MARKER + "\n")
+        vm = SerialFakeVM("", replies=[reply])
+        self.assertEqual(self._run(vm), (0, "active"))
+
+    def test_plain_echo_and_multiline_output_unchanged(self):
+        reply = self.SENT + "\nfoo\nbar\n__RC__=0\n" + self.MARKER + "\n"
+        vm = SerialFakeVM("live@faseela:~$ ", replies=[reply])
+        self.assertEqual(self._run(vm), (0, "foo\nbar"))
+
+    def test_nonzero_rc_still_parsed(self):
+        reply = self.SENT + "\n__RC__=3\n" + self.MARKER + "\n"
+        vm = SerialFakeVM("live@faseela:~$ ", replies=[reply])
+        self.assertEqual(self._run(vm), (3, ""))
 
 
 class FirefoxCheckTests(unittest.TestCase):

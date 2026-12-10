@@ -102,6 +102,10 @@ ANSI_RE = re.compile(
     r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])"
 )
 
+# Serial shell prompt, e.g. `live@faseela:~$ ` — VM.run() strips it
+# from the first line before matching the echoed command (below).
+_SERIAL_PROMPT_RE = re.compile(r"^\S+@\S+:\S*[#$] ")
+
 KEYMAP = {
     " ": "spc", "-": "minus", "/": "slash", ".": "dot", ",": "comma",
     ";": "semicolon", "'": "apostrophe", "=": "equal",
@@ -686,17 +690,53 @@ class VM:
                 if line.strip() == end:
                     rc = -1
                     out_lines: list[str] = []
-                    for j, ln in enumerate(lines[:i]):
+                    # Skip the echoed command. The serial terminal
+                    # re-renders the long echo (cursor movements +
+                    # 80-col wrap), so after strip_ansi it can span
+                    # several leading lines instead of one: accumulate
+                    # stripped lines while they extend the sent line
+                    # (stripping a leading shell prompt from line 0),
+                    # and drop a re-rendered duplicate of the echo's
+                    # tail. Run 48445777152 is the worked example:
+                    # line 0 held the whole sent line and line 1 was
+                    # a lone `D` — the marker's last char, re-printed
+                    # after the cursor movements — which the old
+                    # single-line skip let through as output, so the
+                    # exact-match `gdm active` check failed on
+                    # `D\n\nactive` while GDM was up. A genuine
+                    # output line is only eaten by the tail rule if it
+                    # is exactly a suffix of the sent line (which ends
+                    # in the random marker) — no driver probe does
+                    # that.
+                    sent = f"{cmd}; echo __RC__=$?; echo {end}"
+                    acc = ""
+                    j = 0
+                    while j < i:
+                        s = lines[j].strip()
+                        if j == 0:
+                            s = _SERIAL_PROMPT_RE.sub("", s, count=1)
+                        if sent.startswith(acc + s):
+                            acc += s
+                            j += 1
+                            continue
+                        if acc == sent and s and sent.endswith(s):
+                            j += 1
+                            continue
+                        if j == 0 and end in lines[0]:
+                            # Echo line whose prompt the regex did not
+                            # strip: it still holds the whole sent
+                            # line, since it contains the full marker.
+                            acc = sent
+                            j = 1
+                            continue
+                        break
+                    for ln in lines[j:i]:
                         s = ln.strip()
                         if s.startswith("__RC__="):
                             try:
                                 rc = int(s[len("__RC__="):])
                             except ValueError:
                                 rc = -1
-                            continue
-                        # The first line is the echoed command (it
-                        # contains the marker text) — never output.
-                        if j == 0 and end in ln:
                             continue
                         out_lines.append(ln)
                     return rc, "\n".join(out_lines).strip("\n")
