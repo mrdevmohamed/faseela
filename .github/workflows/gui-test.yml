@@ -3,14 +3,14 @@ name: GUI test (QEMU)
 # Boots each ISO in QEMU and checks the graphical session the way the
 # local round-12 retest did — greeter paints, login works, desktop
 # paints, theme, audio, apps — instead of the boot-test smoke test
-# (which only proves a login prompt). One job per flavor, all six in
+# (which only proves a login prompt). One job per flavor, all seven in
 # parallel, so a full round no longer runs one flavor at a time on the
 # local single-VM host.
 #
 #   * dispatch: Actions > GUI test (QEMU) > Run workflow. Give the
 #     Build ISO (CD) run id to test, or leave it empty for the latest
 #     successful run on master. `flavors` limits the round
-#     (e.g. "iso-xfce iso-sway"); empty tests all six.
+#     (e.g. "iso-xfce iso-sway"); empty tests all seven.
 #   * automatic: runs when Build ISO (CD) finishes successfully on
 #     master, testing the ISOs it just built.
 #
@@ -34,7 +34,7 @@ on:
         type: string
         default: ""
       flavors:
-        description: "Flavors to test, space-separated (e.g. 'iso-xfce iso-sway'; empty = all six)"
+        description: "Flavors to test, space-separated (e.g. 'iso-xfce iso-sway'; empty = all seven)"
         type: string
         default: ""
   workflow_run:
@@ -82,7 +82,7 @@ jobs:
           # dispatch with `outputs=iso-xfce`, or a flavor job that failed or
           # was cancelled. Only flavors whose `out-<flavor>` artifact exists
           # (and has not expired) can be tested — the matrix is built from
-          # that list, never from a fixed set of six.
+          # that list, never from a fixed set of seven.
           PRESENT="$(gh api --paginate \
             "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100" \
             --jq '.artifacts[] | select((.expired | not) and (.name | startswith("out-iso-"))) | .name | ltrimstr("out-")' \
@@ -102,6 +102,7 @@ jobs:
               "iso-mate": "faseela-mate-x86_64.iso",
               "iso-cinnamon": "faseela-cinnamon-x86_64.iso",
               "iso-cosmic": "faseela-cosmic-x86_64.iso",
+              "iso-gnome": "faseela-gnome-x86_64.iso",
               "iso-nogui": "faseela-x86_64.iso",
           }
           requested = sys.argv[1].split()
