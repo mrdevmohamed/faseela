@@ -129,6 +129,7 @@ class FakeVM:
         self.checks: list[dict] = []
         self.shots: list[str] = []
         self.keys: list[str] = []
+        self.typed: list[str] = []
         self.out = Path(tmp or tempfile.mkdtemp())
         self._run_script = list(run_script or [])
         self.probe_outputs: list[str] = []
@@ -161,6 +162,9 @@ class FakeVM:
 
     def sendkey(self, key, hold_ms=500):
         self.keys.append(key)
+
+    def type_text(self, text):
+        self.typed.append(text)
 
     def check(self, name, ok, detail=""):
         self.checks.append({"name": name, "ok": bool(ok), "detail": detail})
@@ -321,6 +325,70 @@ class GnomeFakeVM(FakeVM):
         if "pgrep" in cmd:
             return 0, "yes"
         return 0, ""
+
+
+class KdeFakeVM(FakeVM):
+    """FakeVM that answers KDE guest probes by command content
+    (same style as FakeVM's lightdm/xprobe special cases)."""
+
+    def run(self, cmd, timeout=60):
+        self.commands.append(cmd)
+        if "systemctl is-active sddm" in cmd:
+            return 0, "active"
+        if "WAYLAND_DISPLAY" in cmd:
+            return 0, "wayland-0\n"
+        if "XDG_SESSION_DESKTOP" in cmd:
+            return 0, "KDE\n"
+        if "LockedHint" in cmd:
+            return 0, "LockedHint=no"
+        if "-p Type" in cmd:
+            return 0, "Type=wayland"
+        if "lock-session" in cmd:
+            return 0, "locked"
+        if "/etc/pam.d/sddm" in cmd:
+            return 0, "yes"
+        if "kdeglobals" in cmd:
+            return 0, "Name=BreezeDark\nTheme=Faseela\n"
+        if "command -v firefox" in cmd:
+            return 0, "/usr/bin/firefox"
+        if "NetworkManager" in cmd:
+            return 0, "NM=active EN=enabled ND=inactive NDE=disabled"
+        if "systemctl --failed" in cmd:
+            return 0, ""
+        if "gtk-theme" in cmd:
+            return 0, "'Faseela-Dark'\n'Faseela'\n"
+        if "pactl info" in cmd:
+            return 0, "AUDIO-OK"
+        if "pgrep" in cmd:
+            return 0, "yes"
+        return 0, ""
+
+
+class KdePollingFakeVM(KdeFakeVM):
+    """KdeFakeVM whose wait_shot polls scripted frames with the real
+    predicate, like VM.wait_shot — frames that never satisfy it fail."""
+
+    def __init__(self, frames, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.frames = list(frames)
+
+    def wait_shot(self, predicate, timeout, interval, label):
+        for i, stats in enumerate(self.frames, 1):
+            if predicate(stats):
+                return True, stats, f"poll-{label}-{i}"
+        return False, self.frames[-1], f"poll-{label}-{len(self.frames)}"
+
+
+class SteppedClock:
+    """time.monotonic() replacement returning scripted values, so a
+    deadline loop can be driven through exactly the polls a test
+    wants (past the end it stays far in the future)."""
+
+    def __init__(self, values):
+        self._it = iter(values)
+
+    def __call__(self):
+        return next(self._it, 1e9)
 
 
 class PollingFakeVM(GnomeFakeVM):
@@ -601,6 +669,281 @@ class GnomeTests(unittest.TestCase):
         with mock.patch.object(driver.time, "sleep", lambda _s: None):
             vm = LockedHintYesVM()
             driver.test_gnome(vm)
+        check = self._check("lock screen unlocks with empty password", vm)
+        self.assertTrue(check["ok"])
+        self.assertIn("LockedHint=yes", check["detail"])
+
+
+class KdeTests(unittest.TestCase):
+    """iso-kde driver support, modelled on test_gnome (Wayland),
+    not test_x11. No QEMU, no network: sleeps are stubbed out, so
+    the full-flow test exercises wiring, not wall-clock waits."""
+
+    def _check(self, name, vm):
+        return next(c for c in vm.checks if c["name"] == name)
+
+    def test_flavors_entry(self):
+        self.assertEqual(driver.FLAVORS["iso-kde"],
+                         ("kde", driver.test_kde))
+        self.assertIn("iso-kde", sorted(driver.FLAVORS))
+        # Modelled on test_gnome, not aliased to it (and not X11).
+        self.assertIsNot(driver.test_kde, driver.test_gnome)
+        self.assertIsNot(driver.test_kde, driver.test_cosmic)
+        self.assertIsNot(driver.test_kde, driver.test_x11)
+
+    def test_no_screensaver_entry(self):
+        # Plasma's lock is kscreenlocker, not a separate saver, and
+        # the X11 gsettings pair cannot gate it — the driver disables
+        # idle auto-lock via kscreenlockerrc instead — so iso-kde
+        # must NOT be in _SCREENSAVER and the helpers must be no-ops
+        # for it.
+        self.assertNotIn("iso-kde", driver._SCREENSAVER)
+        vm = FakeVM()
+        driver._set_screensaver(vm, "iso-kde", False)
+        driver._deactivate_screensaver(vm, "iso-kde")
+        self.assertEqual(vm.commands, [])
+
+    def test_autolock_helper(self):
+        vm = FakeVM()
+        driver._set_kde_autolock(vm, False)
+        self.assertEqual(len(vm.commands), 1)
+        self.assertIn("kscreenlockerrc", vm.commands[0])
+        self.assertIn("Autolock=false", vm.commands[0])
+        self.assertIn("org.kde.screensaver.configure", vm.commands[0])
+        driver._set_kde_autolock(vm, True)
+        self.assertIn("Autolock=true", vm.commands[1])
+        # No kwriteconfig6 dependency: plain shell + dbus-send.
+        self.assertNotIn("kwriteconfig", "\n".join(vm.commands))
+        self.assertNotIn("qdbus", "\n".join(vm.commands))
+
+    def test_wayland_display_read_from_shell_environ(self):
+        # Fixture is the guest command's output AFTER its
+        # `grep ^WAYLAND_DISPLAY= | cut -d= -f2` (bare display name).
+        vm = FakeVM(run_script=["wayland-0\n"])
+        self.assertEqual(driver.kde_wayland_display(vm), "wayland-0")
+        self.assertIn("kwin_wayland", vm.commands[0])
+        self.assertIn("environ", vm.commands[0])
+        # Whatever the session reports is used, not a hardcoded name.
+        vm = FakeVM(run_script=["wayland-1\n"])
+        self.assertEqual(driver.kde_wayland_display(vm), "wayland-1")
+        # Unreadable -> the session compositor's usual name.
+        vm = FakeVM(run_script=[""])
+        self.assertEqual(driver.kde_wayland_display(vm), "wayland-0")
+
+    def test_kde_theme_check(self):
+        vm = KdeFakeVM()
+        ok, detail = driver.kde_theme_check(vm)
+        self.assertTrue(ok, detail)
+        self.assertIn("BreezeDark", detail)
+        self.assertIn("Faseela-Dark", detail)
+        # Plasma side wrong -> fails even when GTK is right.
+        vm = FakeVM(run_script=["Name=BreezeLight\nTheme=Papirus\n",
+                                "'Faseela-Dark'\n'Faseela'\n"])
+        ok, _ = driver.kde_theme_check(vm)
+        self.assertFalse(ok)
+        self.assertIn("kdeglobals", vm.commands[0])
+
+    def test_greeter_login_sddm_autologin_path(self):
+        with mock.patch.object(driver.time, "sleep", lambda _s: None):
+            vm = KdeFakeVM()
+            self.assertTrue(driver.greeter_login_sddm(vm))
+        self.assertIn("systemctl is-active sddm", vm.commands[0])
+        # Autologin: no greeter, no keys, no greeter-paints check.
+        self.assertEqual(vm.keys, [])
+        self.assertEqual(vm.typed, [])
+        self.assertFalse(any(c["name"] == "greeter paints"
+                             for c in vm.checks))
+        check = self._check("sddm autologin starts a session", vm)
+        self.assertTrue(check["ok"])
+        self.assertIn("live session on seat0", check["detail"])
+        # The session-manager probe is pgrep -f over the Plasma
+        # session binaries (kwin_wayland / plasmashell / ksmserver),
+        # bracketed so it cannot match its own command line.
+        probe = next(c for c in vm.commands if "loginctl" in c)
+        self.assertIn("[k]win_wayland", probe)
+        self.assertIn("[p]lasmashell", probe)
+        self.assertIn("[k]smserver", probe)
+
+    def test_greeter_login_sddm_inactive(self):
+        vm = FakeVM(run_script=["inactive"])
+        self.assertFalse(driver.greeter_login_sddm(vm))
+        check = self._check("greeter: sddm active", vm)
+        self.assertFalse(check["ok"])
+        self.assertEqual(vm.keys, [])
+        self.assertFalse(any(c["name"] == "sddm autologin starts a session"
+                             for c in vm.checks))
+
+    def test_greeter_login_sddm_autologin_fails_then_greeter_login(self):
+        # Autologin failed (SDDM fell back to the greeter): the
+        # session poll answers "no" until the autologin deadline
+        # passes, then the greeter login succeeds. The autologin
+        # check must still fail — manual login must not mask that
+        # the shipped live behavior broke — while the greeter-login
+        # check passes. The clock is stepped: the autologin poll
+        # runs once, then the deadline is already past.
+        class AutologinFailsVM(KdeFakeVM):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.polls = 0
+
+            def run(self, cmd, timeout=60):
+                if "list-sessions --no-legend" in cmd:
+                    self.polls += 1
+                    if self.polls <= 1:
+                        self.commands.append(cmd)
+                        return 0, "no"
+                return super().run(cmd, timeout)
+
+        clock = SteppedClock([0.0, 0.0, 1000.0,  # autologin: compute, check, check
+                              1000.0, 1000.0])   # greeter login: compute, check
+        with mock.patch.object(driver.time, "sleep", lambda _s: None), \
+                mock.patch.object(driver.time, "monotonic", clock):
+            vm = AutologinFailsVM()
+            self.assertTrue(driver.greeter_login_sddm(vm))
+        self.assertFalse(
+            self._check("sddm autologin starts a session", vm)["ok"])
+        self.assertTrue(self._check("greeter paints", vm)["ok"])
+        self.assertTrue(
+            self._check("sddm greeter login starts a session", vm)["ok"])
+        # Type `live`, then two Enters: username, empty password.
+        self.assertEqual(vm.typed, ["live"])
+        self.assertEqual(vm.keys, ["ret", "ret"])
+
+    def test_greeter_login_sddm_never_paints(self):
+        # Autologin never starts a session AND the greeter never
+        # paints: fail fast (the stepped clock ends the autologin
+        # poll after one "no" — the real 180 s deadline would spin
+        # the test for three minutes).
+        class NoSessionVM(KdePollingFakeVM):
+            def run(self, cmd, timeout=60):
+                if "list-sessions --no-legend" in cmd:
+                    self.commands.append(cmd)
+                    return 0, "no"
+                return super().run(cmd, timeout)
+
+        clock = SteppedClock([0.0, 0.0, 1000.0])
+        with mock.patch.object(driver.time, "sleep", lambda _s: None), \
+                mock.patch.object(driver.time, "monotonic", clock):
+            vm = NoSessionVM([
+                PaintPredicateTests.BLACK_KERNEL_TEXT,
+                PaintPredicateTests.BLACK_KERNEL_TEXT,
+            ])
+            self.assertFalse(driver.greeter_login_sddm(vm))
+        self.assertFalse(self._check("greeter paints", vm)["ok"])
+        self.assertEqual(vm.keys, [])
+        self.assertEqual(vm.typed, [])
+
+    def test_kde_extras(self):
+        vm = KdeFakeVM()
+        driver.test_kde_extras(vm)
+        self.assertTrue(self._check("session type is wayland", vm)["ok"])
+        self.assertTrue(self._check("session desktop is KDE", vm)["ok"])
+
+    def test_kde_extras_x11_session_fails(self):
+        class X11VM(KdeFakeVM):
+            def run(self, cmd, timeout=60):
+                if "-p Type" in cmd:
+                    self.commands.append(cmd)
+                    return 0, "Type=x11"
+                return super().run(cmd, timeout)
+
+        vm = X11VM()
+        driver.test_kde_extras(vm)
+        self.assertFalse(self._check("session type is wayland", vm)["ok"])
+
+    def test_kde_extras_non_kde_desktop_fails(self):
+        class GnomeDesktopVM(KdeFakeVM):
+            def run(self, cmd, timeout=60):
+                if "XDG_SESSION_DESKTOP" in cmd:
+                    self.commands.append(cmd)
+                    return 0, "GNOME\n"
+                return super().run(cmd, timeout)
+
+        vm = GnomeDesktopVM()
+        driver.test_kde_extras(vm)
+        self.assertFalse(self._check("session desktop is KDE", vm)["ok"])
+
+    def test_full_kde_flow(self):
+        with mock.patch.object(driver.time, "sleep", lambda _s: None):
+            vm = KdeFakeVM()
+            driver.test_kde(vm)
+        self.assertEqual(
+            [c["name"] for c in vm.checks],
+            ["sddm autologin starts a session",
+             "desktop paints",
+             "session processes alive",
+             "audio stack answers (pactl/wpctl)",
+             "theme Faseela-Dark / Faseela",
+             "systemd: 0 failed units",
+             "NetworkManager active + enabled, networkd inactive",
+             "dolphin opens",
+             "konsole opens",
+             "firefox installed",
+             "firefox opens (firefox-bin alive)",
+             "PAM sddm + kde services exist (nullok)",
+             "lock screen paints",
+             "lock screen unlocks with empty password",
+             "session type is wayland",
+             "session desktop is KDE"])
+        self.assertTrue(all(c["ok"] for c in vm.checks))
+        # Autologin path: no greeter keys. A Shift wake before the
+        # lock shot, two Enters at the lock screen.
+        self.assertEqual(vm.keys, ["shift", "ret", "ret"])
+        self.assertEqual(vm.typed, [])
+        self.assertEqual(vm.shots, ["app-dolphin", "app-konsole",
+                                    "app-firefox", "lock-screen",
+                                    "after-unlock"])
+        joined = "\n".join(vm.commands)
+        self.assertIn("systemctl is-active sddm", joined)
+        self.assertIn("Autolock=false", joined)
+        self.assertIn("Autolock=true", joined)
+        self.assertIn("WAYLAND_DISPLAY=wayland-0", joined)
+        self.assertIn("MOZ_ENABLE_WAYLAND=1 firefox about:blank", joined)
+        self.assertIn("firefox-bin", joined)
+        self.assertIn("kdeglobals", joined)
+        self.assertIn("kwin_wayland", joined)
+        self.assertIn("plasmashell", joined)
+        self.assertIn("ksmserver", joined)
+        self.assertIn("kded6", joined)
+        self.assertIn("dolphin", joined)
+        self.assertIn("konsole", joined)
+        self.assertIn("/etc/pam.d/sddm", joined)
+        self.assertIn("/etc/pam.d/kde", joined)
+        # The session-manager probe is pgrep -f on the Plasma
+        # session binaries; the transient startplasma leader must
+        # not be probed, and no other flavor's session binary may
+        # appear.
+        self.assertIn("pgrep -u live -f '[k]win_wayland|[p]lasmashell|"
+                      "[k]smserver'", joined)
+        self.assertNotIn("startplasma", joined)
+        self.assertNotIn("gnome-session", joined)
+        # The lock awk takes the live session on seat0 explicitly —
+        # session numbering varies between boots.
+        self.assertIn("$3==\"live\" && $4==\"seat0\"", joined)
+        self.assertIn("lock-session", joined)
+        # KDE is Wayland + SDDM: nothing X11/LightDM/GDM-shaped may run.
+        self.assertNotIn("lightdm", joined)
+        self.assertNotIn("gdm", joined)
+        self.assertNotIn("xprobe", joined)
+        self.assertNotIn("wayland-1", joined)
+        self.assertNotIn("org.mate", joined)
+        self.assertNotIn("xfconf", joined)
+
+    def test_unlock_evidenced_by_frame_not_locked_hint(self):
+        # Same lesson as GNOME (proving run 48468454485): LockedHint
+        # is not unlock evidence — the after-unlock painted frame
+        # is. The unlock check must pass on a painted frame even if
+        # LockedHint (wrongly) still reads "yes".
+        class LockedHintYesVM(KdeFakeVM):
+            def run(self, cmd, timeout=60):
+                if "LockedHint" in cmd:
+                    self.commands.append(cmd)
+                    return 0, "LockedHint=yes"
+                return super().run(cmd, timeout)
+
+        with mock.patch.object(driver.time, "sleep", lambda _s: None):
+            vm = LockedHintYesVM()
+            driver.test_kde(vm)
         check = self._check("lock screen unlocks with empty password", vm)
         self.assertTrue(check["ok"])
         self.assertIn("LockedHint=yes", check["detail"])
@@ -1492,6 +1835,17 @@ class PlanMatrixTests(unittest.TestCase):
         r = self.run_plan("iso-cinnamon", "iso-cinnamon")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.matrix_of(r), ["iso-cinnamon"])
+
+    def test_kde_in_known_flavors(self):
+        # The iso-kde map entry: a run holding only out-iso-kde
+        # tests exactly iso-kde.
+        r = self.run_plan("", "iso-kde")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.matrix_of(r), ["iso-kde"])
+        self.assertIn("has_iso=true", r.stdout)
+        r = self.run_plan("iso-kde", "iso-kde")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.matrix_of(r), ["iso-kde"])
 
 
 class GuestMemFloorTests(unittest.TestCase):
