@@ -358,6 +358,19 @@ class KdeFakeVM(FakeVM):
     """FakeVM that answers KDE guest probes by command content
     (same style as FakeVM's lightdm/xprobe special cases)."""
 
+    def shot(self, name):
+        # Real VM.shot() always writes the PPM; the applet checks diff
+        # two shots, so the fake must write real files too. Flat colour
+        # changing per shot (unless changing_shots is False), so a
+        # region poll sees the popup open on its first poll.
+        self.shots.append(name)
+        self._shot_n = getattr(self, "_shot_n", 0) + 1
+        n = self._shot_n if getattr(self, "changing_shots", True) else 1
+        color = ((n * 37) % 256, (n * 91) % 256, (n * 53) % 256)
+        (self.out / f"{name}.ppm").write_bytes(
+            _ppm_bytes(64, 48, lambda x, y, c=color: c))
+        return {"distinct": 42, "black_pct": 12}
+
     def run(self, cmd, timeout=60):
         self.commands.append(cmd)
         if "systemctl is-active sddm" in cmd:
@@ -386,6 +399,12 @@ class KdeFakeVM(FakeVM):
             return 0, "'Faseela-Dark'\n'Faseela'\n"
         if "pactl info" in cmd:
             return 0, "AUDIO-OK"
+        if "invokeShortcut" in cmd:
+            return 0, "method return sender=:1.1\nSHORTCUT_RC=0"
+        if "command -v plasmawindowed" in cmd:
+            return 0, "/usr/bin/plasmawindowed"
+        if "/tmp/app-battery.log" in cmd:
+            return 0, ""
         if "pgrep" in cmd:
             return 0, "yes"
         return 0, ""
@@ -920,7 +939,7 @@ class KdeTests(unittest.TestCase):
 
     def test_full_kde_flow(self):
         with mock.patch.object(driver.time, "sleep", lambda _s: None):
-            vm = KdeFakeVM()
+            vm = AppletFakeVM()
             driver.test_kde(vm)
         self.assertEqual(
             [c["name"] for c in vm.checks],
@@ -936,18 +955,24 @@ class KdeTests(unittest.TestCase):
              "firefox installed",
              "firefox opens (firefox-bin alive)",
              "no QML shell-load errors (panel/overview load)",
+             "application launcher (kickoff) opens",
+             "power & battery applet opens",
              "PAM sddm + kde services exist (nullok)",
              "lock screen paints",
              "lock screen unlocks with empty password",
              "session type is wayland",
              "session desktop is KDE"])
         self.assertTrue(all(c["ok"] for c in vm.checks))
-        # Autologin path: no greeter keys. A Shift wake before the
-        # lock shot, two Enters at the lock screen.
-        self.assertEqual(vm.keys, ["shift", "ret", "ret"])
+        # Autologin path: no greeter keys. Esc closes the launcher
+        # after the kickoff check; a Shift wake before the lock shot,
+        # two Enters at the lock screen.
+        self.assertEqual(vm.keys, ["esc", "shift", "ret", "ret"])
         self.assertEqual(vm.typed, [])
         self.assertEqual(vm.shots, ["app-dolphin", "app-konsole",
-                                    "app-firefox", "lock-screen",
+                                    "app-firefox", "before-kickoff",
+                                    "poll-kickoff-1", "after-kickoff-close",
+                                    "before-battery", "poll-battery-1",
+                                    "after-battery-close", "lock-screen",
                                     "after-unlock"])
         joined = "\n".join(vm.commands)
         self.assertIn("systemctl is-active sddm", joined)
@@ -966,6 +991,10 @@ class KdeTests(unittest.TestCase):
         self.assertIn("/etc/pam.d/sddm", joined)
         self.assertIn("/etc/pam.d/kde", joined)
         self.assertIn("journalctl -b", joined)
+        self.assertIn("invokeShortcut", joined)
+        self.assertIn("activate application launcher", joined)
+        self.assertIn("plasmawindowed org.kde.plasma.battery", joined)
+        self.assertIn("pkill -x plasmawindowed", joined)
         # The session-manager probe is pgrep -f on the Plasma
         # session binaries; the transient startplasma leader must
         # not be probed, and no other flavor's session binary may
@@ -1038,6 +1067,220 @@ class QmlShellErrorsTests(unittest.TestCase):
         ok, detail = driver.qml_shell_errors(vm)
         self.assertFalse(ok)
         self.assertIn("milou", detail)
+
+
+def _ppm_bytes(w, h, fn):
+    """A tiny P6 PPM: fn(x, y) -> (r, g, b)."""
+    hdr = f"P6\n{w} {h}\n255\n".encode()
+    body = bytearray()
+    for y in range(h):
+        for x in range(w):
+            body += bytes(fn(x, y))
+    return hdr + bytes(body)
+
+
+class AppletFakeVM(KdeFakeVM):
+    """KdeFakeVM for the applet checks: scripted journal + battery log
+    and scripted dbus-send result. shot() (inherited) writes real PPMs
+    whose flat colour changes every shot, so a region poll sees the
+    popup open on its first poll — or never, when changing_shots is
+    False."""
+
+    def __init__(self, *args, journal="", battery_log="",
+                 shortcut_rc=0, changing_shots=True, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.journal = journal
+        self.battery_log = battery_log
+        self.shortcut_rc = shortcut_rc
+        self.changing_shots = changing_shots
+
+    def run(self, cmd, timeout=60):
+        if "invokeShortcut" in cmd:
+            self.commands.append(cmd)
+            if self.shortcut_rc == 0:
+                return 0, "method return sender=:1.1\nSHORTCUT_RC=0"
+            return 1, ("Error org.freedesktop.DBus.Error.ServiceUnknown: "
+                       "The name org.kde.kglobalaccel was not provided\n"
+                       "SHORTCUT_RC=1")
+        if "journalctl -b" in cmd:
+            self.commands.append(cmd)
+            return 0, self.journal
+        if "/tmp/app-battery.log" in cmd:
+            self.commands.append(cmd)
+            return 0, self.battery_log
+        return super().run(cmd, timeout)
+
+
+class PpmRegionChangedTests(unittest.TestCase):
+    """Region-diff helper: the applet checks judge 'it opened' by a
+    pixel change in the popup's region, never by the process alone."""
+
+    def _write(self, tmp, name, w, h, fn):
+        p = Path(tmp) / name
+        p.write_bytes(_ppm_bytes(w, h, fn))
+        return p
+
+    def test_identical_frames_do_not_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a = self._write(tmp, "a.ppm", 64, 48, lambda x, y: (10, 20, 30))
+            b = self._write(tmp, "b.ppm", 64, 48, lambda x, y: (10, 20, 30))
+            frac, _ = driver.ppm_region_changed(a, b, (0.0, 0.0, 1.0, 1.0))
+            self.assertEqual(frac, 0.0)
+
+    def test_change_inside_box_counts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a = self._write(tmp, "a.ppm", 64, 48, lambda x, y: (10, 20, 30))
+            b = self._write(tmp, "b.ppm", 64, 48,
+                            lambda x, y: (200, 20, 30) if x < 32 else (10, 20, 30))
+            frac, _ = driver.ppm_region_changed(a, b, (0.0, 0.0, 0.5, 1.0))
+            self.assertGreater(frac, 0.9)
+
+    def test_change_outside_box_does_not_count(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a = self._write(tmp, "a.ppm", 64, 48, lambda x, y: (10, 20, 30))
+            b = self._write(tmp, "b.ppm", 64, 48,
+                            lambda x, y: (200, 20, 30) if x >= 32 else (10, 20, 30))
+            frac, _ = driver.ppm_region_changed(a, b, (0.0, 0.0, 0.5, 1.0))
+            self.assertEqual(frac, 0.0)
+
+    def test_small_change_below_threshold_does_not_count(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a = self._write(tmp, "a.ppm", 64, 48, lambda x, y: (100, 100, 100))
+            b = self._write(tmp, "b.ppm", 64, 48, lambda x, y: (110, 100, 100))
+            frac, _ = driver.ppm_region_changed(a, b, (0.0, 0.0, 1.0, 1.0))
+            self.assertEqual(frac, 0.0)
+
+    def test_missing_file_is_zero_not_an_exception(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a = self._write(tmp, "a.ppm", 64, 48, lambda x, y: (10, 20, 30))
+            frac, detail = driver.ppm_region_changed(
+                a, Path(tmp) / "nope.ppm", (0.0, 0.0, 1.0, 1.0))
+            self.assertEqual(frac, 0.0)
+            self.assertIn("unreadable", detail)
+
+    def test_different_sizes_are_zero(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a = self._write(tmp, "a.ppm", 64, 48, lambda x, y: (10, 20, 30))
+            b = self._write(tmp, "b.ppm", 32, 48, lambda x, y: (10, 20, 30))
+            frac, detail = driver.ppm_region_changed(
+                a, b, (0.0, 0.0, 1.0, 1.0))
+            self.assertEqual(frac, 0.0)
+            self.assertIn("size changed", detail)
+
+
+class KickoffTests(unittest.TestCase):
+    """Bug 13 (gui-test 48681147573 passed 17/17 without ever opening
+    kickoff; Jana found it broken live 2026-12-11): the launcher must
+    be opened for real, and the check must fail when the menu never
+    appears — not pass on the absence of an error dialog alone."""
+
+    COREADDONS_LINE = (
+        "Dec 11 00:35:11 faseela plasmashell[465]: "
+        "qrc:/qt/qml/plasma/applet/org/kde/plasma/kickoff/Header.qml:18:1: "
+        "module \"org.kde.coreaddons\" is not installed\n")
+
+    def _run(self, vm):
+        with mock.patch.object(driver.time, "sleep", lambda _s: None):
+            return driver.kickoff_opens(vm)
+
+    def test_menu_opens_and_journal_clean_passes(self):
+        ok, detail = self._run(AppletFakeVM())
+        self.assertTrue(ok, detail)
+        self.assertIn("region changed", detail)
+
+    def test_coreaddons_error_fails(self):
+        ok, detail = self._run(AppletFakeVM(journal=self.COREADDONS_LINE))
+        self.assertFalse(ok)
+        self.assertIn("coreaddons", detail)
+
+    def test_shortcut_failure_fails(self):
+        ok, detail = self._run(AppletFakeVM(shortcut_rc=1))
+        self.assertFalse(ok)
+        self.assertIn("invokeShortcut failed", detail)
+
+    def test_menu_never_opens_fails(self):
+        clock = SteppedClock(list(range(0, 200, 10)))
+        with mock.patch.object(driver.time, "sleep", lambda _s: None), \
+                mock.patch.object(driver.time, "monotonic", clock):
+            ok, detail = driver.kickoff_opens(
+                AppletFakeVM(changing_shots=False))
+        self.assertFalse(ok)
+        self.assertIn("never opened", detail)
+
+    def test_error_dialog_still_closes_the_menu(self):
+        # Even on failure the menu/dialog is dismissed with Esc, so the
+        # lock-flow screenshots that follow stay clean.
+        vm = AppletFakeVM(journal=self.COREADDONS_LINE)
+        ok, _ = self._run(vm)
+        self.assertFalse(ok)
+        self.assertIn("esc", vm.keys)
+        self.assertIn("after-kickoff-close", vm.shots)
+
+
+class BatteryTests(unittest.TestCase):
+    """Bug 13 (same run): the battery applet must be opened for real.
+    Its QML errors go to plasmawindowed's stderr, not the journal, so
+    the log file is the error signal."""
+
+    COREADDONS_LINE = (
+        "qrc:/qt/qml/plasma/applet/org/kde/plasma/battery/main.qml:15:1: "
+        "module \"org.kde.coreaddons\" is not installed\n")
+
+    def _run(self, vm):
+        with mock.patch.object(driver.time, "sleep", lambda _s: None):
+            return driver.battery_applet_opens(vm, "wayland-0")
+
+    def test_window_opens_and_logs_clean_passes(self):
+        ok, detail = self._run(AppletFakeVM())
+        self.assertTrue(ok, detail)
+        self.assertIn("region changed", detail)
+
+    def test_coreaddons_error_in_log_fails(self):
+        ok, detail = self._run(
+            AppletFakeVM(battery_log=self.COREADDONS_LINE))
+        self.assertFalse(ok)
+        self.assertIn("coreaddons", detail)
+
+    def test_coreaddons_error_in_journal_fails(self):
+        ok, detail = self._run(AppletFakeVM(journal=self.COREADDONS_LINE))
+        self.assertFalse(ok)
+        self.assertIn("coreaddons", detail)
+
+    def test_no_display_fails_fast(self):
+        # A dead session must not burn the whole plasmawindowed wait.
+        with mock.patch.object(driver.time, "sleep", lambda _s: None):
+            ok, detail = driver.battery_applet_opens(AppletFakeVM(), "")
+        self.assertFalse(ok)
+        self.assertIn("no live Wayland display", detail)
+
+    def test_plasmawindowed_missing_fails(self):
+        class NoWindowedVM(AppletFakeVM):
+            def run(self, cmd, timeout=60):
+                if "command -v plasmawindowed" in cmd:
+                    self.commands.append(cmd)
+                    return 0, "none"
+                return super().run(cmd, timeout)
+
+        ok, detail = self._run(NoWindowedVM())
+        self.assertFalse(ok)
+        self.assertIn("plasmawindowed not installed", detail)
+
+    def test_window_never_opens_fails(self):
+        clock = SteppedClock(list(range(0, 400, 10)))
+        with mock.patch.object(driver.time, "sleep", lambda _s: None), \
+                mock.patch.object(driver.time, "monotonic", clock):
+            ok, detail = driver.battery_applet_opens(
+                AppletFakeVM(changing_shots=False), "wayland-0")
+        self.assertFalse(ok)
+        self.assertIn("never opened", detail)
+
+    def test_window_is_killed_afterwards(self):
+        vm = AppletFakeVM()
+        ok, _ = self._run(vm)
+        self.assertTrue(ok)
+        self.assertIn("pkill -x plasmawindowed",
+                      "\n".join(vm.commands))
+        self.assertIn("after-battery-close", vm.shots)
 
 
 class DumpProbesTests(unittest.TestCase):
