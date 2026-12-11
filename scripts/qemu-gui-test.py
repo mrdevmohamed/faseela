@@ -57,6 +57,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import select
 import socket
 import subprocess
@@ -1546,6 +1547,53 @@ def battery_applet_opens(vm: VM, display: str) -> tuple[bool, str]:
     return True, f"battery window opened (region changed {fraction:.1%})"
 
 
+# Session-environment variables a serial-launched app needs to
+# behave like one launched from the session (see
+# _session_env_prefix): the Qt platform theme and the config-dir
+# list. Nothing else is copied — WAYLAND_DISPLAY is already passed
+# explicitly, and the rest of the session env is either per-process
+# (DBUS_SESSION_BUS_ADDRESS is re-exported by the launchers) or
+# must not leak into the harness's own probes.
+_SESSION_ENV_KEYS = ("QT_QPA_PLATFORMTHEME", "XDG_CONFIG_DIRS")
+
+
+def _proc_environ(vm: VM, proc: str, keys: tuple[str, ...]) -> dict[str, str]:
+    """KEY=VALUE lines for `keys` from a process's /proc environ.
+
+    Same user `live`, so /proc/<pid>/environ is readable from the
+    serial console — the same trick kde_wayland_display uses. Only
+    non-empty values are returned; a dead process (or an unreadable
+    environ) yields an empty dict, never an exception. Callers treat
+    a missing key as "unset", never as a failure."""
+    pattern = "|".join(keys)
+    _rc, out = vm.run(
+        f"S=$(pgrep -u live -x {proc} | head -n1); "
+        "tr '\\0' '\\n' < /proc/$S/environ 2>/dev/null | "
+        f"grep -E '^({pattern})='", timeout=60)
+    found: dict[str, str] = {}
+    for line in out.splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            if key in keys and value and key not in found:
+                found[key] = value
+    return found
+
+
+def _session_env_prefix(vm: VM, proc: str) -> str:
+    """`export ...; ` prefix copying the session env for one app
+    launch, or "" when the session process (or the vars) is absent.
+
+    Only the _SESSION_ENV_KEYS allowlist is copied, each value
+    shell-quoted, so a weird value cannot break the launch command
+    or inject a second command."""
+    env = _proc_environ(vm, proc, _SESSION_ENV_KEYS)
+    if not env:
+        return ""
+    parts = [f"{key}={shlex.quote(env[key])}" for key in _SESSION_ENV_KEYS
+             if key in env]
+    return "export " + " ".join(parts) + "; "
+
+
 def _kde_session_diagnostics(vm: VM) -> str:
     """Session-effective theme values, for the detail string. The
     local QEMU probe died three times on cell reboots, so this GUI
@@ -1556,21 +1604,17 @@ def _kde_session_diagnostics(vm: VM) -> str:
     for ColorScheme / Name / Icons Theme with the session's dirs
     (the serial shell lacks them, so plain kreadconfig6 would read
     the wrong files), and checks the platform-theme plugin and the
-    breeze style exist. Anything unreadable is reported as such, so
-    a missing tool never masks the visual verdict."""
-    qt = "unset"
-    xdg = ""
-    _rc, out = vm.run(
-        "S=$(pgrep -u live -x plasmashell | head -n1); "
-        "tr '\\0' '\\n' < /proc/$S/environ 2>/dev/null | "
-        "grep -E '^(QT_QPA_PLATFORMTHEME|XDG_CONFIG_DIRS)='", timeout=60)
-    for line in out.splitlines():
-        if "=" in line:
-            key, value = line.split("=", 1)
-            if key == "QT_QPA_PLATFORMTHEME" and value:
-                qt = value
-            elif key == "XDG_CONFIG_DIRS" and value:
-                xdg = value
+    breeze style exist. It ALSO reads Dolphin's own environ: the
+    session can be correct while the app is not — apps are launched
+    from the serial console (see _session_env_prefix), so Dolphin's
+    vars are the decisive ones. Anything unreadable is reported as
+    such, so a missing tool never masks the visual verdict."""
+    senv = _proc_environ(vm, "plasmashell", _SESSION_ENV_KEYS)
+    qt = senv.get("QT_QPA_PLATFORMTHEME", "unset")
+    xdg = senv.get("XDG_CONFIG_DIRS", "")
+    denv = _proc_environ(vm, "dolphin", _SESSION_ENV_KEYS)
+    dqt = denv.get("QT_QPA_PLATFORMTHEME", "unset")
+    dxdg = denv.get("XDG_CONFIG_DIRS", "unset")
     prefix = f"XDG_CONFIG_DIRS='{xdg}' " if xdg else ""
     _rc, out = vm.run(
         f"{prefix}kreadconfig6 --group General --key ColorScheme; "
@@ -1617,7 +1661,9 @@ def _kde_session_diagnostics(vm: VM) -> str:
     return (f"ColorScheme={cs} Name={name} Icons={theme} "
             f"QT_QPA_PLATFORMTHEME={qt} "
             f"XDG_CONFIG_DIRS={xdg or 'unset'} "
-            f"platformtheme={pt} breeze={br}")
+            f"platformtheme={pt} breeze={br} "
+            f"dolphinQT_QPA_PLATFORMTHEME={dqt} "
+            f"dolphinXDG_CONFIG_DIRS={dxdg}")
 
 
 def dolphin_dark_with_icons(vm: VM) -> tuple[bool, str]:
@@ -1721,7 +1767,8 @@ def launch_x11_app(vm: VM, cmd: str, proc: str, label: str,
 
 def launch_wayland_app(vm: VM, cmd: str, proc: str, label: str,
                        wait: int = APP_WAIT,
-                       display: str = "wayland-1") -> tuple[bool, str]:
+                       display: str = "wayland-1",
+                       session_proc: str | None = None) -> tuple[bool, str]:
     # `display` defaults to wayland-1 (cosmic-comp's socket). GNOME's
     # mutter takes the first free display name, normally wayland-0 —
     # callers that know the session's display (see
@@ -1731,11 +1778,22 @@ def launch_wayland_app(vm: VM, cmd: str, proc: str, label: str,
     # into a guessed display — the guess used to be wayland-0, the
     # GREETER's socket, so the app could never appear and each check
     # burned its whole 600 s wait (gui-test 48563325529).
+    #
+    # `session_proc` (e.g. "plasmashell" for KDE) copies the
+    # session's QT_QPA_PLATFORMTHEME / XDG_CONFIG_DIRS into the
+    # launch env: apps are started from the serial console, whose
+    # shell never sees the session env, so without this a
+    # driver-launched app runs with the platform theme unset even
+    # when the session has it (gui-test 48843572085: session
+    # QT_QPA_PLATFORMTHEME=kde, yet Dolphin still rendered light
+    # with no icons). Callers that do not pass it are unchanged.
     if not display:
         return False, "no live Wayland display (session is dead)"
     env = ("export XDG_RUNTIME_DIR=/run/user/1000 "
            f"WAYLAND_DISPLAY={display} "
            "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus; ")
+    if session_proc:
+        env = _session_env_prefix(vm, session_proc) + env
     return _launch_app(vm, env, cmd, proc, label, wait)
 
 
@@ -2765,8 +2823,12 @@ def test_kde(vm: VM) -> None:
     display = kde_wayland_display(vm)
     # Apps launch into the Wayland session from the serial console.
     # dolphin is the v1 file manager, konsole the v1 terminal.
+    # session_proc="plasmashell": a user launching from Kickoff gets
+    # the full session env, but the serial console has none of it —
+    # without the copy the apps run with QT_QPA_PLATFORMTHEME unset
+    # even on a fixed ISO (gui-test 48843572085).
     ok, d = launch_wayland_app(vm, "dolphin", "dolphin", "app-dolphin",
-                               display=display)
+                               display=display, session_proc="plasmashell")
     vm.check("dolphin opens", ok, d)
     # The process being alive is not the whole story (gui-test
     # 48804294013 passed 19/19 with Dolphin light inside and its
@@ -2774,7 +2836,7 @@ def test_kde(vm: VM) -> None:
     ok, d = dolphin_dark_with_icons(vm)
     vm.check("dolphin dark with icons", ok, d)
     ok, d = launch_wayland_app(vm, "konsole", "konsole", "app-konsole",
-                               display=display)
+                               display=display, session_proc="plasmashell")
     vm.check("konsole opens", ok, d)
     rc, out = vm.run("command -v firefox || echo none", timeout=60)
     vm.check("firefox installed", "none" not in out, out.strip())
@@ -2785,7 +2847,7 @@ def test_kde(vm: VM) -> None:
         # _firefox_diagnostics). MOZ_ENABLE_WAYLAND=1, as in test_sway.
         ok, d = launch_wayland_app(
             vm, "MOZ_ENABLE_WAYLAND=1 firefox about:blank", "firefox-bin",
-            "app-firefox", display=display)
+            "app-firefox", display=display, session_proc="plasmashell")
         vm.check("firefox opens (firefox-bin alive)", ok, d)
 
     # The shell can fail to load a view while every process stays

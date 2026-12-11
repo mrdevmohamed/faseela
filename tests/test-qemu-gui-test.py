@@ -1366,6 +1366,14 @@ class DolphinFakeVM(KdeFakeVM):
             return 0, ("QT_QPA_PLATFORMTHEME=kde\n"
                        "XDG_CONFIG_DIRS=/home/live/.config/kdedefaults:"
                        "/etc/xdg\n")
+        if "dolphin" in cmd and "environ" in cmd:
+            # Dolphin's OWN environ: the launched app inherits the
+            # session env once the launcher copies it (see
+            # _session_env_prefix).
+            self.commands.append(cmd)
+            return 0, ("QT_QPA_PLATFORMTHEME=kde\n"
+                       "XDG_CONFIG_DIRS=/home/live/.config/kdedefaults:"
+                       "/etc/xdg\n")
         if "kreadconfig6" in cmd:
             self.commands.append(cmd)
             return 0, "FaseelaDark\nFaseelaDark\nFaseela\n"
@@ -1391,6 +1399,19 @@ class DolphinNoKreadconfigVM(DolphinFakeVM):
                        "Name=FaseelaDark\n"
                        "[Icons]\n"
                        "Theme=Faseela\n")
+        return super().run(cmd, timeout)
+
+
+class DolphinUnsetEnvVM(DolphinFakeVM):
+    """The launch-env artifact (gui-test 48843572085): the SESSION
+    has QT_QPA_PLATFORMTHEME=kde, but Dolphin itself was launched
+    from the serial console without it, so its own environ is empty.
+    The detail must report the contrast, not hide it."""
+
+    def run(self, cmd, timeout=60):
+        if "dolphin" in cmd and "environ" in cmd:
+            self.commands.append(cmd)
+            return 0, ""
         return super().run(cmd, timeout)
 
 
@@ -1429,6 +1450,23 @@ class DolphinDarkWithIconsTests(unittest.TestCase):
                       "/etc/xdg", detail)
         self.assertIn("platformtheme=yes", detail)
         self.assertIn("breeze=yes", detail)
+        # Dolphin's OWN environ, next to the session's: after the
+        # launcher copies the session env, both must read kde.
+        self.assertIn("dolphinQT_QPA_PLATFORMTHEME=kde", detail)
+        self.assertIn("dolphinXDG_CONFIG_DIRS=/home/live/.config/"
+                      "kdedefaults:/etc/xdg", detail)
+
+    def test_dolphin_environ_unset_reported_alongside_session(self):
+        # The launch-env artifact (gui-test 48843572085): the frame
+        # is dark, so the check passes — but the detail must still
+        # show that Dolphin itself ran WITHOUT the session vars while
+        # the session had them. That contrast is the proof.
+        ok, detail = self._run(DolphinUnsetEnvVM(
+            [_dolphin_frame_bare, _dolphin_frame_dark_icons]))
+        self.assertTrue(ok, detail)
+        self.assertIn("QT_QPA_PLATFORMTHEME=kde", detail)
+        self.assertIn("dolphinQT_QPA_PLATFORMTHEME=unset", detail)
+        self.assertIn("dolphinXDG_CONFIG_DIRS=unset", detail)
 
     def test_dark_without_icons_fails(self):
         ok, detail = self._run(DolphinFakeVM(
@@ -1480,6 +1518,79 @@ class DolphinDarkWithIconsTests(unittest.TestCase):
         self.assertTrue(ok, detail)
         self.assertIn("ColorScheme=FaseelaDark", detail)
         self.assertIn("Icons=Faseela", detail)
+
+
+class SessionEnvLaunchTests(unittest.TestCase):
+    """The launch-env gap (gui-test 48843572085): apps are started
+    from the serial console, whose shell never sees the session env,
+    so driver-launched Dolphin ran with QT_QPA_PLATFORMTHEME unset
+    even though the session had it set (kde-session-0.1-8). The
+    launcher must copy the session's allowlisted vars into the
+    launch env — and only when they are actually present."""
+
+    def _launch(self, vm):
+        with mock.patch.object(driver.time, "sleep", lambda _s: None):
+            return driver.launch_wayland_app(
+                vm, "dolphin", "dolphin", "app-dolphin", wait=0.01,
+                display="wayland-0", session_proc="plasmashell")
+
+    def test_session_env_copied_into_launch(self):
+        vm = FakeVM(run_script=[
+            "QT_QPA_PLATFORMTHEME=kde\n"
+            "XDG_CONFIG_DIRS=/home/live/.config/kdedefaults:/etc/xdg\n"])
+        self._launch(vm)
+        # commands[0] is the session-environ probe, commands[1] the
+        # launch: the probe reads plasmashell's environ, the launch
+        # carries the vars ahead of the base env.
+        self.assertIn("plasmashell", vm.commands[0])
+        self.assertIn("environ", vm.commands[0])
+        self.assertTrue(
+            vm.commands[1].startswith(
+                "export QT_QPA_PLATFORMTHEME=kde "
+                "XDG_CONFIG_DIRS=/home/live/.config/kdedefaults:"
+                "/etc/xdg; "),
+            vm.commands[1])
+        self.assertIn("WAYLAND_DISPLAY=wayland-0", vm.commands[1])
+
+    def test_launch_unchanged_when_session_proc_absent(self):
+        # No session process (probe returns nothing): the launch
+        # must proceed with the base env only, no crash, no vars.
+        # (The probe command itself names the vars in its grep, so
+        # assert on the launch command, commands[1], not the probe.)
+        vm = FakeVM(run_script=[""])
+        self._launch(vm)
+        self.assertNotIn("QT_QPA_PLATFORMTHEME", vm.commands[1])
+        self.assertNotIn("XDG_CONFIG_DIRS", vm.commands[1])
+        self.assertIn("WAYLAND_DISPLAY=wayland-0", vm.commands[1])
+
+    def test_no_session_proc_means_no_probe(self):
+        # Callers that do not opt in (every other flavor) must not
+        # pay for — or be changed by — a session-environ probe.
+        with mock.patch.object(driver.time, "sleep", lambda _s: None):
+            vm = FakeVM()
+            driver.launch_wayland_app(vm, "nautilus", "nautilus",
+                                      "app-nautilus", wait=0.01,
+                                      display="wayland-0")
+        self.assertFalse(any("plasmashell" in c for c in vm.commands))
+        self.assertFalse(any("environ" in c for c in vm.commands))
+        self.assertIn("WAYLAND_DISPLAY=wayland-0", vm.commands[0])
+
+    def test_session_env_value_is_shell_quoted(self):
+        # A value with a space must not break the launch command or
+        # inject a second one: _session_env_prefix shell-quotes.
+        vm = FakeVM(run_script=[
+            "QT_QPA_PLATFORMTHEME=kde\n"
+            "XDG_CONFIG_DIRS=/tmp/a b:/etc/xdg\n"])
+        prefix = driver._session_env_prefix(vm, "plasmashell")
+        self.assertEqual(
+            prefix,
+            "export QT_QPA_PLATFORMTHEME=kde "
+            "XDG_CONFIG_DIRS='/tmp/a b:/etc/xdg'; ")
+
+    def test_session_env_prefix_empty_when_unset(self):
+        vm = FakeVM(run_script=[""])
+        self.assertEqual(driver._session_env_prefix(vm, "plasmashell"),
+                         "")
 
 
 class DumpProbesTests(unittest.TestCase):
