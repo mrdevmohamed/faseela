@@ -388,7 +388,7 @@ class KdeFakeVM(FakeVM):
         if "/etc/pam.d/sddm" in cmd:
             return 0, "yes"
         if "kdeglobals" in cmd:
-            return 0, "Name=BreezeDark\nTheme=Faseela\n"
+            return 0, "Name=FaseelaDark\nTheme=Faseela\n"
         if "command -v firefox" in cmd:
             return 0, "/usr/bin/firefox"
         if "NetworkManager" in cmd:
@@ -808,7 +808,7 @@ class KdeTests(unittest.TestCase):
         vm = KdeFakeVM()
         ok, detail = driver.kde_theme_check(vm)
         self.assertTrue(ok, detail)
-        self.assertIn("BreezeDark", detail)
+        self.assertIn("FaseelaDark", detail)
         self.assertIn("Faseela-Dark", detail)
         # Plasma side wrong -> fails even when GTK is right.
         vm = FakeVM(run_script=["Name=BreezeLight\nTheme=Papirus\n",
