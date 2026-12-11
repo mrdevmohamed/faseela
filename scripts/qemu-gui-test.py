@@ -1314,6 +1314,101 @@ def ppm_region_changed(before: Path, after: Path,
     return changed / sampled, f"{changed}/{sampled} pixels changed"
 
 
+# -- Dolphin dark-with-icons check ----------------------------------------
+# Bug (gui-test 48804294013 on ISO 48795226487, 19/19 PASS): the panel
+# and title bar are dark but Dolphin's main view, Places sidebar and
+# toolbar render LIGHT (white), and the Places/toolbar rows are
+# text-only — no icons anywhere (app-konsole.png, which captured
+# Dolphin because the driver's shot naming lags one step).
+_DOLPHIN_LAPIS = (15, 25, 108)  # Faseela wallpaper colour
+_DOLPHIN_INTERIOR_BOX = (0.40, 0.30, 0.70, 0.70)
+_DOLPHIN_DARK_LUM = 100
+_DOLPHIN_ICON_CELLS = 2
+
+
+def _ppm_box_stats(px: bytes, w: int, h: int,
+                   box: tuple[float, float, float, float],
+                   stride: int = 2) -> tuple[float, float]:
+    """Mean luminance and lapis share of sampled pixels in `box`
+    (fractions of w/h). Lapis = a pixel within +/-12 per channel of
+    (15, 25, 108), the Faseela wallpaper colour."""
+    x0i, x1i = int(w * box[0]), int(w * box[2])
+    y0i, y1i = int(h * box[1]), int(h * box[3])
+    lum_sum = 0.0
+    lapis = 0
+    n = 0
+    for y in range(y0i, y1i, stride):
+        for x in range(x0i, x1i, stride):
+            off = (y * w + x) * 3
+            r, g, b = px[off], px[off + 1], px[off + 2]
+            lum_sum += 0.299 * r + 0.587 * g + 0.114 * b
+            if (abs(r - _DOLPHIN_LAPIS[0]) <= 12
+                    and abs(g - _DOLPHIN_LAPIS[1]) <= 12
+                    and abs(b - _DOLPHIN_LAPIS[2]) <= 12):
+                lapis += 1
+            n += 1
+    if not n:
+        return 0.0, 0.0
+    return lum_sum / n, lapis / n
+
+
+def _dolphin_window_edge(px: bytes, w: int, h: int) -> int | None:
+    """Left content edge of the front window, or None when no window
+    covers the mid-height row. Scans that row for a run of 8
+    low-saturation (< 40) pixels, bridging gaps of up to 16
+    saturated pixels: the lapis wallpaper is saturated blue (~93)
+    and so is the gold palm, while window content — light or dark —
+    is low-saturation; the window's drop shadow is darkened lapis
+    and stays saturated for ~30px, so it cannot start the run; a
+    16px Places icon sitting on the scan row only interrupts the run
+    for 16px, so the run starts at the content edge anyway. The
+    title-bar row is NOT used: the app icon in it is saturated blue
+    and pushes the edge ~28px right, into the label text."""
+    y = h // 2
+    run = 0
+    run_start = 0
+    gap = 0
+    for x in range(w):
+        off = (y * w + x) * 3
+        sat = (max(px[off], px[off + 1], px[off + 2])
+               - min(px[off], px[off + 1], px[off + 2]))
+        if sat < 40:
+            if run == 0:
+                run_start = x
+            run += 1
+            gap = 0
+            if run >= 8:
+                return run_start
+        else:
+            gap += 1
+            if gap > 16:
+                run = 0
+                gap = 0
+    return None
+
+
+def _dolphin_icon_cells(px: bytes, w: int, h: int, edge: int) -> int:
+    """Dense 16x16 cells in the Places icon column [edge+4, edge+20]
+    x [0.25H, 0.78H]: a cell counts when it holds >= 12 saturated
+    (>80) sampled pixels (stride 2). Icons are 16px and coloured, so
+    one row's icon fills one cell — or four quarter-cells when it
+    straddles the cell grid in both axes (worst phase still 12 per
+    quarter-cell); the empty column holds only grey background, zero
+    saturated samples at all, so 12 separates with margin."""
+    x0, x1 = edge + 4, edge + 20
+    y0, y1 = int(h * 0.25), int(h * 0.78)
+    cells: dict[tuple[int, int], int] = {}
+    for y in range(y0, y1, 2):
+        for x in range(x0, x1, 2):
+            off = (y * w + x) * 3
+            sat = (max(px[off], px[off + 1], px[off + 2])
+                   - min(px[off], px[off + 1], px[off + 2]))
+            if sat > 80:
+                key = (x // 16, y // 16)
+                cells[key] = cells.get(key, 0) + 1
+    return sum(1 for n in cells.values() if n >= 12)
+
+
 def _wait_region_changed(vm: VM, before: Path,
                          box: tuple[float, float, float, float],
                          timeout: int = 120, interval: int = 10,
@@ -1449,6 +1544,158 @@ def battery_applet_opens(vm: VM, display: str) -> tuple[bool, str]:
                        f"(region changed {fraction:.1%}; "
                        f"see shot {shot_name})")
     return True, f"battery window opened (region changed {fraction:.1%})"
+
+
+def _kde_session_diagnostics(vm: VM) -> str:
+    """Session-effective theme values, for the detail string. The
+    local QEMU probe died three times on cell reboots, so this GUI
+    test is the diagnosis source now. Reads plasmashell's environ
+    (same user `live`, so /proc/<pid>/environ is readable from the
+    serial console — the same trick kde_wayland_display uses) for
+    QT_QPA_PLATFORMTHEME and XDG_CONFIG_DIRS, then asks kreadconfig6
+    for ColorScheme / Name / Icons Theme with the session's dirs
+    (the serial shell lacks them, so plain kreadconfig6 would read
+    the wrong files), and checks the platform-theme plugin and the
+    breeze style exist. Anything unreadable is reported as such, so
+    a missing tool never masks the visual verdict."""
+    qt = "unset"
+    xdg = ""
+    _rc, out = vm.run(
+        "S=$(pgrep -u live -x plasmashell | head -n1); "
+        "tr '\\0' '\\n' < /proc/$S/environ 2>/dev/null | "
+        "grep -E '^(QT_QPA_PLATFORMTHEME|XDG_CONFIG_DIRS)='", timeout=60)
+    for line in out.splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            if key == "QT_QPA_PLATFORMTHEME" and value:
+                qt = value
+            elif key == "XDG_CONFIG_DIRS" and value:
+                xdg = value
+    prefix = f"XDG_CONFIG_DIRS='{xdg}' " if xdg else ""
+    _rc, out = vm.run(
+        f"{prefix}kreadconfig6 --group General --key ColorScheme; "
+        f"{prefix}kreadconfig6 --group General --key Name; "
+        f"{prefix}kreadconfig6 --group Icons --key Theme", timeout=60)
+    values = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    if len(values) < 3 or "not found" in out:
+        # kreadconfig6 missing or silent: read the files in priority
+        # order (kdedefaults first — startplasma prepends it to
+        # XDG_CONFIG_DIRS, so it shadows /etc/xdg) and take the
+        # first occurrence of each key in its group.
+        _rc, out = vm.run(
+            "for f in ~/.config/kdedefaults/kdeglobals "
+            "~/.config/kdeglobals /etc/xdg/kdeglobals; do "
+            "[ -f \"$f\" ] && { echo \"== $f\"; "
+            "grep -E '^\\[(General|Icons)\\]|"
+            "^(ColorScheme|Name|Theme)=' \"$f\"; }; done", timeout=60)
+        found: dict[str, str] = {}
+        group = ""
+        for ln in out.splitlines():
+            ln = ln.strip()
+            if ln.startswith("["):
+                group = ln
+            elif "=" in ln:
+                key, value = ln.split("=", 1)
+                if key not in found and (
+                        (group == "[General]"
+                         and key in ("ColorScheme", "Name"))
+                        or (group == "[Icons]" and key == "Theme")):
+                    found[key] = value
+        values = [found.get("ColorScheme", "unknown"),
+                  found.get("Name", "unknown"),
+                  found.get("Theme", "unknown")]
+    cs, name, theme = (values + ["unknown"] * 3)[:3]
+    _rc, out = vm.run(
+        "test -f /usr/plugins/platformthemes/KDEPlasmaPlatformTheme6.so "
+        "&& echo platformtheme=yes || echo platformtheme=no; "
+        "test -f /usr/plugins/styles/breeze6.so "
+        "&& echo breeze=yes || echo breeze=no", timeout=60)
+    pt = "yes" if "platformtheme=yes" in out else (
+        "no" if "platformtheme=no" in out else "unknown")
+    br = "yes" if "breeze=yes" in out else (
+        "no" if "breeze=no" in out else "unknown")
+    return (f"ColorScheme={cs} Name={name} Icons={theme} "
+            f"QT_QPA_PLATFORMTHEME={qt} "
+            f"XDG_CONFIG_DIRS={xdg or 'unset'} "
+            f"platformtheme={pt} breeze={br}")
+
+
+def dolphin_dark_with_icons(vm: VM) -> tuple[bool, str]:
+    """Dolphin must render DARK inside and its icons must be visible.
+
+    Bug (gui-test 48804294013 on ISO 48795226487, 19/19 PASS): the
+    panel and title bar are dark but Dolphin's main view, Places
+    sidebar and toolbar render LIGHT (white), and the Places/toolbar
+    rows are text-only — no icons anywhere (app-konsole.png, which
+    captured Dolphin because the driver's shot naming lags one step).
+
+    Calibration, measured 2026-12-11 from that run's PPMs:
+    * paint guard — the interior box (x 0.40-0.70 / y 0.30-0.70) is
+      80.1% lapis on the bare desktop and 0.0% once Dolphin paints,
+      so the poll waits until the lapis share drops below 50%.
+    * darkness — the buggy interior's mean luminance is 254.7;
+      FaseelaDark's [Colors:View] BackgroundNormal is (20,22,24),
+      luminance ~21, and the dark title bar in the same frame is
+      46.9, so < 100 separates them with margin on both sides.
+    * icons — dense 16x16 cells (>= 12 saturated sampled pixels)
+      in the icon column: buggy 0 (the empty column holds zero
+      saturated samples at all), synthetic-fixed 7 in the measured
+      phase and still 7 when the icons are shifted 8px in x and y
+      (worst cell-grid phase, 12 per quarter-cell), a real panel
+      icon 50-61 per cell; >= 2 cells required so one stray cluster
+      cannot pass. A plain saturated-pixel share was rejected: the
+      buggy sidebar already reads 2.46% (subpixel text-AA fringes)
+      vs 4.74% synthetic-fixed — no separation.
+
+    The check polls for paint (up to 300s, every 10s) because under
+    TCG a window can take minutes to appear; it fails only on the
+    measured values. Diagnostics are detail text, not extra checks.
+    """
+    rc, _out = vm.run("pgrep -x dolphin >/dev/null", timeout=60)
+    if rc != 0:
+        return False, "dolphin not running (see 'dolphin opens')"
+    deadline = time.monotonic() + 300
+    shot = ""
+    frame = None
+    lum = 0.0
+    lapis_pct = 1.0
+    n = 0
+    while time.monotonic() < deadline:
+        n += 1
+        shot = f"poll-dolphin-{n}"
+        vm.shot(shot)
+        frame = _read_ppm(vm.out / f"{shot}.ppm")
+        if frame is None:
+            time.sleep(10)
+            continue
+        w, h, px = frame
+        lum, lapis_pct = _ppm_box_stats(
+            px, w, h, _DOLPHIN_INTERIOR_BOX)
+        if lapis_pct < 0.50:
+            break
+        time.sleep(10)
+    else:
+        return False, (f"dolphin window never painted within 300s "
+                       f"(interior still {lapis_pct:.0%} lapis; "
+                       f"shot {shot or 'none'})")
+    w, h, px = frame
+    edge = _dolphin_window_edge(px, w, h)
+    if edge is None:
+        return False, (f"dolphin painted (interior lum {lum:.0f}) but "
+                       f"its left edge was not found; shot {shot}")
+    cells = _dolphin_icon_cells(px, w, h, edge)
+    detail = (f"interior lum={lum:.0f} (dark<{_DOLPHIN_DARK_LUM}) "
+              f"icons={cells} dense cells "
+              f"(>={_DOLPHIN_ICON_CELLS}) "
+              f"[{_kde_session_diagnostics(vm)}] shot={shot}")
+    reasons = []
+    if lum >= _DOLPHIN_DARK_LUM:
+        reasons.append(f"interior LIGHT (lum {lum:.0f})")
+    if cells < _DOLPHIN_ICON_CELLS:
+        reasons.append(f"icons missing ({cells} dense cells)")
+    if reasons:
+        return False, "; ".join(reasons) + f" — {detail}"
+    return True, detail
 
 
 def _launch_app(vm: VM, env: str, cmd: str, proc: str, label: str,
@@ -2521,6 +2768,11 @@ def test_kde(vm: VM) -> None:
     ok, d = launch_wayland_app(vm, "dolphin", "dolphin", "app-dolphin",
                                display=display)
     vm.check("dolphin opens", ok, d)
+    # The process being alive is not the whole story (gui-test
+    # 48804294013 passed 19/19 with Dolphin light inside and its
+    # icons missing): the window must render dark, with icons.
+    ok, d = dolphin_dark_with_icons(vm)
+    vm.check("dolphin dark with icons", ok, d)
     ok, d = launch_wayland_app(vm, "konsole", "konsole", "app-konsole",
                                display=display)
     vm.check("konsole opens", ok, d)

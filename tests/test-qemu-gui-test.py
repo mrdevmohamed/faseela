@@ -938,8 +938,20 @@ class KdeTests(unittest.TestCase):
         self.assertFalse(self._check("session desktop is KDE", vm)["ok"])
 
     def test_full_kde_flow(self):
+        # The flat-colour frames AppletFakeVM writes cannot pass the
+        # Dolphin check (no icon column, arbitrary luminance), so the
+        # poll-dolphin shots carry a real dark-with-icons frame.
+        class FullKdeDolphinVM(AppletFakeVM):
+            def shot(self, name):
+                if name.startswith("poll-dolphin-"):
+                    self.shots.append(name)
+                    (self.out / f"{name}.ppm").write_bytes(
+                        _ppm_bytes(320, 200, _dolphin_frame_dark_icons))
+                    return {"distinct": 42, "black_pct": 12}
+                return super().shot(name)
+
         with mock.patch.object(driver.time, "sleep", lambda _s: None):
-            vm = AppletFakeVM()
+            vm = FullKdeDolphinVM()
             driver.test_kde(vm)
         self.assertEqual(
             [c["name"] for c in vm.checks],
@@ -951,6 +963,7 @@ class KdeTests(unittest.TestCase):
              "systemd: 0 failed units",
              "NetworkManager active + enabled, networkd inactive",
              "dolphin opens",
+             "dolphin dark with icons",
              "konsole opens",
              "firefox installed",
              "firefox opens (firefox-bin alive)",
@@ -968,8 +981,8 @@ class KdeTests(unittest.TestCase):
         # two Enters at the lock screen.
         self.assertEqual(vm.keys, ["esc", "shift", "ret", "ret"])
         self.assertEqual(vm.typed, [])
-        self.assertEqual(vm.shots, ["app-dolphin", "app-konsole",
-                                    "app-firefox", "before-kickoff",
+        self.assertEqual(vm.shots, ["app-dolphin", "poll-dolphin-1",
+                                    "app-konsole", "app-firefox", "before-kickoff",
                                     "poll-kickoff-1", "after-kickoff-close",
                                     "before-battery", "poll-battery-1",
                                     "after-battery-close", "lock-screen",
@@ -1281,6 +1294,192 @@ class BatteryTests(unittest.TestCase):
         self.assertIn("pkill -x plasmawindowed",
                       "\n".join(vm.commands))
         self.assertIn("after-battery-close", vm.shots)
+
+
+# Dolphin dark-with-icons fixtures (320x200): window rect x 64-255,
+# y 22-165; title bar y 22-30; sidebar x 64-100; icon column x 68-84;
+# interior box (0.40-0.70, 0.30-0.70) = x 128-224, y 60-140. The
+# geometry mirrors the real 1280x800 captures (window left edge
+# 64/320 = 255/1280).
+_DOLPHIN_LAPIS = (15, 25, 108)
+_DOLPHIN_DARK = (22, 22, 22)
+_DOLPHIN_LIGHT = (245, 245, 245)
+_DOLPHIN_TITLE = (35, 35, 35)
+_DOLPHIN_ICON = (58, 123, 213)  # folder blue, 16px Breeze folder
+_DOLPHIN_ICON_ROWS = (70, 95, 120, 145)
+
+
+def _dolphin_frame_window(x, y, bg, icons):
+    if not (64 <= x < 256 and 22 <= y < 166):
+        return _DOLPHIN_LAPIS
+    if y < 31:
+        return _DOLPHIN_TITLE
+    if icons and 68 <= x < 84 and any(
+            yc - 8 <= y < yc + 8 for yc in _DOLPHIN_ICON_ROWS):
+        return _DOLPHIN_ICON
+    return bg
+
+
+def _dolphin_frame_bare(x, y):
+    return _DOLPHIN_LAPIS
+
+
+def _dolphin_frame_light(x, y):
+    return _dolphin_frame_window(x, y, _DOLPHIN_LIGHT, False)
+
+
+def _dolphin_frame_light_icons(x, y):
+    return _dolphin_frame_window(x, y, _DOLPHIN_LIGHT, True)
+
+
+def _dolphin_frame_dark(x, y):
+    return _dolphin_frame_window(x, y, _DOLPHIN_DARK, False)
+
+
+def _dolphin_frame_dark_icons(x, y):
+    return _dolphin_frame_window(x, y, _DOLPHIN_DARK, True)
+
+
+class DolphinFakeVM(KdeFakeVM):
+    """KdeFakeVM whose shots are scripted Dolphin frames (320x200)
+    and whose serial answers the diagnostics probes."""
+
+    def __init__(self, frames, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._frames = list(frames)
+        self._frame_i = 0
+
+    def shot(self, name):
+        self.shots.append(name)
+        fn = self._frames[min(self._frame_i, len(self._frames) - 1)]
+        self._frame_i += 1
+        (self.out / f"{name}.ppm").write_bytes(
+            _ppm_bytes(320, 200, fn))
+        return {"distinct": 42, "black_pct": 12}
+
+    def run(self, cmd, timeout=60):
+        if "pgrep -x dolphin" in cmd:
+            self.commands.append(cmd)
+            return 0, ""
+        if "plasmashell" in cmd and "environ" in cmd:
+            self.commands.append(cmd)
+            return 0, ("QT_QPA_PLATFORMTHEME=kde\n"
+                       "XDG_CONFIG_DIRS=/home/live/.config/kdedefaults:"
+                       "/etc/xdg\n")
+        if "kreadconfig6" in cmd:
+            self.commands.append(cmd)
+            return 0, "FaseelaDark\nFaseelaDark\nFaseela\n"
+        if "KDEPlasmaPlatformTheme6.so" in cmd:
+            self.commands.append(cmd)
+            return 0, "platformtheme=yes\nbreeze=yes\n"
+        return super().run(cmd, timeout)
+
+
+class DolphinNoKreadconfigVM(DolphinFakeVM):
+    """kreadconfig6 is not installed: the diagnostics fall back to
+    reading kdeglobals files in priority order."""
+
+    def run(self, cmd, timeout=60):
+        if "kreadconfig6" in cmd:
+            self.commands.append(cmd)
+            return 0, "kreadconfig6: command not found\n"
+        if "kdeglobals" in cmd and "for f in" in cmd:
+            self.commands.append(cmd)
+            return 0, ("== /home/live/.config/kdedefaults/kdeglobals\n"
+                       "[General]\n"
+                       "ColorScheme=FaseelaDark\n"
+                       "Name=FaseelaDark\n"
+                       "[Icons]\n"
+                       "Theme=Faseela\n")
+        return super().run(cmd, timeout)
+
+
+class DolphinDarkWithIconsTests(unittest.TestCase):
+    """The Dolphin light-interior + missing-icons bug (gui-test
+    48804294013, 19/19 PASS): Dolphin must render dark inside with
+    its icons visible. The buggy ISO's interior luminance is 254.7
+    with 0 dense icon cells; a dark interior with icons is ~22 with
+    8 cells in these fixtures."""
+
+    def _run(self, vm):
+        with mock.patch.object(driver.time, "sleep", lambda _s: None):
+            return driver.dolphin_dark_with_icons(vm)
+
+    def test_buggy_iso_light_interior_no_icons_fails(self):
+        ok, detail = self._run(DolphinFakeVM(
+            [_dolphin_frame_bare, _dolphin_frame_light]))
+        self.assertFalse(ok)
+        self.assertIn("interior LIGHT", detail)
+        self.assertIn("lum=245", detail)
+        self.assertIn("icons missing", detail)
+        self.assertIn("0 dense cells", detail)
+
+    def test_dark_with_icons_passes(self):
+        ok, detail = self._run(DolphinFakeVM(
+            [_dolphin_frame_bare, _dolphin_frame_dark_icons]))
+        self.assertTrue(ok, detail)
+        self.assertIn("lum=22", detail)
+        self.assertIn("icons=8", detail)
+        # Diagnostics are the session-effective values.
+        self.assertIn("ColorScheme=FaseelaDark", detail)
+        self.assertIn("Name=FaseelaDark", detail)
+        self.assertIn("Icons=Faseela", detail)
+        self.assertIn("QT_QPA_PLATFORMTHEME=kde", detail)
+        self.assertIn("XDG_CONFIG_DIRS=/home/live/.config/kdedefaults:"
+                      "/etc/xdg", detail)
+        self.assertIn("platformtheme=yes", detail)
+        self.assertIn("breeze=yes", detail)
+
+    def test_dark_without_icons_fails(self):
+        ok, detail = self._run(DolphinFakeVM(
+            [_dolphin_frame_bare, _dolphin_frame_dark]))
+        self.assertFalse(ok)
+        self.assertIn("icons missing", detail)
+        self.assertNotIn("LIGHT", detail)
+
+    def test_light_with_icons_fails(self):
+        ok, detail = self._run(DolphinFakeVM(
+            [_dolphin_frame_bare, _dolphin_frame_light_icons]))
+        self.assertFalse(ok)
+        self.assertIn("interior LIGHT", detail)
+        self.assertNotIn("icons missing", detail)
+
+    def test_slow_paint_passes_after_polling(self):
+        ok, detail = self._run(DolphinFakeVM(
+            [_dolphin_frame_bare, _dolphin_frame_bare,
+             _dolphin_frame_dark_icons]))
+        self.assertTrue(ok, detail)
+        self.assertIn("poll-dolphin-3", detail)
+
+    def test_window_never_paints_fails(self):
+        clock = SteppedClock(list(range(0, 400, 10)))
+        with mock.patch.object(driver.time, "sleep", lambda _s: None), \
+                mock.patch.object(driver.time, "monotonic", clock):
+            ok, detail = driver.dolphin_dark_with_icons(
+                DolphinFakeVM([_dolphin_frame_bare]))
+        self.assertFalse(ok)
+        self.assertIn("never painted", detail)
+
+    def test_dolphin_not_running_fails_fast(self):
+        class DolphinDeadVM(DolphinFakeVM):
+            def run(self, cmd, timeout=60):
+                if "pgrep -x dolphin" in cmd:
+                    self.commands.append(cmd)
+                    return 1, ""
+                return super().run(cmd, timeout)
+
+        vm = DolphinDeadVM([_dolphin_frame_dark_icons])
+        ok, detail = self._run(vm)
+        self.assertFalse(ok)
+        self.assertIn("not running", detail)
+        self.assertEqual(vm.shots, [])
+
+    def test_kreadconfig6_missing_falls_back_to_files(self):
+        ok, detail = self._run(DolphinNoKreadconfigVM(
+            [_dolphin_frame_bare, _dolphin_frame_dark_icons]))
+        self.assertTrue(ok, detail)
+        self.assertIn("ColorScheme=FaseelaDark", detail)
+        self.assertIn("Icons=Faseela", detail)
 
 
 class DumpProbesTests(unittest.TestCase):
