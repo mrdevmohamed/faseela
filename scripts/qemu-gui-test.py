@@ -1196,6 +1196,261 @@ def qml_shell_errors(vm: VM) -> tuple[bool, str]:
     return True, "no QML shell-load errors in the journal"
 
 
+# Patterns that prove a Plasma applet failed to load when OPENED. The
+# shell-load check above only sees failures at session start: kickoff
+# and the battery applet are instantiated lazily (kickoff when the
+# launcher opens, battery when its popup opens), so a missing QML
+# module only logs when the user opens them — Jana's live test
+# (2026-12-11) opened both and got `module "org.kde.coreaddons" is
+# not installed` for each, on an ISO whose 17/17 automated run had
+# passed because the driver never opened either applet. The checks
+# below open each applet for real and fail on the same lines.
+#
+# Why no panel-icon click? The panel pixel-map from the proving run
+# (gui-test 48681147573 poll-desktop-2, 1280x800) shows NO kickoff
+# icon at the panel's left edge and NO system-tray icons at all — the
+# tray is empty in CI (no network with `-nic none`, no battery device
+# in QEMU), so there is no rendered icon to click at a known
+# coordinate. The triggers below are the mechanisms Plasma itself
+# provides for opening these applets without a pointer: kickoff
+# through its global shortcut (kglobalaccel — the same `activate
+# application launcher` action the Meta key fires, see
+# plasma-workspace shell/shellcorona.cpp), the battery applet through
+# plasmawindowed, the standard tool for running one plasmoid in its
+# own window (`plasmawindowed org.kde.plasma.battery`).
+#
+# A trigger that does nothing must not pass: each check also requires
+# the UI to actually appear (a pixel change in the region the popup
+# occupies), so a missed trigger, a stale screendump, or a dead
+# session fails the check instead of passing on "no error dialog".
+_KICKOFF_ERROR_RE = (
+    'module "org.kde.coreaddons" is not installed|'
+    "Type FullRepresentation unavailable|"
+    "Type Header unavailable|"
+    "There was a problem loading.*kickoff"
+)
+_BATTERY_ERROR_RE = (
+    'module "org.kde.coreaddons" is not installed|'
+    "There was a problem loading.*battery|"
+    "battery/main\\.qml.*not installed"
+)
+
+# The launcher popup anchors bottom-left and is tall: it covers the
+# left half of the screen from the panel up. The clock (right of the
+# panel) and the task manager (centre) sit outside the box, so their
+# updates cannot fake an open. plasmawindowed opens its window
+# centred, so the battery box is the middle of the frame.
+_KICKOFF_MENU_BOX = (0.0, 0.15, 0.55, 1.0)
+_BATTERY_WINDOW_BOX = (0.25, 0.2, 0.75, 0.8)
+
+
+def _read_ppm(path: Path) -> tuple[int, int, bytes] | None:
+    """Read a P6 PPM screendump: (width, height, rgb bytes), or None
+    when the file is missing or unparsable. Same header grammar as
+    analyze_ppm (magic, width, height, maxval, comments allowed)."""
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    tokens: list[bytes] = []
+    i = 0
+    while len(tokens) < 4:
+        while i < len(raw) and raw[i:i + 1].isspace():
+            i += 1
+        if i >= len(raw):
+            return None
+        if raw[i:i + 1] == b"#":
+            while i < len(raw) and raw[i:i + 1] != b"\n":
+                i += 1
+            continue
+        j = i
+        while j < len(raw) and not raw[j:j + 1].isspace():
+            j += 1
+        tokens.append(raw[i:j])
+        i = j
+    if tokens[0] != b"P6":
+        return None
+    width, height = int(tokens[1]), int(tokens[2])
+    maxval = int(tokens[3])
+    i += 1
+    px = raw[i:i + width * height * 3]
+    if maxval != 255 or len(px) < width * height * 3:
+        return None
+    return width, height, px
+
+
+def ppm_region_changed(before: Path, after: Path,
+                       box: tuple[float, float, float, float],
+                       threshold: int = 40) -> tuple[float, str]:
+    """Fraction of sampled pixels inside `box` that changed between two
+    P6 screendumps. `box` is (x0, y0, x1, y1) as fractions of width /
+    height, so the same box works at any framebuffer size. A pixel
+    counts as changed when any channel differs by more than
+    `threshold`. Returns (0.0, reason) when either file is unreadable
+    or the frames differ in size — never raises, so a missing
+    screendump fails the calling check instead of the harness."""
+    a = _read_ppm(before)
+    b = _read_ppm(after)
+    if a is None or b is None:
+        return 0.0, "screendump unreadable"
+    (w1, h1, px1), (w2, h2, px2) = a, b
+    if (w1, h1) != (w2, h2):
+        return 0.0, "screendump size changed"
+    x0, y0, x1, y1 = box
+    x0i, x1i = int(w1 * x0), int(w1 * x1)
+    y0i, y1i = int(h1 * y0), int(h1 * y1)
+    changed = 0
+    sampled = 0
+    for y in range(y0i, y1i, 4):
+        for x in range(x0i, x1i, 4):
+            off = (y * w1 + x) * 3
+            if (abs(px1[off] - px2[off]) > threshold
+                    or abs(px1[off + 1] - px2[off + 1]) > threshold
+                    or abs(px1[off + 2] - px2[off + 2]) > threshold):
+                changed += 1
+            sampled += 1
+    if not sampled:
+        return 0.0, "empty region"
+    return changed / sampled, f"{changed}/{sampled} pixels changed"
+
+
+def _wait_region_changed(vm: VM, before: Path,
+                         box: tuple[float, float, float, float],
+                         timeout: int = 120, interval: int = 10,
+                         label: str = "applet") -> tuple[bool, float, str]:
+    """Poll screendumps until the region differs from `before` (a popup
+    opened) or the timeout expires. Screendumps go stale, so one
+    unchanged frame proves nothing — only a changed frame, or the
+    timeout, settles it. Returns (opened, fraction, last shot name)."""
+    deadline = time.monotonic() + timeout
+    n = 0
+    fraction = 0.0
+    name = ""
+    while time.monotonic() < deadline:
+        n += 1
+        name = f"poll-{label}-{n}"
+        vm.shot(name)
+        fraction, _d = ppm_region_changed(before, vm.out / f"{name}.ppm",
+                                          box)
+        if fraction >= 0.05:
+            return True, fraction, name
+        time.sleep(interval)
+    return False, fraction, name
+
+
+def _journal_errors(vm: VM, pattern: str) -> list[str]:
+    """Journal lines matching `pattern` (a grep -E pattern), stripped."""
+    rc, out = vm.run(
+        "journalctl -b --no-pager 2>&1 | grep -aE "
+        f"'{pattern}' | head -5", timeout=120)
+    return [ln.strip() for ln in out.splitlines() if ln.strip()]
+
+
+def kickoff_opens(vm: VM) -> tuple[bool, str]:
+    """Open the Application Launcher through its global shortcut and
+    prove the menu actually appears.
+
+    Trigger: kglobalaccel `invokeShortcut "activate application
+    launcher"` — the ShellCorona action the Meta key fires
+    (plasma-workspace shell/shellcorona.cpp). Pass needs BOTH the menu
+    popup (region change, so a trigger that did nothing cannot pass on
+    "no error dialog") AND a clean journal (the missing-module lines
+    are the exact failure Jana saw live). The menu is closed with Esc
+    afterwards so the lock-flow screenshots stay clean."""
+    before = vm.out / "before-kickoff.ppm"
+    vm.shot("before-kickoff")
+    rc, out = vm.run(
+        GUEST_ENV +
+        "dbus-send --session --print-reply "
+        "--dest=org.kde.kglobalaccel /component/plasmashell "
+        "org.kde.kglobalaccel.Component.invokeShortcut "
+        "string:\"activate application launcher\" 2>&1; "
+        "echo SHORTCUT_RC=$?",
+        timeout=60)
+    m = re.search(r"SHORTCUT_RC=(\d+)", out)
+    shortcut_rc = int(m.group(1)) if m else -1
+    if shortcut_rc != 0 or "Error " in out:
+        return False, (f"kglobalaccel invokeShortcut failed "
+                       f"(rc={shortcut_rc}): {out[:200]}")
+    opened, fraction, shot_name = _wait_region_changed(
+        vm, before, _KICKOFF_MENU_BOX, timeout=120, label="kickoff")
+    if not opened:
+        return False, (f"launcher menu never opened "
+                       f"(region changed {fraction:.1%}; "
+                       f"see shot {shot_name})")
+    errors = _journal_errors(vm, _KICKOFF_ERROR_RE)
+    # Close the menu (or dismiss the error dialog) so the lock-flow
+    # screenshots stay clean — whichever opened, Esc closes it.
+    vm.sendkey("esc", 500)
+    time.sleep(5)
+    vm.shot("after-kickoff-close")
+    if errors:
+        return False, "; ".join(errors)[:400]
+    return True, f"launcher menu opened (region changed {fraction:.1%})"
+
+
+def battery_applet_opens(vm: VM, display: str) -> tuple[bool, str]:
+    """Open the Power & Battery applet in its own window and prove it
+    loads.
+
+    Trigger: plasmawindowed, the standard tool for running one
+    plasmoid outside the shell (`plasmawindowed org.kde.plasma.battery`).
+    A tray-icon click cannot be the trigger: the tray is empty in CI
+    (no battery device in QEMU, no network with `-nic none`), so no
+    battery icon is rendered to click. plasmawindowed instantiates the
+    same QML (battery/main.qml, which imports org.kde.coreaddons) —
+    the exact load that failed live for Jana. Its QML errors go to the
+    process's stderr, not plasmashell's journal, so the log file is
+    the error signal (the journal is grepped too). Pass needs BOTH the
+    window (region change) AND no error lines. The window is killed
+    afterwards."""
+    if not display:
+        return False, "no live Wayland display (session is dead)"
+    rc, out = vm.run("command -v plasmawindowed || echo none", timeout=60)
+    if "none" in out:
+        return False, "plasmawindowed not installed"
+    env = ("export XDG_RUNTIME_DIR=/run/user/1000 "
+           f"WAYLAND_DISPLAY={display} "
+           "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus; ")
+    before = vm.out / "before-battery.ppm"
+    vm.shot("before-battery")
+    vm.run(env + "(plasmawindowed org.kde.plasma.battery "
+           ">/tmp/app-battery.log 2>&1 &); echo launched", timeout=60)
+    deadline = time.monotonic() + 180
+    alive = False
+    while time.monotonic() < deadline:
+        rc, out = vm.run(
+            "pgrep -x plasmawindowed >/dev/null && echo yes || echo no",
+            timeout=60)
+        if "yes" in out:
+            alive = True
+            break
+        time.sleep(15)
+    if not alive:
+        return False, "plasmawindowed never appeared within 180s"
+    opened, fraction, shot_name = _wait_region_changed(
+        vm, before, _BATTERY_WINDOW_BOX, timeout=120, label="battery")
+    # Error signal: plasmawindowed's own stderr (its QML errors never
+    # reach plasmashell's journal) plus the journal for good measure.
+    rc, logout = vm.run(
+        "grep -aE "
+        f"'{_BATTERY_ERROR_RE}' /tmp/app-battery.log 2>/dev/null | head -5",
+        timeout=60)
+    log_errors = [ln.strip() for ln in logout.splitlines() if ln.strip()]
+    journal_errors = _journal_errors(vm, _BATTERY_ERROR_RE)
+    vm.run("pkill -x plasmawindowed; echo killed", timeout=60)
+    time.sleep(2)
+    vm.shot("after-battery-close")
+    errors = log_errors + journal_errors
+    if errors:
+        return False, "; ".join(errors)[:400]
+    if not opened:
+        return False, (f"battery window never opened "
+                       f"(region changed {fraction:.1%}; "
+                       f"see shot {shot_name})")
+    return True, f"battery window opened (region changed {fraction:.1%})"
+
+
 def _launch_app(vm: VM, env: str, cmd: str, proc: str, label: str,
                 wait: int) -> tuple[bool, str]:
     vm.run(env + f"({cmd} >/tmp/{label}.log 2>&1 &); echo launched",
@@ -2286,6 +2541,14 @@ def test_kde(vm: VM) -> None:
     # fail the run on any QML shell-load error in the journal.
     ok, d = qml_shell_errors(vm)
     vm.check("no QML shell-load errors (panel/overview load)", ok, d)
+
+    # The applets only load when opened (gui-test 48681147573 passed
+    # 17/17 without ever opening them; Jana found both broken live):
+    # open the launcher and the battery applet for real.
+    ok, d = kickoff_opens(vm)
+    vm.check("application launcher (kickoff) opens", ok, d)
+    ok, d = battery_applet_opens(vm, display)
+    vm.check("power & battery applet opens", ok, d)
 
     # Lock: kscreenlocker authenticates against the `kde` PAM service
     # (kscreenlocker 6.8.4 README.pam: "Plasma by default uses the PAM
