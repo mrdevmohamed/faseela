@@ -2350,11 +2350,11 @@ def _set_kde_autolock(vm: VM, enable: bool) -> None:
 
 
 def kde_theme_check(vm: VM) -> tuple[bool, str]:
-    """Plasma + GTK theme: BreezeDark + Faseela icons in Plasma,
+    """Plasma + GTK theme: FaseelaDark + Faseela icons in Plasma,
     Faseela-Dark + Faseela for GTK apps.
 
     Plasma does not read gsettings — the kde-session recipe ships
-    the defaults in /etc/xdg/kdeglobals ([General] Name=BreezeDark,
+    the defaults in /etc/xdg/kdeglobals ([General] Name=FaseelaDark,
     [Icons] Theme=Faseela), so that file is read directly (no
     kreadconfig6 dependency). The GTK side goes through the shared
     theme_check(): the recipe also ships a 90-faseela-kde gschema
@@ -2363,7 +2363,7 @@ def kde_theme_check(vm: VM) -> tuple[bool, str]:
         "grep -E '^(Name|Theme)=' /etc/xdg/kdeglobals 2>/dev/null "
         "|| echo none", timeout=60)
     vals = out.replace("\n", " ").strip()
-    plasma_ok = "Name=BreezeDark" in out and "Theme=Faseela" in out
+    plasma_ok = "Name=FaseelaDark" in out and "Theme=Faseela" in out
     ok, d = theme_check(vm)
     return (plasma_ok and ok,
             f"plasma {vals}; gtk {d}")
