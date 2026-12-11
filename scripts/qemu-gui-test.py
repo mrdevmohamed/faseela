@@ -1325,6 +1325,11 @@ _DOLPHIN_LAPIS = (15, 25, 108)  # Faseela wallpaper colour
 _DOLPHIN_INTERIOR_BOX = (0.40, 0.30, 0.70, 0.70)
 _DOLPHIN_DARK_LUM = 100
 _DOLPHIN_ICON_CELLS = 2
+# Icon-cell contrast metric (see _dolphin_icon_cells): a sampled
+# pixel counts when it differs from its cell's dominant colour by
+# more than this in any channel; a cell is dense at this many.
+_DOLPHIN_ICON_DIFF = 40
+_DOLPHIN_ICON_PER_CELL = 14
 
 
 def _ppm_box_stats(px: bytes, w: int, h: int,
@@ -1390,24 +1395,53 @@ def _dolphin_window_edge(px: bytes, w: int, h: int) -> int | None:
 
 def _dolphin_icon_cells(px: bytes, w: int, h: int, edge: int) -> int:
     """Dense 16x16 cells in the Places icon column [edge+4, edge+20]
-    x [0.25H, 0.78H]: a cell counts when it holds >= 12 saturated
-    (>80) sampled pixels (stride 2). Icons are 16px and coloured, so
-    one row's icon fills one cell — or four quarter-cells when it
-    straddles the cell grid in both axes (worst phase still 12 per
-    quarter-cell); the empty column holds only grey background, zero
-    saturated samples at all, so 12 separates with margin."""
+    x [0.25H, 0.78H]: a cell counts when >= 14 sampled pixels
+    (stride 2) differ from the cell's dominant colour by > 40 in
+    any channel. An icon is a 16px glyph, so one row's icon fills
+    one cell — or four quarter-cells when it straddles the cell
+    grid in both axes (16 minority pixels per quarter-cell in the
+    worst straddle phase); an empty column is flat background, so
+    its cells hold ~0 differing pixels. Rows sit on a 28px pitch
+    against the 16px grid, so at most one row can align exactly
+    with a cell (uniform, 0 differing pixels) — the other rows
+    still count, and >= 2 cells are required.
+
+    Contrast, not saturation: the first version counted saturated
+    (>80) pixels, which is blind to Faseela's own icons — the
+    folder blue #93a9cf has saturation 60, so the real fixed
+    frame (gui-test 48851031144, interior lum 22, Faseela icons
+    visibly rendering) still read 0 dense cells. Saturation is
+    also confounded by the selected row: the light theme's
+    selection band (194,224,245) is itself pale blue. A flat
+    selection band has ~0 pixels differing from its own dominant
+    colour, so it cannot fake a dense cell here; the only stray
+    structure in the iconless frames is section-header text
+    strokes, at most 12 differing pixels in one cell — below
+    the 14 threshold.
+
+    Calibration, measured 2026-12-11 on the real PPMs with
+    diff > 40, >= 14 per cell: fixed frame (dark + Faseela icons)
+    8 dense cells; iconless frames (gui-tests 48804294013 and
+    48843572085) 0 dense cells. >= 2 cells required so one stray
+    cluster cannot pass."""
     x0, x1 = edge + 4, edge + 20
     y0, y1 = int(h * 0.25), int(h * 0.78)
-    cells: dict[tuple[int, int], int] = {}
+    samples: dict[tuple[int, int], list[tuple[int, int, int]]] = {}
     for y in range(y0, y1, 2):
         for x in range(x0, x1, 2):
             off = (y * w + x) * 3
-            sat = (max(px[off], px[off + 1], px[off + 2])
-                   - min(px[off], px[off + 1], px[off + 2]))
-            if sat > 80:
-                key = (x // 16, y // 16)
-                cells[key] = cells.get(key, 0) + 1
-    return sum(1 for n in cells.values() if n >= 12)
+            key = (x // 16, y // 16)
+            samples.setdefault(key, []).append(
+                (px[off], px[off + 1], px[off + 2]))
+    dense = 0
+    for colours in samples.values():
+        bg = max(set(colours), key=colours.count)
+        n = sum(1 for c in colours
+                if max(abs(c[0] - bg[0]), abs(c[1] - bg[1]),
+                       abs(c[2] - bg[2])) > _DOLPHIN_ICON_DIFF)
+        if n >= _DOLPHIN_ICON_PER_CELL:
+            dense += 1
+    return dense
 
 
 def _wait_region_changed(vm: VM, before: Path,
@@ -1683,15 +1717,22 @@ def dolphin_dark_with_icons(vm: VM) -> tuple[bool, str]:
       FaseelaDark's [Colors:View] BackgroundNormal is (20,22,24),
       luminance ~21, and the dark title bar in the same frame is
       46.9, so < 100 separates them with margin on both sides.
-    * icons — dense 16x16 cells (>= 12 saturated sampled pixels)
-      in the icon column: buggy 0 (the empty column holds zero
-      saturated samples at all), synthetic-fixed 7 in the measured
-      phase and still 7 when the icons are shifted 8px in x and y
-      (worst cell-grid phase, 12 per quarter-cell), a real panel
-      icon 50-61 per cell; >= 2 cells required so one stray cluster
-      cannot pass. A plain saturated-pixel share was rejected: the
-      buggy sidebar already reads 2.46% (subpixel text-AA fringes)
-      vs 4.74% synthetic-fixed — no separation.
+    * icons — dense 16x16 cells (>= 14 sampled pixels differing
+      from the cell's dominant colour by > 40) in the icon column:
+      the real fixed frame (gui-test 48851031144, interior lum 22,
+      Faseela icons visibly rendering) reads 8 dense cells, while
+      the iconless frames (gui-tests 48804294013 and 48843572085)
+      read 0; >= 2 cells required so one stray cluster cannot
+      pass. The first version counted saturated (> 80) pixels and
+      was blind to Faseela's own icons: the folder blue #93a9cf
+      has saturation 60, so the fixed frame read 0 dense cells.
+      Saturation is also confounded by the selected row — the
+      light theme's selection band (194,224,245) is itself pale
+      blue — while a flat selection band holds ~0 pixels differing
+      from its own dominant colour here. A plain saturated-pixel
+      share was rejected earlier for the same reason: the buggy
+      sidebar already reads 2.46% (subpixel text-AA fringes) vs
+      4.74% synthetic-fixed — no separation.
 
     The check polls for paint (up to 300s, every 10s) because under
     TCG a window can take minutes to appear; it fails only on the
