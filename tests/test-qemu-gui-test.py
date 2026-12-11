@@ -1306,17 +1306,35 @@ _DOLPHIN_DARK = (22, 22, 22)
 _DOLPHIN_LIGHT = (245, 245, 245)
 _DOLPHIN_TITLE = (35, 35, 35)
 _DOLPHIN_ICON = (58, 123, 213)  # folder blue, 16px Breeze folder
+# Faseela's own folder blue (folder.svg #93a9cf) and its near-white
+# detail (#ffffff blended): Faseela icons are PALE (saturation 60),
+# which is why the first saturation-based metric could not see them
+# (gui-test 48851031144: interior lum 22, 0 dense cells at sat > 80
+# although the icons visibly render). Two-tone fixtures mirror the
+# real icons, which always carry white details on the blue body.
+_DOLPHIN_FASEELA_ICON = (147, 169, 207)
+_DOLPHIN_ICON_DETAIL = (235, 240, 245)
+# Light-theme selection band (Breeze): the selected Places row in
+# the iconless frames, pale blue (194,224,245) across the sidebar.
+_DOLPHIN_SELECTION = (194, 224, 245)
 _DOLPHIN_ICON_ROWS = (70, 95, 120, 145)
 
 
-def _dolphin_frame_window(x, y, bg, icons):
+def _dolphin_frame_window(x, y, bg, icons, icon=_DOLPHIN_ICON):
     if not (64 <= x < 256 and 22 <= y < 166):
         return _DOLPHIN_LAPIS
     if y < 31:
         return _DOLPHIN_TITLE
     if icons and 68 <= x < 84 and any(
             yc - 8 <= y < yc + 8 for yc in _DOLPHIN_ICON_ROWS):
-        return _DOLPHIN_ICON
+        # White front-face detail, like the real folder icons:
+        # without it a solid block fills its cell, the cell mode
+        # becomes the icon colour, and the contrast metric sees
+        # only a few background pixels (see _dolphin_icon_cells).
+        if 70 <= x < 82 and any(
+                yc - 2 <= y < yc + 6 for yc in _DOLPHIN_ICON_ROWS):
+            return _DOLPHIN_ICON_DETAIL
+        return icon
     return bg
 
 
@@ -1338,6 +1356,25 @@ def _dolphin_frame_dark(x, y):
 
 def _dolphin_frame_dark_icons(x, y):
     return _dolphin_frame_window(x, y, _DOLPHIN_DARK, True)
+
+
+def _dolphin_frame_dark_faseela_icons(x, y):
+    return _dolphin_frame_window(
+        x, y, _DOLPHIN_DARK, True, icon=_DOLPHIN_FASEELA_ICON)
+
+
+def _dolphin_frame_light_selection(x, y):
+    """Light frame, no icons, with the selected Home row painted as
+    a flat pale-blue band across the sidebar — the confounder in
+    the iconless runs (gui-tests 48804294013/48843572085). A flat
+    band must not fake dense icon cells."""
+    if not (64 <= x < 256 and 22 <= y < 166):
+        return _DOLPHIN_LAPIS
+    if y < 31:
+        return _DOLPHIN_TITLE
+    if 64 <= x < 100 and 62 <= y < 78:
+        return _DOLPHIN_SELECTION
+    return _DOLPHIN_LIGHT
 
 
 class DolphinFakeVM(KdeFakeVM):
@@ -1420,7 +1457,7 @@ class DolphinDarkWithIconsTests(unittest.TestCase):
     48804294013, 19/19 PASS): Dolphin must render dark inside with
     its icons visible. The buggy ISO's interior luminance is 254.7
     with 0 dense icon cells; a dark interior with icons is ~22 with
-    8 cells in these fixtures."""
+    6 cells in these fixtures (8 on the real fixed frame)."""
 
     def _run(self, vm):
         with mock.patch.object(driver.time, "sleep", lambda _s: None):
@@ -1440,7 +1477,7 @@ class DolphinDarkWithIconsTests(unittest.TestCase):
             [_dolphin_frame_bare, _dolphin_frame_dark_icons]))
         self.assertTrue(ok, detail)
         self.assertIn("lum=22", detail)
-        self.assertIn("icons=8", detail)
+        self.assertIn("icons=6", detail)
         # Diagnostics are the session-effective values.
         self.assertIn("ColorScheme=FaseelaDark", detail)
         self.assertIn("Name=FaseelaDark", detail)
@@ -1450,6 +1487,30 @@ class DolphinDarkWithIconsTests(unittest.TestCase):
                       "/etc/xdg", detail)
         self.assertIn("platformtheme=yes", detail)
         self.assertIn("breeze=yes", detail)
+
+    def test_faseela_pale_blue_icons_pass(self):
+        # Regression for the metric recalibration (gui-test
+        # 48851031144): Faseela's own folder blue #93a9cf has
+        # saturation 60, so the first saturation-based metric
+        # (> 80) read 0 dense cells on the real fixed frame
+        # although the icons visibly render. Pale icons must pass
+        # the contrast metric.
+        ok, detail = self._run(DolphinFakeVM(
+            [_dolphin_frame_bare, _dolphin_frame_dark_faseela_icons]))
+        self.assertTrue(ok, detail)
+        self.assertIn("lum=22", detail)
+        self.assertIn("icons=6", detail)
+
+    def test_light_selection_band_does_not_fake_icons(self):
+        # The iconless frames carry a flat pale-blue selection
+        # band across the sidebar (the selected Home row). A flat
+        # band holds ~0 pixels differing from its own dominant
+        # colour, so it must read 0 dense cells, not icons.
+        ok, detail = self._run(DolphinFakeVM(
+            [_dolphin_frame_bare, _dolphin_frame_light_selection]))
+        self.assertFalse(ok)
+        self.assertIn("0 dense cells", detail)
+        self.assertIn("interior LIGHT", detail)
         # Dolphin's OWN environ, next to the session's: after the
         # launcher copies the session env, both must read kde.
         self.assertIn("dolphinQT_QPA_PLATFORMTHEME=kde", detail)
