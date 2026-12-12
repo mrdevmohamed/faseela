@@ -518,6 +518,22 @@ def click_primary(vm: VM, verb: str, timeout: int, label: str,
                           f"{blob['w']}x{blob['h']} at "
                           f"({blob['cx']},{blob['cy']}))")
         words = ocr_words(vm, shot_name)
+        if find_word(words, "wrong") is not None:
+            # The store's error dialog ("Something went wrong") is
+            # modal: fail fast with its text instead of polling the
+            # full timeout, and dismiss it (OK) so later checks are
+            # not blocked by a dialog they did not cause (GUI
+            # 49007415270: plan dry-run died on the nawa database
+            # lock permission, then the updates page check failed
+            # behind the still-open dialog).
+            seen = " ".join(w["text"] for w in words)[:300]
+            ok_word = find_word(words, "OK")
+            if ok_word is not None:
+                vm.mouse_click(ok_word["x"] + ok_word["w"] // 2,
+                               ok_word["y"] + ok_word["h"] // 2)
+                time.sleep(3)
+                vm.shot(f"store-e2e-{label}-after")
+            return False, f"store error dialog (ocr: {seen!r})"
         word = find_word(words, verb, region=region,
                          pick="lowest" if pick == "lowest" else "first")
         if word is not None:

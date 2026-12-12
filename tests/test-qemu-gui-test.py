@@ -2146,6 +2146,23 @@ class PrimaryButtonBlobTests(unittest.TestCase):
                 p, (320, 120, 960, 700), pick="lowest")
             self.assertEqual(blob["cy"], 580)
 
+    def test_error_dialog_fails_fast_and_dismisses(self):
+        # GUI 49007415270: the plan dry-run error dialog stayed
+        # modal and sank the updates-page check behind it.
+        vm = FakeVM()
+        words = [_ocr_word("Something", 500, 200),
+                 _ocr_word("wrong", 700, 200),
+                 _ocr_word("OK", 850, 620)]
+        with mock.patch.object(driver.time, "sleep", lambda _s: None), \
+                mock.patch.object(driver, "ocr_words",
+                                  lambda v, s: list(words)):
+            ok, detail = driver.click_primary(
+                vm, "Install", 180, "install-plan",
+                region=(320, 120, 960, 700), pick="lowest")
+        self.assertFalse(ok)
+        self.assertIn("error dialog", detail)
+        self.assertEqual(vm.clicks, [(880, 630)])
+
 
 class KickoffTests(unittest.TestCase):
     """Bug 13 (gui-test 48681147573 passed 17/17 without ever opening
