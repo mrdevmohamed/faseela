@@ -2907,19 +2907,52 @@ def gnome_set_live_password(vm: VM) -> tuple[bool, str]:
     the live user has an empty password, so any key (the driver's
     Shift wake) dismisses the unlocked shield. An installed user
     with a password locks normally. To exercise the real lock +
-    PAM unlock path the driver sets a throwaway password first —
-    /etc/pam.d/passwd carries nullok on both auth and password
-    (shadow recipe), so the empty current password is accepted —
+    PAM unlock path the driver sets a throwaway password first,
     then polls AccountsService until PasswordMode is REGULAR
     (accounts-daemon must notice the shadow change before the
     shell will lock). The enum is REGULAR=0, SET_AT_LOGIN=1,
     NONE=2 (accountsservice UserPasswordMode) — round 2 read it
     backwards, treated NONE (2) as success, and the typed
     "unlock" password landed in Calculator because the shield
-    had never locked (run 48910424878)."""
-    vm.run(f"printf '\\n%s\\n%s\\n' '{_GNOME_LOCK_PASSWORD}' "
-           f"'{_GNOME_LOCK_PASSWORD}' | passwd 2>&1 | tail -n 2",
-           timeout=60)
+    had never locked (run 48910424878).
+
+    How the password is set (proven 2026-12-12): root `chpasswd`
+    is the robust path — shadow rel 9 dropped the `use_authtok`
+    that made its PAM stack return PAM_AUTHTOK_ERR before ever
+    prompting (faseela-repo PR #403). The serial shell runs as
+    `live` and the driver has no other privileged-command path;
+    Faseela ships doas (not sudo) with `permit nopass live` on
+    the live system (the installer strips that line), so try
+    `doas chpasswd` first, then `su root` (root's password is
+    empty on the live system only). Both are timeout-bounded in
+    case they ever prompt. Self-service `passwd` is the last
+    resort and must get exactly new+retype: nullok makes
+    pam_unix skip the "Current password:" prompt for the
+    passwordless live user,
+    so the old leading empty line landed in "New password:",
+    mismatched the retype, and failed with PAM_TRY_AGAIN."""
+    attempts: list[tuple[str, int]] = []
+
+    def attempt(method: str, cmd: str) -> bool:
+        rc, _out = vm.run(cmd, timeout=60)
+        attempts.append((method, rc))
+        return rc == 0
+
+    set_ok = attempt(
+        "doas chpasswd",
+        f"printf 'live:%s\\n' '{_GNOME_LOCK_PASSWORD}' "
+        "| timeout 20 doas chpasswd 2>&1")
+    if not set_ok:
+        set_ok = attempt(
+            "su chpasswd",
+            f"printf 'live:%s\\n' '{_GNOME_LOCK_PASSWORD}' "
+            "| timeout 20 su root -c chpasswd 2>&1")
+    if not set_ok:
+        attempt(
+            "passwd",
+            f"printf '%s\\n%s\\n' '{_GNOME_LOCK_PASSWORD}' "
+            f"'{_GNOME_LOCK_PASSWORD}' | passwd 2>&1")
+    tried = ", ".join(f"{m} rc={r}" for m, r in attempts)
     deadline = time.monotonic() + 60
     mode = "?"
     while time.monotonic() < deadline:
@@ -2932,13 +2965,13 @@ def gnome_set_live_password(vm: VM) -> tuple[bool, str]:
         if len(parts) >= 2 and parts[0] == "i":
             mode = parts[1]
             if mode == "0":
-                return True, (f"live password set "
+                return True, (f"live password set via {tried} "
                               f"(PasswordMode={mode}/REGULAR)")
         time.sleep(5)
     return False, (f"live password not registered "
-                   f"(PasswordMode={mode}, want 0/REGULAR; "
-                   "2 is NONE); gnome-shell will not lock a "
-                   "passwordless user")
+                   f"(tried {tried}; PasswordMode={mode}, "
+                   "want 0/REGULAR; 2 is NONE); gnome-shell "
+                   "will not lock a passwordless user")
 
 
 def gnome_lock_screen(vm: VM, before: str = "before-lock",

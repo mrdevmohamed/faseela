@@ -893,8 +893,11 @@ class GnomeTests(unittest.TestCase):
         # A throwaway password is set before locking (the shell
         # will not lock the passwordless live user) and Accounts
         # Service must register it (PasswordMode == 0/REGULAR;
-        # NONE is 2).
-        self.assertIn("passwd", joined)
+        # NONE is 2). Root chpasswd is the robust path; the old
+        # self-service passwd input had a leading empty line that
+        # nullok turned into a failed "New password:".
+        self.assertIn("chpasswd", joined)
+        self.assertNotIn(r"printf '\n%s", joined)
         self.assertIn("PasswordMode", joined)
         self.assertIn("OverviewActive", joined)
         self.assertIn("GetActive", joined)
@@ -1127,10 +1130,47 @@ class GnomeVisualProofTests(unittest.TestCase):
                     return 0, self.modes.pop(0)
                 return super().run(cmd, timeout)
 
+        vm = PasswordVM()
         with mock.patch.object(driver.time, "sleep", lambda _s: None):
-            ok, detail = driver.gnome_set_live_password(PasswordVM())
+            ok, detail = driver.gnome_set_live_password(vm)
         self.assertTrue(ok, detail)
         self.assertIn("PasswordMode=0", detail)
+        # doas chpasswd works in the fake (permit nopass live),
+        # so neither su nor self-service passwd runs.
+        joined = "\n".join(vm.commands)
+        self.assertIn("doas chpasswd", joined)
+        self.assertIn("live:", joined)
+        self.assertNotIn("su root", joined)
+        self.assertNotIn("| passwd", joined)
+        self.assertIn("doas chpasswd rc=0", detail)
+
+    def test_set_live_password_su_then_passwd_fallback(self):
+        # doas and su chpasswd both fail (e.g. an ISO
+        # predating the shadow use_authtok fix): fall back to
+        # self-service passwd with exactly new+retype — nullok
+        # skips the current-password prompt, so a leading empty
+        # line would land in "New password:" and fail.
+        class FallbackVM(GnomeFakeVM):
+            def run(self, cmd, timeout=60):
+                self.commands.append(cmd)
+                if "chpasswd" in cmd:
+                    return 1, "Authentication token manipulation error"
+                if "PasswordMode" in cmd:
+                    return 0, "i 0"
+                if "| passwd" in cmd:
+                    return 0, "password updated successfully"
+                return super().run(cmd, timeout)
+
+        vm = FallbackVM()
+        with mock.patch.object(driver.time, "sleep", lambda _s: None):
+            ok, detail = driver.gnome_set_live_password(vm)
+        self.assertTrue(ok, detail)
+        joined = "\n".join(vm.commands)
+        self.assertIn("doas chpasswd", joined)
+        self.assertIn("su root -c chpasswd", joined)
+        self.assertIn(r"printf '%s\n%s\n'", joined)
+        self.assertNotIn(r"printf '\n%s", joined)
+        self.assertIn("passwd rc=0", detail)
 
     def test_set_live_password_never_registers_fails(self):
         # Still NONE (2) at the deadline: fail honestly — the shell
@@ -1148,6 +1188,7 @@ class GnomeVisualProofTests(unittest.TestCase):
             ok, detail = driver.gnome_set_live_password(NoPasswordVM())
         self.assertFalse(ok)
         self.assertIn("PasswordMode=2", detail)
+        self.assertIn("doas chpasswd rc=0", detail)
 
     def test_launch_app_exits_before_paint_fails_promptly(self):
         # Round 3: nautilus/Settings started then exited (missing
