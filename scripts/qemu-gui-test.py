@@ -352,7 +352,15 @@ def ocr_words(vm: VM, shot_name: str) -> list[dict]:
 
 
 def _norm_word(text: str) -> str:
-    return text.strip(".,:;!?()[]{}\"'|/\\").lower()
+    # Strip any non-alphanumeric edges: OCR glues curly quotes and
+    # brackets onto labels ("“OK" in GUI 49011042749, which kept the
+    # error dialog's OK button unfindable).
+    text = text.strip()
+    while text and not text[0].isalnum():
+        text = text[1:]
+    while text and not text[-1].isalnum():
+        text = text[:-1]
+    return text.lower()
 
 
 def find_word(words: list[dict], needle: str,

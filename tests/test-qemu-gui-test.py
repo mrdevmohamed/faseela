@@ -2163,6 +2163,13 @@ class PrimaryButtonBlobTests(unittest.TestCase):
         self.assertIn("error dialog", detail)
         self.assertEqual(vm.clicks, [(880, 630)])
 
+    def test_norm_word_strips_curly_quotes(self):
+        # GUI 49011042749 OCR: the dialog button read as "“OK".
+        self.assertEqual(driver._norm_word("“OK"), "ok")
+        self.assertEqual(driver._norm_word("(Install)."), "install")
+        self.assertEqual(driver._norm_word("faseela-store"),
+                         "faseela-store")
+
 
 class KickoffTests(unittest.TestCase):
     """Bug 13 (gui-test 48681147573 passed 17/17 without ever opening
