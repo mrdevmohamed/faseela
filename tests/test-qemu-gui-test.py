@@ -490,7 +490,7 @@ class GnomeFakeVM(FakeVM):
         if "lock-session" in cmd:
             return 0, "locked"
         if "PasswordMode" in cmd:
-            return 0, "i 1"
+            return 0, "i 0"
         if "passwd" in cmd:
             return 0, "password updated successfully"
         if "gdm-password" in cmd:
@@ -866,23 +866,23 @@ class GnomeTests(unittest.TestCase):
         self.assertIn("firefox-bin", joined)
         self.assertIn("color-scheme", joined)
         self.assertIn("مرحبا فاسيلا", joined)
-        # nautilus/Settings launch through their desktop files (gio
-        # launch activation), not as bare binaries — bare launches
-        # from the serial console never painted (run 48903731871) —
-        # with the session identity vars the serial shell lacks.
-        self.assertIn("gio launch "
-                      "/usr/share/applications/org.gnome.Nautilus.desktop",
-                      joined)
-        self.assertIn("gio launch "
-                      "/usr/share/applications/org.gnome.Settings.desktop",
-                      joined)
+        # dbus-daemon-activated apps (nautilus, Settings, Disks,
+        # System Monitor) exec bare with session identity vars:
+        # `gio launch` from the serial console (no activation
+        # token) starts their --gapplication-service but no window
+        # ever presents (runs 48910424878, 48918055216). Calculator
+        # (no DBusActivatable) and Software (systemd Type=dbus)
+        # paint via gio launch and keep it.
+        self.assertIn("nautilus --new-window", joined)
+        self.assertIn("gnome-control-center", joined)
+        self.assertIn("gnome-disks", joined)
+        self.assertIn("gnome-system-monitor", joined)
+        self.assertNotIn("org.gnome.Nautilus.desktop", joined)
+        self.assertNotIn("org.gnome.Settings.desktop", joined)
         self.assertIn("XDG_CURRENT_DESKTOP=GNOME", joined)
         self.assertIn("gnome-control-c", joined)
-        # P1 apps: desktop-file launch + 15-char truncated comms.
         for desktop_id, proc in (
                 ("org.gnome.Calculator.desktop", "gnome-calculato"),
-                ("org.gnome.DiskUtility.desktop", "gnome-disks"),
-                ("org.gnome.SystemMonitor.desktop", "gnome-system-mo"),
                 ("org.gnome.Software.desktop", "gnome-software")):
             self.assertIn(f"gio launch /usr/share/applications/"
                           f"{desktop_id}", joined)
@@ -892,7 +892,8 @@ class GnomeTests(unittest.TestCase):
         self.assertIn("pkill -x firefox-bin", joined)
         # A throwaway password is set before locking (the shell
         # will not lock the passwordless live user) and Accounts
-        # Service must register it (PasswordMode != NONE).
+        # Service must register it (PasswordMode == 0/REGULAR;
+        # NONE is 2).
         self.assertIn("passwd", joined)
         self.assertIn("PasswordMode", joined)
         self.assertIn("OverviewActive", joined)
@@ -1112,12 +1113,13 @@ class GnomeVisualProofTests(unittest.TestCase):
         self.assertIn("org.gnome.Nautilus.desktop", reactivations[0])
 
     def test_set_live_password_registers(self):
-        # PasswordMode leaves NONE (0) once accounts-daemon notices
-        # the shadow change; only then will the shell lock.
+        # PasswordMode is REGULAR (0) once accounts-daemon notices
+        # the shadow change; NONE is 2 (round 2 read the enum
+        # backwards and false-passed on NONE).
         class PasswordVM(GnomeFakeVM):
             def __init__(self):
                 super().__init__()
-                self.modes = ["i 0", "i 1"]
+                self.modes = ["i 2", "i 0"]
 
             def run(self, cmd, timeout=60):
                 if "PasswordMode" in cmd:
@@ -1128,16 +1130,16 @@ class GnomeVisualProofTests(unittest.TestCase):
         with mock.patch.object(driver.time, "sleep", lambda _s: None):
             ok, detail = driver.gnome_set_live_password(PasswordVM())
         self.assertTrue(ok, detail)
-        self.assertIn("PasswordMode=1", detail)
+        self.assertIn("PasswordMode=0", detail)
 
     def test_set_live_password_never_registers_fails(self):
-        # Still NONE at the deadline: fail honestly — the shell
+        # Still NONE (2) at the deadline: fail honestly — the shell
         # would not lock, so the lock checks must not pass.
         class NoPasswordVM(GnomeFakeVM):
             def run(self, cmd, timeout=60):
                 if "PasswordMode" in cmd:
                     self.commands.append(cmd)
-                    return 0, "i 0"
+                    return 0, "i 2"
                 return super().run(cmd, timeout)
 
         clock = SteppedClock([0, 0, 1000])
@@ -1145,7 +1147,37 @@ class GnomeVisualProofTests(unittest.TestCase):
                 mock.patch.object(driver.time, "monotonic", clock):
             ok, detail = driver.gnome_set_live_password(NoPasswordVM())
         self.assertFalse(ok)
-        self.assertIn("PasswordMode=0", detail)
+        self.assertIn("PasswordMode=2", detail)
+
+    def test_launch_app_exits_before_paint_fails_promptly(self):
+        # Round 3: nautilus/Settings started then exited (missing
+        # localsearch schema / inactivity) while the driver polled
+        # screenshots for 300 s and reported them "alive". The
+        # launch must notice the exit, fail promptly, and attach
+        # journal evidence.
+        class ExitingVM(GnomeFakeVM):
+            def __init__(self):
+                super().__init__()
+                self._pgreps = 0
+
+            def run(self, cmd, timeout=60):
+                if "journalctl" in cmd:
+                    self.commands.append(cmd)
+                    return 0, "Settings schema is not installed"
+                if "pgrep" in cmd and "echo yes" in cmd:
+                    self.commands.append(cmd)
+                    self._pgreps += 1
+                    # Alive for the launch probe, dead by the poll.
+                    return 0, "yes" if self._pgreps == 1 else "no"
+                return super().run(cmd, timeout)
+
+        with mock.patch.object(driver.time, "sleep", lambda _s: None):
+            ok, detail = driver.launch_gnome_app(
+                ExitingVM(), "nautilus", "nautilus", "app-nautilus",
+                display="wayland-0")
+        self.assertFalse(ok)
+        self.assertIn("exited before its window painted", detail)
+        self.assertIn("Settings schema is not installed", detail)
 
     def test_lock_screen_while_locked(self):
         with mock.patch.object(driver.time, "sleep", lambda _s: None):
