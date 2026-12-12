@@ -3723,7 +3723,13 @@ def _store_click_nav(vm: VM, label: str) -> tuple[bool, str]:
 
 
 def _store_search(vm: VM, term: str, label: str) -> tuple[bool, str]:
-    """Type a term into the store search box, clearing old text."""
+    """Type a term into the store search box, clearing old text.
+
+    Go Home first: typing in the search box while on the Updates
+    page does not navigate to results (GUI 49030711730 remove
+    flow typed 'make' on Updates and waited 180 s on that page)."""
+    _store_click_nav(vm, "Home")
+    time.sleep(2)
     ok, detail = click_text(vm, ["Search"], 45, label,
                             region=(140, 60, 1100, 180))
     if not ok:
