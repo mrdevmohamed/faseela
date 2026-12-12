@@ -2756,8 +2756,12 @@ def _arabic_glyph_metrics(px: bytes, w: int, h: int) -> dict:
             cur = stack.pop()
             cx, cy = cur % rw, cur // rw
             coords.append((cx, cy))
+            # 8-connectivity: thin diagonal strokes (and Arabic's
+            # cursive joins) touch only at corners.
             for nx, ny in ((cx - 1, cy), (cx + 1, cy),
-                           (cx, cy - 1), (cx, cy + 1)):
+                           (cx, cy - 1), (cx, cy + 1),
+                           (cx - 1, cy - 1), (cx + 1, cy - 1),
+                           (cx - 1, cy + 1), (cx + 1, cy + 1)):
                 if 0 <= nx < rw and 0 <= ny < rh:
                     nidx = ny * rw + nx
                     if mask[nidx] and not visited[nidx]:
@@ -2768,7 +2772,9 @@ def _arabic_glyph_metrics(px: bytes, w: int, h: int) -> dict:
         ys = [c[1] for c in coords]
         bw = max(xs) - min(xs) + 1
         bh = max(ys) - min(ys) + 1
-        if area < 3 or bw > 100 or bh > 40 or bh < 3:
+        # bh >= 2 keeps Arabic dots (small square components);
+        # bw cap allows a whole connected word, not just a letter.
+        if area < 3 or bw > 160 or bh > 40 or bh < 2:
             continue
         total += 1
         glyph_pixels += area
