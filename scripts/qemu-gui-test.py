@@ -2280,6 +2280,13 @@ def test_x11(vm: VM, flavor: str) -> None:
     vm.check(f"file manager opens ({fm})", ok, d)
     ok, d = launch_x11_app(vm, term, term, f"app-{term}")
     vm.check(f"terminal opens ({term})", ok, d)
+    # Faseela Store ships in every flavor (faseela-repo PR #406);
+    # egui app, not DBusActivatable, exec'd bare like the file
+    # manager and terminal. Process alive + shot, as judged here;
+    # catalog content is not part of the check.
+    ok, d = launch_x11_app(vm, "faseela-store", "faseela-store",
+                           "app-faseela-store")
+    vm.check("faseela store opens", ok, d)
 
     # Browser where present (round-12: XFCE had none at all).
     rc, out = vm.run("command -v firefox firefox-esr chromium chromium-browser "
@@ -3196,6 +3203,11 @@ def test_gnome(vm: VM) -> None:
     # Monitor are dbus-daemon --gapplication-service apps and
     # never paint that way from the serial console (see the
     # nautilus comment above), so they exec bare like Settings.
+    # Faseela Store (faseela-repo PR #406, in every flavor) is an
+    # egui app, not DBusActivatable, so it also execs bare. The
+    # check is window paints + process alive only: on a live ISO
+    # its nawa queries may come back empty or error honestly, and
+    # catalog content is not what is being proven here.
     for check_name, cmd, proc, label in (
             ("calculator opens",
              "gio launch /usr/share/applications/"
@@ -3208,7 +3220,9 @@ def test_gnome(vm: VM) -> None:
             ("software opens",
              "gio launch /usr/share/applications/"
              "org.gnome.Software.desktop",
-             "gnome-software", "app-software")):
+             "gnome-software", "app-software"),
+            ("faseela store opens", "faseela-store",
+             "faseela-store", "app-faseela-store")):
         ok, d = launch_gnome_app(vm, cmd, proc, label,
                                  display=display,
                                  reactivate_cmd=cmd)
@@ -3541,6 +3555,13 @@ def test_kde(vm: VM) -> None:
     ok, d = launch_wayland_app(vm, "konsole", "konsole", "app-konsole",
                                display=display, session_proc="plasmashell")
     vm.check("konsole opens", ok, d)
+    # Faseela Store ships in every flavor (faseela-repo PR #406);
+    # egui app, not DBusActivatable, exec'd bare. Process alive +
+    # shot, as judged here; catalog content is not part of it.
+    ok, d = launch_wayland_app(vm, "faseela-store", "faseela-store",
+                               "app-faseela-store",
+                               display=display, session_proc="plasmashell")
+    vm.check("faseela store opens", ok, d)
     rc, out = vm.run("command -v firefox || echo none", timeout=60)
     vm.check("firefox installed", "none" not in out, out.strip())
     if "firefox" in out:
@@ -3643,6 +3664,12 @@ def test_cosmic(vm: VM) -> None:
     ok, d = launch_wayland_app(vm, "cosmic-term", "cosmic-term",
                                "app-cosmic-term")
     vm.check("cosmic-term opens", ok, d)
+    # Faseela Store ships in every flavor (faseela-repo PR #406);
+    # egui app, not DBusActivatable, exec'd bare. Process alive +
+    # shot, as judged here; catalog content is not part of it.
+    ok, d = launch_wayland_app(vm, "faseela-store", "faseela-store",
+                               "app-faseela-store")
+    vm.check("faseela store opens", ok, d)
     rc, out = vm.run("command -v firefox || echo none", timeout=60)
     vm.check("firefox installed", "none" not in out, out.strip())
 
