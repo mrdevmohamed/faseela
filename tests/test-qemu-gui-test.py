@@ -140,6 +140,7 @@ class FakeVM:
         self.shots: list[str] = []
         self.keys: list[str] = []
         self.typed: list[str] = []
+        self.clicks: list[tuple[int, int]] = []
         self.out = Path(tmp or tempfile.mkdtemp())
         self._run_script = list(run_script or [])
         self.probe_outputs: list[str] = []
@@ -175,6 +176,9 @@ class FakeVM:
 
     def type_text(self, text):
         self.typed.append(text)
+
+    def mouse_click(self, x, y):
+        self.clicks.append((x, y))
 
     def check(self, name, ok, detail=""):
         self.checks.append({"name": name, "ok": bool(ok), "detail": detail})
@@ -494,6 +498,10 @@ class GnomeFakeVM(FakeVM):
             "app-software": _gnome_frame_settings,
             "before-app-faseela-store": _gnome_frame_settings,
             "app-faseela-store": _gnome_frame_store_maximized,
+            "before-app-faseela-store-en": _gnome_frame_settings,
+            "app-faseela-store-en": _gnome_frame_store_maximized,
+            "before-app-faseela-store-updated": _gnome_frame_settings,
+            "app-faseela-store-updated": _gnome_frame_store_maximized,
             "before-lock": _gnome_frame_nautilus,
             "lock-screen": _gnome_frame_lock,
             "after-unlock": _gnome_frame_settings,
@@ -528,6 +536,45 @@ class GnomeFakeVM(FakeVM):
             return 0, "yes"
         if "command -v firefox" in cmd:
             return 0, "/usr/bin/firefox"
+        if "ip route" in cmd:
+            return 0, ("default via 10.0.2.2 dev eth0\n"
+                       "140.82.121.4 github.com")
+        if "nawa group list" in cmd:
+            return 0, ('NAWA_RC=0\n{"schema":1,"groups":'
+                       '[{"name":"Internet","name_en":"Internet"}]}\n'
+                       "NAWA_ERR_BEGIN\n")
+        if "nawa repoquery" in cmd:
+            return 0, ('NAWA_RC=0\n{"schema":1,"results":'
+                       '[{"name":"make","version":"4.4.1","rel":2}]}\n'
+                       "NAWA_ERR_BEGIN\n")
+        if "nawa query" in cmd:
+            # Installed-state queue: candidate pick (make absent),
+            # install verify (make present), update verify (store
+            # at 0.1.0-4), remove verify (make gone).
+            queue = getattr(self, "_query_queue", None)
+            if queue is None:
+                queue = self._query_queue = [
+                    [],
+                    [{"name": "make", "version": "4.4.1", "rel": 2}],
+                    [{"name": "faseela-store", "version": "0.1.0",
+                      "rel": 4}],
+                    [],
+                ]
+            packages = queue.pop(0) if len(queue) > 1 else queue[0]
+            import json as _json
+            return 0, ("NAWA_RC=0\n" + _json.dumps(
+                {"schema": 1, "packages": packages})
+                + "\nNAWA_ERR_BEGIN\n")
+        if "nawa outdated" in cmd:
+            return 0, ('NAWA_RC=0\n{"schema":1,"updates":'
+                       '[{"name":"faseela-store",'
+                       '"installed":{"version":"0.1.0","rel":3},'
+                       '"available":{"version":"0.1.0","rel":4}}]}\n'
+                       "NAWA_ERR_BEGIN\n")
+        if "command -v make" in cmd:
+            return 0, "/usr/bin/make"
+        if "pkill -x faseela-store" in cmd:
+            return 0, "store-closed"
         if "NetworkManager" in cmd:
             return 0, "NM=active EN=enabled ND=inactive NDE=disabled"
         if "systemctl --failed" in cmd:
@@ -686,6 +733,31 @@ class PaintPredicateTests(unittest.TestCase):
         self.assertTrue(driver.is_solid_black(self.SOLID_BLACK))
 
 
+def _ocr_word(text, x, y):
+    return {"text": text, "x": x, "y": y, "w": 60, "h": 20,
+            "conf": 90.0}
+
+
+STORE_OCR_WORDS = [
+    _ocr_word("Home", 20, 200), _ocr_word("Categories", 20, 280),
+    _ocr_word("Library", 20, 360), _ocr_word("Updates", 20, 440),
+    _ocr_word("Search", 400, 95), _ocr_word("Internet", 300, 300),
+    _ocr_word("Featured", 300, 250), _ocr_word("packages", 300, 350),
+    _ocr_word("View", 300, 500), _ocr_word("make", 400, 400),
+    _ocr_word("faseela-store", 400, 400),
+    _ocr_word("Description", 300, 600),
+    _ocr_word("Install", 1080, 190), _ocr_word("Remove", 1080, 270),
+    _ocr_word("Update", 1080, 190), _ocr_word("Installed", 400, 95),
+    _ocr_word("available", 400, 300), _ocr_word("Confirm", 640, 200),
+    _ocr_word("Install", 770, 590), _ocr_word("Remove", 770, 590),
+    _ocr_word("Update", 770, 590),
+]
+
+
+def _fake_store_ocr(vm, shot_name):
+    return list(STORE_OCR_WORDS)
+
+
 class GnomeTests(unittest.TestCase):
     """iso-gnome driver support, modelled on test_cosmic (Wayland),
     not test_x11. No QEMU, no network: sleeps are stubbed out, so
@@ -832,7 +904,8 @@ class GnomeTests(unittest.TestCase):
                         vm)["ok"])
 
     def test_full_gnome_flow(self):
-        with mock.patch.object(driver.time, "sleep", lambda _s: None):
+        with mock.patch.object(driver.time, "sleep", lambda _s: None), \
+                mock.patch.object(driver, "ocr_words", _fake_store_ocr):
             vm = GnomeFakeVM()
             driver.test_gnome(vm)
         self.assertEqual(
@@ -860,6 +933,15 @@ class GnomeTests(unittest.TestCase):
              "system monitor opens",
              "software opens",
              "faseela store opens",
+             "store groups loaded",
+             "store categories browse",
+             "store search finds package",
+             "store detail opens",
+             "store install completes",
+             "store installed lists package",
+             "store updates page",
+             "store update applies",
+             "store remove completes",
              "PAM gdm-password service exists (nullok)",
              "lock screen paints",
              "lock screen unlocks with password",
@@ -872,10 +954,20 @@ class GnomeTests(unittest.TestCase):
         # power); Enter lifts the shield curtain, the throwaway
         # password is typed, Enter submits it (the shell will not
         # lock the passwordless live user — run 48903731871).
+        # +2 esc for the store E2E English relaunch and the
+        # post-update relaunch.
         self.assertEqual(vm.keys, ["ret", "ret", "esc", "esc", "esc",
                                    "esc", "esc", "esc", "esc", "esc",
-                                   "esc", "esc", "shift", "ret", "ret"])
-        self.assertEqual(vm.typed, [driver._GNOME_LOCK_PASSWORD])
+                                   "esc", "esc", "esc",
+                                   "ctrl-a", "ctrl-a", "esc", "ctrl-a",
+                                   "shift", "ret", "ret"])
+        self.assertEqual(vm.typed, ["make", "make", "faseela-store",
+                                    "make", driver._GNOME_LOCK_PASSWORD])
+        # Store E2E clicks: nav, group, search, result, detail
+        # Install, plan Install, Library, filter, Updates, search,
+        # result, detail Update, plan Update, search, result,
+        # detail Remove, plan Remove.
+        self.assertEqual(len(vm.clicks), 18)
         self.assertEqual(vm.shots, ["greeter", "plain-desktop",
                                     "before-app-nautilus", "app-nautilus",
                                     "before-app-kgx", "app-kgx",
@@ -889,6 +981,59 @@ class GnomeTests(unittest.TestCase):
                                     "before-app-software", "app-software",
                                     "before-app-faseela-store",
                                     "app-faseela-store",
+                                    "store-e2e-home-ar",
+                                    "before-app-faseela-store-en",
+                                    "app-faseela-store-en",
+                                    "store-e2e-home-en",
+                                    "store-e2e-nav-categories",
+                                    "store-e2e-nav-categories-after",
+                                    "store-e2e-categories-page",
+                                    "store-e2e-categories-group",
+                                    "store-e2e-categories-group-after",
+                                    "store-e2e-categories-group-after",
+                                    "store-e2e-nav-home",
+                                    "store-e2e-nav-home-after",
+                                    "store-e2e-search-box",
+                                    "store-e2e-search-box-after",
+                                    "store-e2e-search-results",
+                                    "store-e2e-search-result",
+                                    "store-e2e-search-result-after",
+                                    "store-e2e-detail",
+                                    "store-e2e-install-button",
+                                    "store-e2e-install-button-after",
+                                    "store-e2e-install-plan",
+                                    "store-e2e-install-plan-after",
+                                    "store-e2e-install-done",
+                                    "store-e2e-nav-library",
+                                    "store-e2e-nav-library-after",
+                                    "store-e2e-library",
+                                    "store-e2e-library-filter",
+                                    "store-e2e-library-filter-after",
+                                    "store-e2e-library-list",
+                                    "store-e2e-nav-updates",
+                                    "store-e2e-nav-updates-after",
+                                    "store-e2e-updates-page",
+                                    "store-e2e-update-search-box",
+                                    "store-e2e-update-search-box-after",
+                                    "store-e2e-update-result",
+                                    "store-e2e-update-result-after",
+                                    "store-e2e-update-detail",
+                                    "store-e2e-update-button",
+                                    "store-e2e-update-button-after",
+                                    "store-e2e-update-plan",
+                                    "store-e2e-update-plan-after",
+                                    "store-e2e-update-done",
+                                    "before-app-faseela-store-updated",
+                                    "app-faseela-store-updated",
+                                    "store-e2e-remove-search-box",
+                                    "store-e2e-remove-search-box-after",
+                                    "store-e2e-remove-result",
+                                    "store-e2e-remove-result-after",
+                                    "store-e2e-remove-button",
+                                    "store-e2e-remove-button-after",
+                                    "store-e2e-remove-plan",
+                                    "store-e2e-remove-plan-after",
+                                    "store-e2e-remove-done",
                                     "before-lock", "lock-screen",
                                     "after-unlock"])
         joined = "\n".join(vm.commands)
@@ -970,7 +1115,8 @@ class GnomeTests(unittest.TestCase):
                     return 0, "LockedHint=yes"
                 return super().run(cmd, timeout)
 
-        with mock.patch.object(driver.time, "sleep", lambda _s: None):
+        with mock.patch.object(driver.time, "sleep", lambda _s: None), \
+                mock.patch.object(driver, "ocr_words", _fake_store_ocr):
             vm = LockedHintYesVM()
             driver.test_gnome(vm)
         check = self._check("lock screen unlocks with password", vm)
@@ -3315,6 +3461,57 @@ class GuestMemFloorTests(unittest.TestCase):
             self.assertEqual(driver._guest_mem(), 2048)
 
 
+class StoreE2ETests(unittest.TestCase):
+    """OCR label location + fail-soft cascade for store_e2e_checks."""
+
+    def test_find_word_is_exact_not_prefix(self):
+        words = [_ocr_word("Installed", 100, 100),
+                 _ocr_word("Install", 200, 100),
+                 _ocr_word("Updates", 100, 200),
+                 _ocr_word("Update", 200, 200)]
+        self.assertEqual(driver.find_word(words, "Install")["x"], 200)
+        self.assertEqual(driver.find_word(words, "Update")["x"], 200)
+        self.assertIsNone(driver.find_word(words, "Remove"))
+
+    def test_find_word_region_and_lowest(self):
+        words = [_ocr_word("Install", 1080, 190),
+                 _ocr_word("Install", 770, 590)]
+        # Plan dialog: centre region, lowest occurrence.
+        hit = driver.find_word(words, "Install",
+                               region=(320, 120, 960, 700),
+                               pick="lowest")
+        self.assertEqual((hit["x"], hit["y"]), (770, 590))
+
+    def test_parse_ocr_tsv(self):
+        tsv = ("level\tpage_num\tblock_num\tpar_num\tline_num\t"
+               "word_num\tleft\ttop\twidth\theight\tconf\ttext\n"
+               "5\t1\t1\t1\t1\t1\t10\t20\t60\t18\t91.5\tInstall\n"
+               "4\t1\t1\t1\t1\t0\t0\t0\t100\t20\t-1\t\n")
+        words = driver._parse_ocr_tsv(tsv)
+        self.assertEqual(len(words), 1)
+        self.assertEqual(words[0]["text"], "Install")
+        self.assertEqual((words[0]["x"], words[0]["y"]), (10, 20))
+
+    def test_no_network_fails_all_store_checks_honestly(self):
+        class NoNetVM(GnomeFakeVM):
+            def run(self, cmd, timeout=60):
+                if "ip route" in cmd:
+                    self.commands.append(cmd)
+                    return 0, ""
+                return super().run(cmd, timeout)
+
+        # Stepped clock: network wait deadline passes immediately.
+        clock = SteppedClock([0, 0, 1e9])
+        with mock.patch.object(driver.time, "sleep", lambda _s: None), \
+                mock.patch.object(driver.time, "monotonic", clock):
+            vm = NoNetVM()
+            driver.store_e2e_checks(vm, "wayland-0")
+        self.assertEqual(len(vm.checks), 9)
+        self.assertTrue(all(not c["ok"] for c in vm.checks))
+        self.assertIn("network", vm.checks[0]["detail"])
+        self.assertEqual(vm.clicks, [])
+
+
 class QemuCmdTests(unittest.TestCase):
     """VM._qemu_cmd() (install-test support): with no disk the command
     is exactly the old one; with a disk it gains a virtio-blk drive
@@ -3362,6 +3559,22 @@ class QemuCmdTests(unittest.TestCase):
         self.assertEqual(device, "virtio-blk-pci,drive=install-disk,"
                          "bootindex=1")
         self.assertEqual(cmd[cmd.index("-boot") + 1], "c")
+
+    def test_network_and_tablet_for_store_e2e(self):
+        # iso-gnome only (set in main): user-mode NIC so the store
+        # can fetch from the repository, usb-tablet + QMP so the
+        # driver can click OCR-located labels. Other flavors keep
+        # -nic none and no pointer (test_no_disk_is_the_old_command).
+        vm = driver.VM(Path("iso/faseela-gnome-x86_64.iso"),
+                       Path("/tmp/out"), "kvm", 2048, 2,
+                       network=True, tablet=True)
+        cmd = vm._qemu_cmd()
+        self.assertEqual(cmd[cmd.index("-nic") + 1],
+                         "user,model=virtio-net-pci")
+        self.assertIn("usb-tablet,bus=xhci.0", cmd)
+        self.assertIn("qemu-xhci,id=xhci", cmd)
+        self.assertEqual(cmd[cmd.index("-qmp") + 1],
+                         "unix:/tmp/out/qmp.sock,server,nowait")
 
     def test_tcg_uses_cpu_max(self):
         vm = driver.VM(Path("iso/x.iso"), Path("/tmp/out"), "tcg",

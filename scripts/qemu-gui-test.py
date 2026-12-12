@@ -257,6 +257,172 @@ def ocr_terminal_text(vm: VM, shot_name: str) -> tuple[bool, str]:
     return found, detail
 
 
+# --------------------------------------------------------------------------
+# OCR word location (store E2E): find a visible English label in a
+# screendump and click its centre. The store is driven in English
+# (--lang en) for this: the workflow installs tesseract-ocr without
+# the Arabic data, and package/group names are English data anyway.
+# Arabic-default rendering stays covered by the opens check + the
+# store-e2e-home-ar screenshot. The GNOME store window is dark
+# (white text), which tesseract reads poorly, so an inverted copy is
+# OCR'd too and the richer word set wins.
+# --------------------------------------------------------------------------
+def _parse_ocr_tsv(tsv: str) -> list[dict]:
+    """Parse tesseract TSV output into word boxes."""
+    words = []
+    lines = tsv.splitlines()
+    if not lines:
+        return words
+    header = lines[0].split("\t")
+    try:
+        idx = {name: header.index(name) for name in
+               ("level", "left", "top", "width", "height", "conf", "text")}
+    except ValueError:
+        return words
+    for line in lines[1:]:
+        parts = line.split("\t")
+        if len(parts) <= max(idx.values()):
+            continue
+        text = parts[idx["text"]].strip()
+        if not text or parts[idx["level"]] != "5":
+            continue
+        try:
+            words.append({
+                "text": text,
+                "x": int(parts[idx["left"]]),
+                "y": int(parts[idx["top"]]),
+                "w": int(parts[idx["width"]]),
+                "h": int(parts[idx["height"]]),
+                "conf": float(parts[idx["conf"]]),
+            })
+        except ValueError:
+            continue
+    return words
+
+
+def ocr_words(vm: VM, shot_name: str) -> list[dict]:
+    """OCR words with boxes for a screendump (normal + inverted)."""
+    import shutil
+    if shutil.which("tesseract") is None:
+        return []
+    png = vm.out / f"{shot_name}.png"
+    if not png.exists():
+        return []
+    # Upscale 2x: at 1x tesseract missed the small grey nav labels
+    # ("Categories" in run 48963324202) while reading the larger
+    # headings. Coordinates are divided back to framebuffer pixels.
+    candidates = []
+    for suffix, vf in (("big", "scale=iw*2:ih*2"),
+                       ("inv", "negate,scale=iw*2:ih*2")):
+        cand = vm.out / f"{shot_name}-{suffix}.png"
+        try:
+            subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(png),
+                            "-vf", vf, str(cand)],
+                           check=True, timeout=120)
+            candidates.append(cand)
+        except Exception:  # noqa: BLE001 - other copy may still OCR
+            pass
+    if not candidates:
+        candidates = [png]
+    best: list[dict] = []
+    for cand in candidates:
+        try:
+            proc = subprocess.run(
+                ["tesseract", str(cand), "stdout", "--psm", "6", "tsv"],
+                capture_output=True, text=True, timeout=120)
+        except Exception:  # noqa: BLE001 - OCR trouble is not a verdict
+            continue
+        words = _parse_ocr_tsv(proc.stdout or "")
+        if cand != png:
+            for w in words:
+                w["x"] //= 2
+                w["y"] //= 2
+                w["w"] //= 2
+                w["h"] //= 2
+        if len(words) > len(best):
+            best = words
+    # Keep the raw OCR beside the screenshot so a failed click is
+    # diagnosable from the artifact alone.
+    try:
+        (vm.out / f"{shot_name}-ocr.txt").write_text(
+            " ".join(w["text"] for w in best), encoding="utf-8")
+    except OSError:
+        pass
+    return best
+
+
+def _norm_word(text: str) -> str:
+    return text.strip(".,:;!?()[]{}\"'|/\\").lower()
+
+
+def find_word(words: list[dict], needle: str,
+              region: tuple[int, int, int, int] | None = None,
+              pick: str = "first") -> dict | None:
+    """First OCR word exactly matching `needle` (case/punct-insensitive).
+
+    Exact match matters: "Install" must not match the "Installed"
+    badge, "Update" must not match the "Updates" nav item. `region`
+    is (x0, y0, x1, y1) in framebuffer pixels; `pick` is first /
+    last / lowest (largest y — dialog buttons sit at the bottom)."""
+    want = _norm_word(needle)
+    hits = []
+    for w in words:
+        if _norm_word(w["text"]) != want:
+            continue
+        cx, cy = w["x"] + w["w"] // 2, w["y"] + w["h"] // 2
+        if region and not (region[0] <= cx <= region[2]
+                           and region[1] <= cy <= region[3]):
+            continue
+        hits.append(w)
+    if not hits:
+        return None
+    if pick == "last":
+        return hits[-1]
+    if pick == "lowest":
+        return max(hits, key=lambda w: w["y"])
+    return hits[0]
+
+
+def wait_text(vm: VM, needles: list[str], timeout: int, label: str,
+              region: tuple[int, int, int, int] | None = None,
+              pick: str = "first") -> tuple[dict | None, str, list[dict]]:
+    """Poll screendumps until any needle is OCR-visible.
+
+    Returns (word, shot_name, words). The shot name is stable across
+    polls (each poll overwrites it), so the artifact keeps the final
+    frame for the stage."""
+    shot_name = f"store-e2e-{label}"
+    deadline = time.monotonic() + timeout
+    words: list[dict] = []
+    while True:
+        vm.shot(shot_name)
+        words = ocr_words(vm, shot_name)
+        for needle in needles:
+            word = find_word(words, needle, region=region, pick=pick)
+            if word is not None:
+                return word, shot_name, words
+        if time.monotonic() >= deadline:
+            return None, shot_name, words
+        time.sleep(8)
+
+
+def click_text(vm: VM, needles: list[str], timeout: int, label: str,
+               region: tuple[int, int, int, int] | None = None,
+               pick: str = "first") -> tuple[bool, str]:
+    """Wait for a label, click its centre, screenshot the result."""
+    word, shot_name, words = wait_text(vm, needles, timeout, label,
+                                       region=region, pick=pick)
+    if word is None:
+        seen = " ".join(w["text"] for w in words)[:300]
+        return False, (f"{'/'.join(needles)} not visible within "
+                       f"{timeout}s (ocr: {seen!r})")
+    cx, cy = word["x"] + word["w"] // 2, word["y"] + word["h"] // 2
+    vm.mouse_click(cx, cy)
+    time.sleep(3)
+    vm.shot(f"store-e2e-{label}-after")
+    return True, f"clicked {word['text']!r} at ({cx},{cy})"
+
+
 class GuiTestError(Exception):
     """Infra failure: QEMU died, boot never reached login, harness error.
     A check failure is never raised — it is recorded with vm.check()."""
@@ -486,7 +652,8 @@ class VM:
 
     def __init__(self, iso: Path | None, out: Path, accel: str, mem: int,
                  cpus: int, disk: Path | None = None,
-                 boot: str = "d") -> None:
+                 boot: str = "d", network: bool = False,
+                 tablet: bool = False) -> None:
         self.iso = Path(iso) if iso is not None else None
         self.out = Path(out)
         self.accel = accel
@@ -501,6 +668,16 @@ class VM:
         # disk the command is exactly the old one.
         self.disk = Path(disk) if disk is not None else None
         self.boot = boot
+        # Store E2E (iso-gnome only, set in main): the store fetches
+        # groups/packages from the signed remote repository, so its
+        # test needs a NIC (user-mode NAT) — every other flavor keeps
+        # the historical `-nic none`. The tablet gives an absolute
+        # pointer so mouse_click() can aim at OCR-located labels;
+        # without it QEMU only has the relative PS/2 mouse, whose
+        # libinput acceleration makes coordinates unrepeatable.
+        self.network = network
+        self.tablet = tablet
+        self._frame_size = (1280, 800)
         self.checks: list[dict] = []
         self._proc: subprocess.Popen | None = None
         self._qemu_logf = None
@@ -545,19 +722,24 @@ class VM:
             ]
         if self.iso is not None:
             cmd += ["-cdrom", str(self.iso)]
+        if self.tablet:
+            cmd += ["-device", "qemu-xhci,id=xhci",
+                    "-device", "usb-tablet,bus=xhci.0",
+                    "-qmp", f"unix:{self.out / 'qmp.sock'},server,nowait"]
         cmd += [
             "-boot", self.boot,
             "-display", "none", "-vga", "std",
             "-serial", f"unix:{self.out / 'serial.sock'},server,nowait",
             "-monitor", f"unix:{self.out / 'monitor.sock'},server,nowait",
-            "-nic", "none", "-no-reboot",
+            "-nic", "user,model=virtio-net-pci" if self.network else "none",
+            "-no-reboot",
         ]
         return cmd
 
     def start(self) -> None:
         self.accel = self._resolve_accel()
         self.out.mkdir(parents=True, exist_ok=True)
-        for name in ("serial.sock", "monitor.sock"):
+        for name in ("serial.sock", "monitor.sock", "qmp.sock"):
             try:
                 (self.out / name).unlink()
             except FileNotFoundError:
@@ -805,6 +987,69 @@ class VM:
         finally:
             sock.close()
 
+    # -- QMP pointer (store E2E) -----------------------------------------
+    def _qmp(self, command: dict) -> dict:
+        """Send one QMP command and return its reply object.
+
+        A fresh connection per command: greeting, qmp_capabilities,
+        the command, then read until the return/error object (async
+        events are skipped). Only available when tablet=True added
+        the QMP socket."""
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(15)
+        try:
+            sock.connect(str(self.out / "qmp.sock"))
+            f = sock.makefile("rwb", buffering=0)
+
+            def rpc(obj: dict) -> dict:
+                f.write(json.dumps(obj).encode() + b"\n")
+                while True:
+                    line = f.readline()
+                    if not line:
+                        raise GuiTestError("QMP connection closed")
+                    reply = json.loads(line)
+                    if "return" in reply or "error" in reply:
+                        return reply
+                    # greeting / async event: keep reading
+
+            f.readline()  # QMP greeting
+            rpc({"execute": "qmp_capabilities"})
+            reply = rpc(command)
+            if "error" in reply:
+                raise GuiTestError(f"QMP {command.get('execute')} "
+                                   f"failed: {reply['error']}")
+            return reply
+        except OSError as e:
+            raise GuiTestError(f"QMP command failed: {e}")
+        finally:
+            sock.close()
+
+    def mouse_move(self, x: int, y: int) -> None:
+        """Move the absolute pointer to framebuffer pixel (x, y).
+
+        QMP abs axes are 0..32767 across the display; the frame size
+        comes from the last screendump (1280x800 in CI)."""
+        w, h = self._frame_size
+        ax = max(0, min(32767, round(x * 32767 / max(1, w - 1))))
+        ay = max(0, min(32767, round(y * 32767 / max(1, h - 1))))
+        self._qmp({"execute": "input-send-event", "arguments": {
+            "events": [
+                {"type": "abs", "data": {"axis": "x", "value": ax}},
+                {"type": "abs", "data": {"axis": "y", "value": ay}},
+            ]}})
+
+    def mouse_click(self, x: int, y: int) -> None:
+        """Left-click at framebuffer pixel (x, y): move, settle, press,
+        release. The settle matters — egui registers hover/press on
+        separate frames, and a same-instant down+up can be dropped."""
+        self.mouse_move(x, y)
+        time.sleep(0.6)
+        for down in (True, False):
+            self._qmp({"execute": "input-send-event", "arguments": {
+                "events": [{"type": "btn", "data": {
+                    "button": "left", "down": down}}]}})
+            time.sleep(0.4)
+
     # -- screendumps ----------------------------------------------------
     def shot(self, name: str) -> dict:
         """Screendump the VGA console to {name}.ppm (+ .png via
@@ -830,7 +1075,10 @@ class VM:
                             str(png)], check=True, timeout=120)
         except Exception as e:  # noqa: BLE001 - PNG is a convenience copy
             log(f"shot {name}: ffmpeg conversion failed ({e}); PPM kept")
-        return analyze_ppm(ppm)
+        stats = analyze_ppm(ppm)
+        if stats.get("width") and stats.get("height"):
+            self._frame_size = (stats["width"], stats["height"])
+        return stats
 
     def wait_shot(self, predicate, timeout: int, interval: int,
                   label: str) -> tuple[bool, dict, str]:
@@ -3112,6 +3360,486 @@ def gnome_after_unlock(vm: VM, timeout: int = 180) -> tuple[bool, str]:
                    f"shot after-unlock)")
 
 
+# --------------------------------------------------------------------------
+# Faseela Store end-to-end (iso-gnome): browse, categories, search,
+# detail, install, installed list, updates page, update, remove —
+# through the real UI against the real signed repository.
+#
+# Why GNOME + network + English: the store's data comes from the
+# remote repository, so this flavor boots with a user-mode NIC
+# (VM.network, set in main for iso-gnome only) and an absolute
+# pointer (VM.tablet). The UI is driven in English (--lang en) so
+# OCR can locate labels (tesseract-ocr ships no Arabic data in CI);
+# the Arabic-default window is the earlier "faseela store opens"
+# check plus the store-e2e-home-ar screenshot taken here before the
+# relaunch. Every mutation goes through the store's real path:
+# dry-run plan dialog -> confirm -> pkexec -> polkit dialog (GNOME
+# Shell's built-in agent; the live user is passwordless, so the
+# dialog is confirm-only) -> progress -> toast. State is verified
+# over the serial console with nawa's machine API after each step —
+# a screenshot alone never proves an install.
+# --------------------------------------------------------------------------
+STORE_E2E_CANDIDATES = ("make", "ninja", "wl-clipboard", "grim",
+                        "iperf3", "net-tools", "tree", "htop")
+# Never pick these as the update-apply target while anything else is
+# outdated: replacing the package manager / C library / init under a
+# running session is not what this check is proving. faseela-store
+# itself is allowed as a last resort (the running binary is replaced
+# on disk; the flow relaunches it afterwards).
+STORE_E2E_UNSAFE_UPDATE = {
+    "nawa", "glibc", "systemd", "gcc", "linux", "kernel",
+    "gnome-shell", "mutter", "gdm", "dbus", "polkit",
+}
+
+
+def _nawa_json(vm: VM, args: str, timeout: int = 300) -> tuple[dict | None, str]:
+    """Run `nawa <args> --json` in the guest as live; parse the doc.
+
+    Returns (doc, detail). The JSON goes to a file first so progress
+    lines on stderr cannot corrupt the parse."""
+    rc, out = vm.run(
+        f"nawa {args} --json >/tmp/nawa-e2e.json 2>/tmp/nawa-e2e.err; "
+        f"echo NAWA_RC=$?; cat /tmp/nawa-e2e.json; "
+        f"echo NAWA_ERR_BEGIN; head -c 600 /tmp/nawa-e2e.err",
+        timeout=timeout)
+    m = re.search(r"NAWA_RC=(\d+)", out)
+    err = out.split("NAWA_ERR_BEGIN", 1)[-1].strip()[:300]
+    body = out.split("NAWA_ERR_BEGIN", 1)[0]
+    start = body.find("{")
+    doc = None
+    if start >= 0:
+        try:
+            doc = json.loads(body[start:])
+        except ValueError:
+            doc = None
+    detail = f"rc={m.group(1) if m else '?'}"
+    if err:
+        detail += f" err={err!r}"
+    return doc, detail
+
+
+def _nawa_installed(vm: VM, name: str) -> tuple[bool | None, str]:
+    """(installed, version-rel) for a package, via `nawa query`.
+
+    Query reads the installed database only. `nawa info` also needs
+    the local recipe tree, which a fresh system does not have until
+    `nawa sync` (run 48965512596: info make -> "recipe not found"),
+    so info cannot be the state oracle here."""
+    doc, detail = _nawa_json(vm, "query")
+    if not doc or "packages" not in doc:
+        return None, detail
+    for pkg in doc["packages"]:
+        if pkg.get("name") == name:
+            return True, f"{pkg.get('version')}-{pkg.get('rel')}"
+    return False, "not installed"
+
+
+def _store_wait_network(vm: VM, timeout: int = 240) -> tuple[bool, str]:
+    """Wait for DHCP + DNS in the guest (user-mode NAT)."""
+    deadline = time.monotonic() + timeout
+    last = ""
+    while True:
+        rc, out = vm.run(
+            "ip route show default; getent hosts github.com | head -1",
+            timeout=60)
+        last = out.strip().replace("\n", "; ")[:200]
+        if "default via" in out and "github.com" in out:
+            return True, last
+        if time.monotonic() >= deadline:
+            return False, f"no route/DNS within {timeout}s: {last}"
+        time.sleep(10)
+
+
+def _store_apply(vm: VM, verb: str, label: str, verify,
+                 timeout: int = 900) -> tuple[bool, str]:
+    """Confirm a store plan dialog, answer polkit, wait for verify().
+
+    `verb` is the plan dialog's primary button (Install/Remove/
+    Update). The dialog is centred (560 px wide), so the verb is
+    picked inside the centre region, lowest occurrence (buttons sit
+    at the dialog bottom; the same verb also exists on the page
+    behind it). Auth: poll for the polkit dialog and click
+    Authenticate — the live user has an empty password, so GNOME's
+    agent shows a confirm-only dialog; if a password field appears
+    instead, that is reported, not bypassed. verify() returns
+    (done, detail) from serial nawa state; the success toast is
+    supporting evidence, never the gate."""
+    ok, detail = click_text(vm, [verb], 180, f"{label}-plan",
+                            region=(320, 120, 960, 700), pick="lowest")
+    if not ok:
+        return False, f"plan dialog: {detail}"
+    auth_detail = "no polkit dialog seen (cached auth?)"
+    auth_clicked = False
+    progress_shot = False
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        done, vdetail = verify()
+        if done:
+            vm.shot(f"store-e2e-{label}-done")
+            return True, f"{auth_detail}; {vdetail}"
+        vm.shot(f"store-e2e-{label}-wait")
+        words = ocr_words(vm, f"store-e2e-{label}-wait")
+        if find_word(words, "Authenticate") is not None:
+            vm.shot(f"store-e2e-{label}-auth")
+            if not auth_clicked:
+                ok, d = click_text(vm, ["Authenticate"], 30,
+                                   f"{label}-auth-click")
+                auth_detail = f"polkit dialog: {d}"
+                auth_clicked = ok
+            else:
+                # Dialog still up after Authenticate: a password is
+                # being demanded. Press Enter once (empty password
+                # is the live user's real credential) and record it.
+                vm.sendkey("ret", 500)
+                auth_detail += "; dialog persisted, sent Enter"
+                time.sleep(10)
+        elif find_word(words, "wrong") is not None:
+            return False, (f"{auth_detail}; polkit rejected the "
+                           f"empty-password auth (see "
+                           f"store-e2e-{label}-wait.png)")
+        elif (find_word(words, "failed") is not None
+              or find_word(words, "wrong") is not None):
+            seen = " ".join(w["text"] for w in words)[:300]
+            return False, f"store reported failure (ocr: {seen!r})"
+        elif not progress_shot and find_word(words, "Working") is not None:
+            vm.shot(f"store-e2e-{label}-progress")
+            progress_shot = True
+        time.sleep(12)
+    done, vdetail = verify()
+    return done, f"{auth_detail}; timed out after {timeout}s; {vdetail}"
+
+
+STORE_NAV_Y = {"Home": 228, "Categories": 308, "Library": 388,
+               "Updates": 468}
+
+
+def _store_click_nav(vm: VM, label: str) -> tuple[bool, str]:
+    """Click a nav-rail item: OCR first, rail geometry as fallback.
+
+    The fallback is verified by the caller's page-content wait, so
+    a wrong click still fails the check honestly."""
+    ok, detail = click_text(vm, [label], 45, f"nav-{label.lower()}",
+                            region=(0, 0, 140, 800))
+    if ok:
+        return ok, detail
+    y = STORE_NAV_Y[label]
+    vm.mouse_click(52, y)
+    time.sleep(3)
+    vm.shot(f"store-e2e-nav-{label.lower()}-after")
+    return True, f"{label} not OCR-visible; clicked rail at (52,{y})"
+
+
+def _store_search(vm: VM, term: str, label: str) -> tuple[bool, str]:
+    """Type a term into the store search box, clearing old text."""
+    ok, detail = click_text(vm, ["Search"], 45, label,
+                            region=(140, 60, 1100, 180))
+    if not ok:
+        # Placeholder gone (previous term still in the box): click
+        # the box by geometry (centre of the top bar, 1280x800).
+        vm.mouse_click(690, 105)
+        time.sleep(2)
+        vm.shot(f"store-e2e-{label}-after")
+        detail = "search box clicked by geometry"
+    vm.sendkey("ctrl-a", 400)
+    vm.type_text(term)
+    time.sleep(5)
+    return True, detail
+
+
+def store_e2e_checks(vm: VM, display: str) -> None:
+    """Drive the store through its full user flow; record 9 checks.
+
+    Fail-soft chain: a failed prerequisite records the dependent
+    checks as failed with the reason instead of clicking blind.
+    The store is killed at the end so the lock checks that follow
+    type into the shield, never into the store."""
+    names = [
+        "store groups loaded", "store categories browse",
+        "store search finds package", "store detail opens",
+        "store install completes", "store installed lists package",
+        "store updates page", "store update applies",
+        "store remove completes",
+    ]
+    done: dict[str, tuple[bool, str]] = {}
+
+    def record(name: str, ok: bool, detail: str) -> bool:
+        done[name] = (ok, detail)
+        vm.check(name, ok, detail)
+        return ok
+
+    def finish(reason: str) -> None:
+        for name in names:
+            if name not in done:
+                record(name, False, reason)
+        vm.run("pkill -x faseela-store; sleep 2; echo store-closed",
+               timeout=60)
+
+    class _Abort(Exception):
+        """Candidate-dependent steps cannot continue; updates still run."""
+
+    def abort_missing(reason: str) -> None:
+        for name in names:
+            if name not in done and not name.startswith("store update"):
+                record(name, False, reason)
+
+    # Arabic-default home first (the opens check already launched
+    # it): screenshot whatever state it reached, then relaunch in
+    # English for OCR-driven automation.
+    vm.shot("store-e2e-home-ar")
+    net_ok, net_detail = _store_wait_network(vm)
+    if not net_ok:
+        finish(f"guest network never came up: {net_detail}")
+        return
+    groups_doc, groups_detail = _nawa_json(
+        vm, "group list --available", timeout=300)
+    groups = (groups_doc or {}).get("groups") or []
+    group_names = [g.get("name_en") or g.get("name") or ""
+                   for g in groups]
+    vm.run("pkill -x faseela-store; sleep 2; echo store-closed",
+           timeout=60)
+    ok, d = launch_gnome_app(vm, "faseela-store --lang en",
+                             "faseela-store", "app-faseela-store-en",
+                             display=display,
+                             reactivate_cmd="faseela-store --lang en",
+                             allow_maximized_window=True)
+    if not ok:
+        finish(f"store (English) never painted: {d}")
+        return
+
+    # 1. Browse: groups loaded in the UI (not the error state, not
+    # the loading spinner — GUI 48961062044 caught "جارٍ تحميل
+    # المجموعات…" because the first load fetches repository
+    # metadata over the network; poll generously for real content).
+    needles = [n.split()[0] for n in group_names if n][:6]
+    word, _shot, words = wait_text(
+        vm, needles + ["Featured"], 360, "home-en")
+    seen = " ".join(w["text"] for w in words)
+    browse_ok = word is not None and "Couldn't" not in seen
+    if not record("store groups loaded", browse_ok,
+                  f"{len(groups)} groups via nawa ({groups_detail}); "
+                  f"ui shows {word['text']!r}" if word else
+                  f"{len(groups)} groups via nawa ({groups_detail}); "
+                  f"no group name in UI (ocr: {seen[:200]!r})"):
+        finish("groups did not load; dependent store checks not run")
+        return
+
+    # 2. Categories page, then into a group.
+    ok, d = _store_click_nav(vm, "Categories")
+    if ok:
+        word, _s, words = wait_text(vm, ["packages"], 120,
+                                    "categories-page")
+        ok = word is not None
+        d += "; categories page lists groups" if ok else \
+            "; no group cards on categories page"
+        if ok:
+            ok2, d2 = click_text(vm, ["View"], 60, "categories-group",
+                                 region=(140, 150, 1280, 800))
+            d += f"; {d2}"
+            time.sleep(5)
+            vm.shot("store-e2e-categories-group-after")
+    record("store categories browse", ok, d)
+    _store_click_nav(vm, "Home")
+
+    # Pick a small not-installed package to install/remove. The
+    # repository must carry it (repoquery) and it must not be
+    # installed (query) — neither needs the local recipe tree.
+    package = None
+    for cand in STORE_E2E_CANDIDATES:
+        doc, _d = _nawa_json(vm, f"repoquery {cand}")
+        results = (doc or {}).get("results") or []
+        if not results:
+            continue
+        installed, _v = _nawa_installed(vm, cand)
+        if installed is False:
+            package = cand
+            break
+
+    install_ok = False
+    try:
+        if package is None:
+            raise _Abort(
+                "no not-installed candidate package found "
+                f"({', '.join(STORE_E2E_CANDIDATES)})")
+        # 3. Search for it.
+        ok, d = _store_search(vm, package, "search-box")
+        if ok:
+            word, _s, words = wait_text(vm, [package], 180, "search-results",
+                                        region=(140, 180, 1280, 800))
+            ok = word is not None
+            d = (f"search {package!r} shows the package" if ok else
+                 f"search {package!r} shows nothing (ocr: "
+                 f"{' '.join(w['text'] for w in words)[:200]!r})")
+        if not record("store search finds package", ok, d):
+            raise _Abort("search failed; dependent store checks not run")
+
+        # 4. Detail page.
+        ok, d = click_text(vm, [package], 60, "search-result",
+                           region=(140, 180, 1280, 800))
+        if ok:
+            word, _s, words = wait_text(vm, ["Description", "Install"],
+                                        180, "detail")
+            ok = word is not None
+            d = (f"detail page for {package} paints" if ok else
+                 "detail page never painted")
+        if not record("store detail opens", ok, d):
+            raise _Abort("detail failed; dependent store checks not run")
+
+        # 5. Install through plan dialog + polkit.
+        ok, d = click_text(vm, ["Install"], 120, "install-button",
+                           region=(700, 100, 1280, 400))
+        if ok:
+            def verify_install():
+                installed, version = _nawa_installed(vm, package)
+                return installed is True, f"{package} installed={installed} ({version})"
+            ok, d = _store_apply(vm, "Install", "install", verify_install)
+            if ok:
+                rc, out = vm.run(f"command -v {package} || echo missing",
+                                 timeout=60)
+                d += f"; binary: {out.strip()[:80]}"
+        install_ok = record("store install completes", ok, d)
+
+        # 6. Installed list (Library), filtered to the package.
+        if install_ok:
+            ok, d = _store_click_nav(vm, "Library")
+            if ok:
+                time.sleep(5)
+                vm.shot("store-e2e-library")
+                ok2, d2 = click_text(vm, ["installed"], 60, "library-filter",
+                                     region=(140, 60, 1100, 220))
+                if ok2:
+                    vm.type_text(package)
+                    time.sleep(5)
+                word, _s, words = wait_text(vm, [package], 180,
+                                            "library-list",
+                                            region=(140, 150, 1280, 800))
+                ok = word is not None
+                d = (f"library lists {package}" if ok else
+                     f"library does not show {package}")
+            record("store installed lists package", ok, d)
+        else:
+            record("store installed lists package", False,
+                   "install did not complete")
+
+    except _Abort as e:
+        abort_missing(str(e))
+
+    # 7. Updates page vs serial outdated list.
+    outdated_doc, outdated_detail = _nawa_json(
+        vm, "outdated --from repo", timeout=300)
+    updates = (outdated_doc or {}).get("updates") or []
+    update_names = [u.get("name") for u in updates if u.get("name")]
+    ok, d = _store_click_nav(vm, "Updates")
+    if ok:
+        word, _s, words = wait_text(
+            vm, ["available", "up", "again"], 240, "updates-page")
+        seen = " ".join(w["text"] for w in words)
+        if "Couldn't" in seen or "Couldn" in seen:
+            click_text(vm, ["Try", "again"], 60, "updates-retry",
+                       region=(140, 150, 1280, 600))
+            word, _s, words = wait_text(
+                vm, ["available", "up"], 240, "updates-page-retry")
+            seen = " ".join(w["text"] for w in words)
+        ok = word is not None
+        d = (f"{len(update_names)} outdated via nawa "
+             f"({', '.join(update_names[:6])}); page: {seen[:160]!r}")
+    record("store updates page", ok, d)
+
+    # 8. Apply one genuine update via its detail page.
+    target = next((n for n in update_names
+                   if n not in STORE_E2E_UNSAFE_UPDATE
+                   and n != "faseela-store"), None)
+    if target is None and "faseela-store" in update_names:
+        target = "faseela-store"
+    if target is None:
+        record("store update applies", True,
+               "no safe outdated package on this ISO "
+               f"({', '.join(update_names) or 'none'}); "
+               "apply not exercised")
+    else:
+        avail = next(u for u in updates if u.get("name") == target)
+        want = (f"{avail['available']['version']}-"
+                f"{avail['available']['rel']}")
+        ok, d = _store_search(vm, target, "update-search-box")
+        if ok:
+            ok, d = click_text(vm, [target], 180, "update-result",
+                               region=(140, 180, 1280, 800))
+        if ok:
+            word, _s, _w = wait_text(vm, ["Update"], 180,
+                                     "update-detail",
+                                     region=(700, 100, 1280, 400))
+            ok = word is not None
+            d = f"detail for {target} offers Update" if ok else \
+                f"no Update button on {target} detail"
+        if ok:
+            ok, d = click_text(vm, ["Update"], 60, "update-button",
+                               region=(700, 100, 1280, 400))
+        if ok:
+            def verify_update():
+                installed, version = _nawa_installed(vm, target)
+                return version == want, \
+                    f"{target} at {version} (want {want})"
+            ok, d = _store_apply(vm, "Update", "update", verify_update)
+        if not ok:
+            # Detail path unavailable (e.g. nawa info needs a recipe
+            # tree a fresh system lacks): fall back to the updates
+            # page's Update all — the other real user path. It
+            # applies every outdated package, nawa included.
+            detail_d = d
+            ok, d = _store_click_nav(vm, "Updates")
+            if ok:
+                ok, d = click_text(vm, ["all"], 120, "update-all",
+                                   region=(140, 60, 1280, 300),
+                                   pick="first")
+            if ok:
+                def verify_all():
+                    doc, _dd = _nawa_json(vm, "outdated --from repo")
+                    left = (doc or {}).get("updates") or []
+                    return not left, \
+                        f"{len(left)} updates left after Update all"
+                ok, d = _store_apply(vm, "Update", "update-all-apply",
+                                     verify_all)
+            d = f"detail path failed ({detail_d}); Update all: {d}"
+            if ok:
+                target = "faseela-store"  # replaced by Update all
+        record("store update applies", ok, f"{target} -> {want}; {d}")
+        if target == "faseela-store":
+            # The running store was replaced on disk; relaunch so
+            # the remove flow uses the updated binary.
+            vm.run("pkill -x faseela-store; sleep 2; echo store-closed",
+                   timeout=60)
+            launch_gnome_app(vm, "faseela-store --lang en",
+                             "faseela-store", "app-faseela-store-updated",
+                             display=display,
+                             reactivate_cmd="faseela-store --lang en",
+                             allow_maximized_window=True)
+
+    # 9. Remove the package installed in step 5.
+    if not install_ok:
+        if "store remove completes" not in done:
+            record("store remove completes", False,
+                   "install did not complete")
+        finish("done")
+        return
+    ok, d = _store_search(vm, package, "remove-search-box")
+    if ok:
+        ok, d = click_text(vm, [package], 180, "remove-result",
+                           region=(140, 180, 1280, 800))
+    if ok:
+        ok, d = click_text(vm, ["Remove"], 180, "remove-button",
+                           region=(700, 100, 1280, 400))
+    if ok:
+        def verify_remove():
+            installed, _v = _nawa_installed(vm, package)
+            return installed is False, f"{package} installed={installed}"
+        ok, d = _store_apply(vm, "Remove", "remove", verify_remove)
+        if ok:
+            rc, out = vm.run(f"command -v {package} || echo gone",
+                             timeout=60)
+            d += f"; binary: {out.strip()[:80]}"
+    record("store remove completes", ok, d)
+    finish("done")
+
+
 def test_gnome(vm: VM) -> None:
     """iso-gnome: GDM greeter + GNOME Shell on Wayland. Modelled on
     test_cosmic (Wayland, greeter + session-proc + app + lock flow),
@@ -3285,6 +4013,14 @@ def test_gnome(vm: VM) -> None:
             vm, cmd, proc, label, display=display,
             reactivate_cmd=cmd, allow_maximized_window=maximized)
         vm.check(check_name, ok, d)
+
+    # Store end-to-end: browse/search/detail/install/installed/
+    # updates/update/remove through the real UI + repository +
+    # polkit path (see store_e2e_checks). Runs while the Arabic
+    # store window from the loop above is still up; it relaunches
+    # in English, and kills the store before the lock checks so
+    # the unlock password can never land in the store.
+    store_e2e_checks(vm, display)
 
     # Lock: gnome-shell's shield authenticates against the
     # `gdm-password` PAM service for both login and unlock
@@ -3982,7 +4718,12 @@ def main() -> int:
     run_id = os.environ.get("GUI_RUN_ID")
     run_id = run_id or os.environ.get("GITHUB_RUN_ID", "local")
 
-    vm = VM(args.iso, args.out, accel, mem, cpus)
+    # iso-gnome boots with a NIC + absolute pointer for the store
+    # E2E checks (real repository fetches, OCR-located clicks);
+    # every other flavor keeps -nic none and no pointer device.
+    vm = VM(args.iso, args.out, accel, mem, cpus,
+            network=flavor == "iso-gnome",
+            tablet=flavor == "iso-gnome")
     note = ""
     try:
         vm.start()
@@ -4001,14 +4742,14 @@ def main() -> int:
         note = f"\n> Infra failure (not a check failure): {e}\n"
         vm.check("harness completed without infra error", False, str(e))
         write_verdict(vm, flavor, args.iso, sha256, run_id,
-                      wall_started, False, note)
+                      started_mono, wall_started, False, note)
         return 2
     except Exception as e:  # noqa: BLE001 - always write a verdict
         log(f"INFRA (unexpected): {e!r}")
         note = f"\n> Infra failure (not a check failure): {e!r}\n"
         vm.check("harness completed without infra error", False, repr(e))
         write_verdict(vm, flavor, args.iso, sha256, run_id,
-                      wall_started, False, note)
+                      started_mono, wall_started, False, note)
         return 2
     finally:
         try:
