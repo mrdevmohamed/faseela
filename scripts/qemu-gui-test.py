@@ -1786,7 +1786,7 @@ def dolphin_dark_with_icons(vm: VM) -> tuple[bool, str]:
 
 
 def _launch_app(vm: VM, env: str, cmd: str, proc: str, label: str,
-                wait: int) -> tuple[bool, str]:
+                wait: int, shot_on_alive: bool = True) -> tuple[bool, str]:
     vm.run(env + f"({cmd} >/tmp/{label}.log 2>&1 &); echo launched",
            timeout=60)
     deadline = time.monotonic() + wait
@@ -1794,7 +1794,8 @@ def _launch_app(vm: VM, env: str, cmd: str, proc: str, label: str,
         rc, out = vm.run(f"pgrep -x {proc} >/dev/null && echo yes || echo no",
                          timeout=60)
         if "yes" in out:
-            vm.shot(label)
+            if shot_on_alive:
+                vm.shot(label)
             return True, f"{proc} alive"
         time.sleep(15)
     vm.shot(label)
@@ -1809,7 +1810,8 @@ def launch_x11_app(vm: VM, cmd: str, proc: str, label: str,
 def launch_wayland_app(vm: VM, cmd: str, proc: str, label: str,
                        wait: int = APP_WAIT,
                        display: str = "wayland-1",
-                       session_proc: str | None = None) -> tuple[bool, str]:
+                       session_proc: str | None = None,
+                       shot_on_alive: bool = True) -> tuple[bool, str]:
     # `display` defaults to wayland-1 (cosmic-comp's socket). GNOME's
     # mutter takes the first free display name, normally wayland-0 —
     # callers that know the session's display (see
@@ -1835,7 +1837,8 @@ def launch_wayland_app(vm: VM, cmd: str, proc: str, label: str,
            "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus; ")
     if session_proc:
         env = _session_env_prefix(vm, session_proc) + env
-    return _launch_app(vm, env, cmd, proc, label, wait)
+    return _launch_app(vm, env, cmd, proc, label, wait,
+                       shot_on_alive=shot_on_alive)
 
 
 def _xprobe_firefox(out: str) -> tuple[str | None, str | None]:
@@ -2500,6 +2503,387 @@ def test_gnome_extras(vm: VM) -> None:
              "@as []" in out, out.strip())
 
 
+# -- GNOME visual-proof helpers -------------------------------------------
+# Runs 48497037879, 48504101791, 48872144869 and 48879787019 all passed
+# their process checks while the named screenshots lagged one step:
+# app-nautilus was byte-identical to the Activities overview,
+# app-firefox showed KGX, and lock-screen showed the unlocked Firefox
+# window. The helpers below therefore judge the frame that is actually
+# in the named shot: an app check polls until the window region changes
+# from the pre-launch frame (and is not still the overview), the plain
+# desktop is captured only once the overview is closed, and the lock
+# shot is polled while the shell reports the screen saver active.
+_GNOME_DARK_LUM = 100
+_GNOME_WINDOW_BOX = (0.25, 0.18, 0.75, 0.82)
+_GNOME_INTERIOR_BOX = (0.40, 0.30, 0.70, 0.70)
+_GNOME_FIREFOX_TOOLBAR_BOX = (0.05, 0.04, 0.95, 0.18)
+_GNOME_CORNER_BOXES = (
+    (0.0, 0.05, 0.08, 0.15),
+    (0.92, 0.05, 1.0, 0.15),
+    (0.0, 0.85, 0.08, 0.98),
+    (0.92, 0.85, 1.0, 0.98),
+)
+
+
+def _gnome_corner_lapis(px: bytes, w: int, h: int) -> float:
+    """Mean Faseela-wallpaper share of the four frame corners.
+
+    The plain desktop's corners are lapis wallpaper; the Activities
+    overview replaces them with its dark-grey background (measured
+    0% lapis in the overview frames from runs 48497037879 and
+    48879787019). A centred app window leaves the corners wallpaper,
+    so this also tells a real window from an overview thumbnail."""
+    return sum(_ppm_box_stats(px, w, h, box)[1]
+               for box in _GNOME_CORNER_BOXES) / len(_GNOME_CORNER_BOXES)
+
+
+def _gnome_overview_active(vm: VM) -> bool | None:
+    """org.gnome.Shell OverviewActive, or None when unreadable.
+
+    Pixel evidence stays primary; this only vetoes a frame the shell
+    itself says is still the overview."""
+    _rc, out = vm.run(
+        GUEST_ENV + "busctl --user get-property org.gnome.Shell "
+        "/org/gnome/Shell org.gnome.Shell OverviewActive 2>/dev/null",
+        timeout=60)
+    if "b true" in out:
+        return True
+    if "b false" in out:
+        return False
+    return None
+
+
+def _gnome_screensaver_active(vm: VM) -> bool | None:
+    """org.gnome.ScreenSaver GetActive, or None when unreadable."""
+    _rc, out = vm.run(
+        GUEST_ENV + "busctl --user call org.gnome.ScreenSaver "
+        "/org/gnome/ScreenSaver org.gnome.ScreenSaver GetActive "
+        "2>/dev/null", timeout=60)
+    if "b true" in out:
+        return True
+    if "b false" in out:
+        return False
+    return None
+
+
+def gnome_plain_desktop(vm: VM, timeout: int = 120) -> tuple[bool, str]:
+    """Capture plain-desktop.png with the overview closed.
+
+    Every earlier GNOME desktop shot showed the Activities overview,
+    never the plain desktop. Escape closes the overview if it is open
+    (and is harmless on the plain desktop); the poll then requires a
+    painted frame whose corners are wallpaper and which the shell
+    does not report as the overview. No root cause for the open
+    overview is assumed here."""
+    vm.sendkey("esc", 500)
+    time.sleep(5)
+    deadline = time.monotonic() + timeout
+    corner = 0.0
+    overview: bool | None = None
+    stats: dict = {}
+    while time.monotonic() < deadline:
+        stats = vm.shot("plain-desktop")
+        frame = _read_ppm(vm.out / "plain-desktop.ppm")
+        corner = (_gnome_corner_lapis(frame[2], frame[0], frame[1])
+                  if frame else 0.0)
+        overview = _gnome_overview_active(vm)
+        if is_painted(stats) and corner >= 0.50 and overview is not True:
+            return True, (f"plain desktop painted "
+                          f"(corner lapis {corner:.0%}, "
+                          f"overview={overview}; shot plain-desktop)")
+        if overview is True:
+            vm.sendkey("esc", 500)
+            time.sleep(5)
+        else:
+            time.sleep(10)
+    return False, (f"plain desktop never captured within {timeout}s "
+                   f"(corner lapis {corner:.0%}, overview={overview}, "
+                   f"black={stats.get('black_pct')}%; "
+                   f"shot plain-desktop)")
+
+
+def gnome_color_scheme_check(vm: VM) -> tuple[bool, str]:
+    """The session must advertise prefer-dark (faseela-repo PR #388).
+
+    The 2026-12-11 proof run showed a dark desktop and dark Firefox,
+    but no check read this setting, so the color-scheme line itself
+    was never isolated from the Firefox policy workaround."""
+    _rc, out = vm.run(
+        GUEST_ENV + "gsettings get org.gnome.desktop.interface "
+        "color-scheme", timeout=60)
+    lines = [ln.strip().strip("'\"") for ln in out.splitlines()
+             if ln.strip().startswith("'")]
+    value = lines[0] if lines else "?"
+    return value == "prefer-dark", f"color-scheme={value!r}"
+
+
+def launch_gnome_app(vm: VM, cmd: str, proc: str, label: str,
+                     display: str,
+                     require_wallpaper_corners: bool = True,
+                     paint_timeout: int = 300) -> tuple[bool, str]:
+    """Launch a GNOME app and poll until its window actually paints.
+
+    launch_wayland_app alone proves only that the process exists; its
+    immediate shot is exactly the lagging frame that showed the
+    overview / the previous app in the earlier runs. Here the named
+    shot is overwritten on every poll and the check passes only when
+    the window region has changed from the pre-launch frame, the
+    interior is no longer wallpaper, the shell does not report the
+    overview, and — for centred windows — the corners are still
+    wallpaper (an overview thumbnail has grey corners). Firefox is
+    maximised, so its caller waives the corner rule."""
+    vm.sendkey("esc", 500)
+    time.sleep(5)
+    before = f"before-{label}"
+    vm.shot(before)
+    ok, detail = launch_wayland_app(
+        vm, cmd, proc, label, display=display, shot_on_alive=False)
+    if not ok:
+        return ok, detail
+    deadline = time.monotonic() + paint_timeout
+    fraction = 0.0
+    interior_lapis = 1.0
+    corner = 0.0
+    overview: bool | None = None
+    while time.monotonic() < deadline:
+        vm.shot(label)
+        fraction, _d = ppm_region_changed(
+            vm.out / f"{before}.ppm", vm.out / f"{label}.ppm",
+            _GNOME_WINDOW_BOX, threshold=15)
+        frame = _read_ppm(vm.out / f"{label}.ppm")
+        if frame:
+            w, h, px = frame
+            interior_lapis = _ppm_box_stats(
+                px, w, h, _GNOME_INTERIOR_BOX)[1]
+            corner = _gnome_corner_lapis(px, w, h)
+        overview = _gnome_overview_active(vm)
+        corners_ok = corner >= 0.25 if require_wallpaper_corners else True
+        if (fraction >= 0.02 and interior_lapis < 0.50 and corners_ok
+                and overview is not True):
+            return True, (f"{detail}; window painted "
+                          f"(region changed {fraction:.1%}, "
+                          f"interior lapis {interior_lapis:.0%}, "
+                          f"corner lapis {corner:.0%}, "
+                          f"overview={overview}; shot {label})")
+        if overview is True:
+            vm.sendkey("esc", 500)
+            time.sleep(5)
+        else:
+            time.sleep(10)
+    return False, (f"{proc} alive but window never painted within "
+                   f"{paint_timeout}s (region changed {fraction:.1%}, "
+                   f"interior lapis {interior_lapis:.0%}, "
+                   f"corner lapis {corner:.0%}, overview={overview}; "
+                   f"see shot {label})")
+
+
+def nautilus_dark(vm: VM) -> tuple[bool, str]:
+    """Nautilus interior luminance from the painted app-nautilus shot.
+
+    Same class as the KDE Dolphin check: a light interior measures
+    ~245, a dark libadwaita interior ~30, so < 100 separates them.
+    The lapis guard keeps a wallpaper/overview frame from passing as
+    a dark window."""
+    frame = _read_ppm(vm.out / "app-nautilus.ppm")
+    if frame is None:
+        return False, "app-nautilus screendump unreadable"
+    w, h, px = frame
+    lum, lapis = _ppm_box_stats(px, w, h, _GNOME_INTERIOR_BOX)
+    detail = (f"interior lum={lum:.0f} (dark<{_GNOME_DARK_LUM}) "
+              f"lapis {lapis:.0%}; shot app-nautilus")
+    if lapis >= 0.50:
+        return False, f"nautilus window not in frame — {detail}"
+    if lum >= _GNOME_DARK_LUM:
+        return False, f"interior LIGHT — {detail}"
+    return True, detail
+
+
+def firefox_dark(vm: VM) -> tuple[bool, str]:
+    """Firefox toolbar + new-tab luminance from the painted shot.
+
+    Calibration from real frames: dark Firefox (run 48879787019)
+    toolbar lum 47 / centre 28; light Firefox (runs 48497037879 and
+    48504101791) toolbar 238 / centre 255. Both regions must be
+    < 100, so a dark toolbar over a white page (or the reverse)
+    still fails."""
+    frame = _read_ppm(vm.out / "app-firefox.ppm")
+    if frame is None:
+        return False, "app-firefox screendump unreadable"
+    w, h, px = frame
+    toolbar, _lapis = _ppm_box_stats(px, w, h, _GNOME_FIREFOX_TOOLBAR_BOX)
+    centre, lapis = _ppm_box_stats(px, w, h, _GNOME_INTERIOR_BOX)
+    detail = (f"toolbar lum={toolbar:.0f} centre lum={centre:.0f} "
+              f"(dark<{_GNOME_DARK_LUM}) lapis {lapis:.0%}; "
+              f"shot app-firefox")
+    if lapis >= 0.50:
+        return False, f"firefox window not in frame — {detail}"
+    if toolbar >= _GNOME_DARK_LUM or centre >= _GNOME_DARK_LUM:
+        return False, f"firefox LIGHT — {detail}"
+    return True, detail
+
+
+def _arabic_glyph_metrics(px: bytes, w: int, h: int) -> dict:
+    """Glyph-component metrics for the Arabic text region of a KGX shot.
+
+    Light pixels (terminal text on the dark viewport) are grouped
+    into connected components. A missing Arabic font renders .notdef
+    tofu: repeated hollow rectangles of near-identical size whose
+    top/bottom rows and side columns are full and whose middle is
+    empty. Real Arabic glyphs are strokes and dots of varied size,
+    so they are not tofu-shaped. A blank frame has no components at
+    all. Returns counts the caller gates on."""
+    x0, x1 = int(w * 0.15), int(w * 0.85)
+    y0, y1 = int(h * 0.12), int(h * 0.80)
+    rw, rh = x1 - x0, y1 - y0
+    mask = bytearray(rw * rh)
+    for y in range(rh):
+        base = ((y0 + y) * w + x0) * 3
+        row = y * rw
+        for x in range(rw):
+            off = base + x * 3
+            if (0.299 * px[off] + 0.587 * px[off + 1]
+                    + 0.114 * px[off + 2]) > 120:
+                mask[row + x] = 1
+    visited = bytearray(rw * rh)
+    total = tofu = non_tofu = glyph_pixels = 0
+    for start in range(rw * rh):
+        if not mask[start] or visited[start]:
+            continue
+        stack = [start]
+        visited[start] = 1
+        coords: list[tuple[int, int]] = []
+        while stack:
+            cur = stack.pop()
+            cx, cy = cur % rw, cur // rw
+            coords.append((cx, cy))
+            for nx, ny in ((cx - 1, cy), (cx + 1, cy),
+                           (cx, cy - 1), (cx, cy + 1)):
+                if 0 <= nx < rw and 0 <= ny < rh:
+                    nidx = ny * rw + nx
+                    if mask[nidx] and not visited[nidx]:
+                        visited[nidx] = 1
+                        stack.append(nidx)
+        area = len(coords)
+        xs = [c[0] for c in coords]
+        ys = [c[1] for c in coords]
+        bw = max(xs) - min(xs) + 1
+        bh = max(ys) - min(ys) + 1
+        if area < 3 or bw > 100 or bh > 40 or bh < 3:
+            continue
+        total += 1
+        glyph_pixels += area
+        tofu_like = False
+        if 5 <= bw <= 14 and 10 <= bh <= 20:
+            row_counts: dict[int, int] = {}
+            col_counts: dict[int, int] = {}
+            for cx, cy in coords:
+                row_counts[cy] = row_counts.get(cy, 0) + 1
+                col_counts[cx] = col_counts.get(cx, 0) + 1
+            top = row_counts.get(min(ys), 0) / bw
+            bottom = row_counts.get(max(ys), 0) / bw
+            left = col_counts.get(min(xs), 0) / bh
+            right = col_counts.get(max(xs), 0) / bh
+            middle_rows = [row_counts.get(y, 0) / bw
+                           for y in range(min(ys) + 1, max(ys))]
+            middle = (sum(middle_rows) / len(middle_rows)
+                      if middle_rows else 0.0)
+            tofu_like = (top >= 0.8 and bottom >= 0.8
+                         and left >= 0.8 and right >= 0.8
+                         and middle <= 0.35)
+        if tofu_like:
+            tofu += 1
+        else:
+            non_tofu += 1
+    return {
+        "components": total,
+        "tofu": tofu,
+        "non_tofu": non_tofu,
+        "glyph_pixels": glyph_pixels,
+        "tofu_share": tofu / total if total else 1.0,
+    }
+
+
+def arabic_renders_in_kgx(vm: VM) -> tuple[bool, str]:
+    """Arabic glyphs (not tofu, not blank) in the painted KGX shot."""
+    frame = _read_ppm(vm.out / "app-kgx.ppm")
+    if frame is None:
+        return False, "app-kgx screendump unreadable"
+    w, h, px = frame
+    m = _arabic_glyph_metrics(px, w, h)
+    detail = (f"glyph components={m['components']} "
+              f"non-tofu={m['non_tofu']} tofu={m['tofu']} "
+              f"({m['tofu_share']:.0%}) "
+              f"glyph pixels={m['glyph_pixels']}; shot app-kgx")
+    ok = (m["non_tofu"] >= 15 and m["tofu_share"] <= 0.25
+          and m["glyph_pixels"] >= 200)
+    return ok, detail
+
+
+def gnome_lock_screen(vm: VM, before: str = "before-lock",
+                      timeout: int = 180) -> tuple[bool, str]:
+    """Poll lock-screen.png WHILE locked, before any unlock key.
+
+    Earlier runs' lock-screen.png showed the unlocked Firefox window:
+    the shot was taken on a fixed sleep and judged by a black-share
+    metric the Firefox frame also satisfies. Here the named shot is
+    overwritten on every poll and passes only when the shell reports
+    the screen saver active, the frame has actually changed from the
+    pre-lock frame, and it is painted. Shift wakes the blanked
+    display without lifting the shield curtain."""
+    deadline = time.monotonic() + timeout
+    fraction = 0.0
+    active: bool | None = None
+    stats: dict = {}
+    while time.monotonic() < deadline:
+        vm.sendkey("shift", 500)
+        time.sleep(2)
+        stats = vm.shot("lock-screen")
+        active = _gnome_screensaver_active(vm)
+        fraction, _d = ppm_region_changed(
+            vm.out / f"{before}.ppm", vm.out / "lock-screen.ppm",
+            (0.0, 0.0, 1.0, 1.0), threshold=15)
+        if (active is not False and fraction >= 0.05
+                and is_painted(stats)):
+            return True, (f"lock shield painted while locked "
+                          f"(screensaver active={active}, "
+                          f"frame changed {fraction:.1%}, "
+                          f"black={stats.get('black_pct')}%; "
+                          f"shot lock-screen)")
+        time.sleep(10)
+    return False, (f"lock screen never painted while locked within "
+                   f"{timeout}s (screensaver active={active}, "
+                   f"frame changed {fraction:.1%}, "
+                   f"black={stats.get('black_pct')}%; "
+                   f"shot lock-screen)")
+
+
+def gnome_after_unlock(vm: VM, timeout: int = 180) -> tuple[bool, str]:
+    """Poll after-unlock.png until it differs from the lock frame.
+
+    A painted frame alone is not unlock evidence — the lock shield
+    and the unlocked desktop are both painted (and LockedHint reads
+    "no" even while the shield is up). The frame must change from
+    lock-screen.png."""
+    deadline = time.monotonic() + timeout
+    fraction = 0.0
+    stats: dict = {}
+    while time.monotonic() < deadline:
+        stats = vm.shot("after-unlock")
+        fraction, _d = ppm_region_changed(
+            vm.out / "lock-screen.ppm", vm.out / "after-unlock.ppm",
+            (0.0, 0.0, 1.0, 1.0), threshold=15)
+        if fraction >= 0.05 and is_painted(stats):
+            return True, (f"desktop back after unlock "
+                          f"(frame changed {fraction:.1%}, "
+                          f"black={stats.get('black_pct')}%; "
+                          f"shot after-unlock)")
+        time.sleep(10)
+    return False, (f"frame never changed from the lock screen within "
+                   f"{timeout}s (frame changed {fraction:.1%}, "
+                   f"black={stats.get('black_pct')}%; "
+                   f"shot after-unlock)")
+
+
 def test_gnome(vm: VM) -> None:
     """iso-gnome: GDM greeter + GNOME Shell on Wayland. Modelled on
     test_cosmic (Wayland, greeter + session-proc + app + lock flow),
@@ -2534,6 +2918,8 @@ def test_gnome(vm: VM) -> None:
         return  # further checks are meaningless without a session
     _set_gnome_idle_delay(vm, 0)
     desktop_paints(vm)
+    ok, d = gnome_plain_desktop(vm)
+    vm.check("plain desktop paints", ok, d)
     ok, d = session_procs_alive(
         vm, ["gnome-shell", "~gnome-session-service", "~gsd-"])
     vm.check("session processes alive", ok, d)
@@ -2541,6 +2927,8 @@ def test_gnome(vm: VM) -> None:
     vm.check("audio stack answers (pactl/wpctl)", ok, d)
     ok, d = theme_check(vm)
     vm.check("theme Faseela-Dark / Faseela", ok, d)
+    ok, d = gnome_color_scheme_check(vm)
+    vm.check("color scheme prefer-dark", ok, d)
     ok, d = failed_units(vm)
     vm.check("systemd: 0 failed units", ok, d)
     ok, d = network_check(vm, "iso-gnome")
@@ -2548,23 +2936,56 @@ def test_gnome(vm: VM) -> None:
     display = gnome_wayland_display(vm)
     # Apps launch into the Wayland session from the serial console.
     # nautilus is the v1 file manager, kgx (GNOME Console) the v1
-    # terminal (survey: Wave 2 apps).
-    ok, d = launch_wayland_app(vm, "nautilus", "nautilus", "app-nautilus",
-                               display=display)
+    # terminal (survey: Wave 2 apps). Each launch polls for the
+    # window to paint (launch_gnome_app) — the process alone and an
+    # immediate shot are the lagging evidence the earlier runs had.
+    ok, d = launch_gnome_app(vm, "nautilus", "nautilus", "app-nautilus",
+                             display=display)
     vm.check("nautilus opens", ok, d)
-    ok, d = launch_wayland_app(vm, "kgx", "kgx", "app-kgx", display=display)
+    if ok:
+        ok, d = nautilus_dark(vm)
+    else:
+        d = "nautilus window never painted (see 'nautilus opens')"
+    vm.check("nautilus dark", ok, d)
+    # KGX prints Arabic lines and stays open, so the same painted
+    # window proves the terminal opens and Arabic renders (not tofu).
+    kgx_cmd = (
+        "kgx -- sh -c 'clear; i=0; while [ $i -lt 16 ]; do "
+        "printf \"%s\\n\" "
+        "\"مرحبا فاسيلا مرحبا فاسيلا مرحبا فاسيلا\"; "
+        "i=$((i+1)); done; sleep 600'")
+    ok, d = launch_gnome_app(vm, kgx_cmd, "kgx", "app-kgx",
+                             display=display)
     vm.check("kgx opens", ok, d)
+    if ok:
+        ok, d = arabic_renders_in_kgx(vm)
+    else:
+        d = "kgx window never painted (see 'kgx opens')"
+    vm.check("arabic renders in kgx", ok, d)
     rc, out = vm.run("command -v firefox || echo none", timeout=60)
     vm.check("firefox installed", "none" not in out, out.strip())
     if "firefox" in out:
-        # No xprobe on Wayland (X11-only): judge by the process, as
-        # Cosmic judges its apps by launch_wayland_app. The main
-        # process comm is `firefox-bin`, not `firefox` (see
-        # _firefox_diagnostics). MOZ_ENABLE_WAYLAND=1, as in test_sway.
-        ok, d = launch_wayland_app(
+        # No xprobe on Wayland (X11-only): the window-paint poll is
+        # the evidence. The main process comm is `firefox-bin`, not
+        # `firefox` (see _firefox_diagnostics). MOZ_ENABLE_WAYLAND=1,
+        # as in test_sway. Firefox is maximised, so no wallpaper
+        # corners are required.
+        ok, d = launch_gnome_app(
             vm, "MOZ_ENABLE_WAYLAND=1 firefox about:blank", "firefox-bin",
-            "app-firefox", display=display)
+            "app-firefox", display=display,
+            require_wallpaper_corners=False)
         vm.check("firefox opens (firefox-bin alive)", ok, d)
+        if ok:
+            ok, d = firefox_dark(vm)
+        else:
+            d = "firefox window never painted (see 'firefox opens')"
+        vm.check("firefox dark", ok, d)
+    # Settings was never opened by the driver. Its comm is truncated
+    # to 15 chars, hence gnome-control-c.
+    ok, d = launch_gnome_app(vm, "gnome-control-center",
+                             "gnome-control-c", "app-settings",
+                             display=display)
+    vm.check("settings opens", ok, d)
 
     # Lock: gnome-shell's shield authenticates against the
     # `gdm-password` PAM service for both login and unlock
@@ -2589,22 +3010,16 @@ def test_gnome(vm: VM) -> None:
     # session is not always the graphical one (run-1 anomaly: the
     # locked id vanished and the display fell back to the greeter —
     # unreproduced, watch the next GUI-test run).
+    vm.shot("before-lock")
     rc, out = vm.run(
         "S=$(loginctl --no-legend list-sessions | awk '$3==\"live\" && $4==\"seat0\"{print $1}' "
         "| head -n1); echo $S > /tmp/session.id; loginctl lock-session $S; "
         "echo locked", timeout=60)
-    time.sleep(20)
-    # The shield paints immediately on lock, then the locked display
-    # blanks to save power (by 20 s under KVM — the proving run's
-    # lock-screen frame was 100% black, yet the shield was up at 5 s
-    # and 20 s live). Wake it with a modifier key before the shot so
-    # the check captures the shield, not the blanked display. Shift
-    # wakes the display without lifting the shield curtain.
-    vm.sendkey("shift", 500)
-    time.sleep(5)
-    stats = vm.shot("lock-screen")
-    vm.check("lock screen paints", is_painted(stats) or not is_solid_black(stats),
-             f"black={stats.get('black_pct')}%")
+    # Poll the shield WHILE locked, before any unlock key: the old
+    # fixed-sleep shot captured the unlocked Firefox window and a
+    # black-share metric passed on it.
+    ok, d = gnome_lock_screen(vm)
+    vm.check("lock screen paints", ok, d)
     vm.sendkey("ret", 800)
     time.sleep(10)
     vm.sendkey("ret", 800)
@@ -2613,15 +3028,14 @@ def test_gnome(vm: VM) -> None:
     # "no" even while the shield is visibly up, so gating on it
     # passes whether the session is locked or not (the same
     # vacuous-pass class as the old greeter-paints check). The real
-    # evidence is the after-unlock frame showing the desktop again;
-    # LockedHint is kept only as a diagnostic in the detail string.
+    # evidence is the after-unlock frame changing from the lock
+    # frame; LockedHint is kept only as a diagnostic.
     rc, out = vm.run(
         "loginctl show-session $(cat /tmp/session.id) -p LockedHint",
         timeout=60)
-    stats = vm.shot("after-unlock")
-    vm.check("lock screen unlocks with empty password",
-             not is_solid_black(stats),
-             f"{out.strip()} black={stats.get('black_pct')}%")
+    ok, d = gnome_after_unlock(vm)
+    vm.check("lock screen unlocks with empty password", ok,
+             f"{out.strip()}; {d}")
     test_gnome_extras(vm)
     _set_gnome_idle_delay(vm, 300)
 
