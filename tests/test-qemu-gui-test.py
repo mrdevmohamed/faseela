@@ -1017,7 +1017,6 @@ class GnomeTests(unittest.TestCase):
                                     "store-e2e-update-search-box-after",
                                     "store-e2e-update-result",
                                     "store-e2e-update-result-after",
-                                    "store-e2e-update-detail",
                                     "store-e2e-update-button",
                                     "store-e2e-update-button-after",
                                     "store-e2e-update-plan",
@@ -2063,6 +2062,89 @@ class PpmRegionChangedTests(unittest.TestCase):
                 a, b, (0.0, 0.0, 1.0, 1.0))
             self.assertEqual(frac, 0.0)
             self.assertIn("size changed", detail)
+
+
+class PrimaryButtonBlobTests(unittest.TestCase):
+    """GUI 49003266616: OCR read the detail page's white-on-blue
+    Install button as 'aysall' for the full poll, so install /
+    installed / remove failed without a click. The button is now
+    located by its accent fill. Fixture geometry is the evidence
+    frame's: 190x42 button at (1043,223), centre (1137,243)."""
+
+    DARK = (30, 30, 30)
+    ACCENT_DARK = (10, 111, 248)   # #0A6FF8
+    ACCENT_LIGHT = (0, 113, 227)   # #0071E3
+    REGION = (700, 100, 1280, 400)
+
+    def _frame(self, tmp, button=None, extra=None):
+        def fn(x, y):
+            if button and button[0] <= x < button[0] + button[2] \
+                    and button[1] <= y < button[1] + button[3]:
+                # White label glyphs inside the fill.
+                if button[1] + 16 <= y < button[1] + 26 \
+                        and button[0] + 60 <= x < button[0] + 130 \
+                        and x % 7 < 4:
+                    return (255, 255, 255)
+                return button[4]
+            if extra:
+                got = extra(x, y)
+                if got:
+                    return got
+            return self.DARK
+        p = Path(tmp) / "frame.ppm"
+        p.write_bytes(_ppm_bytes(1280, 800, fn))
+        return p
+
+    def test_evidence_geometry_button_found(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._frame(tmp, button=(1043, 223, 190, 42,
+                                         self.ACCENT_DARK))
+            blob = driver.find_primary_button(p, self.REGION)
+            self.assertIsNotNone(blob)
+            self.assertEqual((blob["cx"], blob["cy"]), (1137, 243))
+            self.assertEqual((blob["w"], blob["h"]), (190, 42))
+
+    def test_light_accent_and_red_remove_found(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for colour in (self.ACCENT_LIGHT, (220, 60, 50)):
+                p = self._frame(tmp, button=(1043, 223, 190, 42, colour))
+                blob = driver.find_primary_button(p, self.REGION)
+                self.assertIsNotNone(blob, colour)
+                self.assertEqual(blob["cx"], 1137)
+
+    def test_no_button_no_blob(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Accent link text strokes + lapis wallpaper patch only.
+            def extra(x, y):
+                if 286 <= x < 397 and 256 <= y < 265 and x % 5 < 3:
+                    return (64, 156, 255)
+                if x >= 1100 and y < 200:
+                    return (15, 25, 108)
+                return None
+            p = self._frame(tmp, extra=extra)
+            self.assertIsNone(
+                driver.find_primary_button(p, (140, 100, 1280, 400)))
+
+    def test_button_outside_region_ignored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._frame(tmp, button=(1043, 223, 190, 42,
+                                         self.ACCENT_DARK))
+            # Plan-dialog region excludes the detail button behind it.
+            self.assertIsNone(driver.find_primary_button(
+                p, (320, 120, 960, 700), pick="lowest"))
+
+    def test_lowest_picks_dialog_button(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            def extra(x, y):
+                if 760 <= x < 880 and 180 <= y < 222:
+                    return self.ACCENT_DARK
+                return None
+            p = self._frame(tmp, button=(760, 560, 120, 42,
+                                         self.ACCENT_DARK),
+                            extra=extra)
+            blob = driver.find_primary_button(
+                p, (320, 120, 960, 700), pick="lowest")
+            self.assertEqual(blob["cy"], 580)
 
 
 class KickoffTests(unittest.TestCase):

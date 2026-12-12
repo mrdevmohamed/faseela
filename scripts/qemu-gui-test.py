@@ -423,6 +423,117 @@ def click_text(vm: VM, needles: list[str], timeout: int, label: str,
     return True, f"clicked {word['text']!r} at ({cx},{cy})"
 
 
+def _is_primary_button_pixel(r: int, g: int, b: int) -> bool:
+    """Accent-blue (faseela-ui #0A6FF8 dark / #0071E3 light) or
+    destructive-red fill of a primary action button. The lapis
+    wallpaper (15,25,108) is far below the blue floor; category
+    link text shares the accent hue but never forms a button-sized
+    filled blob (see find_primary_button's geometry gates)."""
+    blue = b >= 190 and b - r >= 110 and b - g >= 55 and g >= 50
+    red = r >= 170 and r - g >= 80 and r - b >= 80 and g <= 130
+    return blue or red
+
+
+def find_primary_button(ppm_path: Path,
+                        region: tuple[int, int, int, int],
+                        pick: str = "largest") -> dict | None:
+    """Locate a filled primary-action button by colour blob.
+
+    White text on the accent-blue button OCRs unreliably (GUI
+    49003266616 read the detail page's Install button as 'aysall'
+    for the full 120 s poll while the button sat plainly visible),
+    so the button is found by its fill instead: connected
+    accent/destructive pixels inside `region` whose bounding box is
+    button-sized (70-340 x 26-80 px, >=55% filled — the real button
+    measured 190x42 at (1043,223) on the evidence frame). `pick`:
+    largest / lowest (dialog buttons) / first (topmost). Returns
+    {x, y, w, h, cx, cy} in framebuffer pixels, or None."""
+    frame = _read_ppm(ppm_path)
+    if frame is None:
+        return None
+    w, h, px = frame
+    x0 = max(0, region[0])
+    y0 = max(0, region[1])
+    x1 = min(w, region[2])
+    y1 = min(h, region[3])
+    hits: set[tuple[int, int]] = set()
+    for y in range(y0, y1):
+        row = y * w
+        for x in range(x0, x1):
+            off = (row + x) * 3
+            if _is_primary_button_pixel(px[off], px[off + 1],
+                                        px[off + 2]):
+                hits.add((x, y))
+    blobs = []
+    while hits:
+        seed = hits.pop()
+        stack = [seed]
+        min_x = max_x = seed[0]
+        min_y = max_y = seed[1]
+        area = 0
+        while stack:
+            x, y = stack.pop()
+            area += 1
+            min_x = min(min_x, x)
+            max_x = max(max_x, x)
+            min_y = min(min_y, y)
+            max_y = max(max_y, y)
+            for nb in ((x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)):
+                if nb in hits:
+                    hits.discard(nb)
+                    stack.append(nb)
+        bw, bh = max_x - min_x + 1, max_y - min_y + 1
+        if 70 <= bw <= 340 and 26 <= bh <= 80 \
+                and area >= 0.55 * bw * bh:
+            blobs.append({"x": min_x, "y": min_y, "w": bw, "h": bh,
+                          "cx": (min_x + max_x) // 2,
+                          "cy": (min_y + max_y) // 2, "area": area})
+    if not blobs:
+        return None
+    if pick == "lowest":
+        return max(blobs, key=lambda b: b["cy"])
+    if pick == "first":
+        return min(blobs, key=lambda b: b["cy"])
+    return max(blobs, key=lambda b: b["area"])
+
+
+def click_primary(vm: VM, verb: str, timeout: int, label: str,
+                  region: tuple[int, int, int, int],
+                  pick: str = "largest") -> tuple[bool, str]:
+    """Click a primary action button: colour blob first, OCR label
+    as fallback. Polls like wait_text; the shot name is stable so
+    the artifact keeps the final frame for the stage."""
+    shot_name = f"store-e2e-{label}"
+    deadline = time.monotonic() + timeout
+    words: list[dict] = []
+    while True:
+        vm.shot(shot_name)
+        blob = find_primary_button(vm.out / f"{shot_name}.ppm",
+                                   region, pick=pick)
+        if blob is not None:
+            vm.mouse_click(blob["cx"], blob["cy"])
+            time.sleep(3)
+            vm.shot(f"store-e2e-{label}-after")
+            return True, (f"clicked {verb} button (colour blob "
+                          f"{blob['w']}x{blob['h']} at "
+                          f"({blob['cx']},{blob['cy']}))")
+        words = ocr_words(vm, shot_name)
+        word = find_word(words, verb, region=region,
+                         pick="lowest" if pick == "lowest" else "first")
+        if word is not None:
+            cx = word["x"] + word["w"] // 2
+            cy = word["y"] + word["h"] // 2
+            vm.mouse_click(cx, cy)
+            time.sleep(3)
+            vm.shot(f"store-e2e-{label}-after")
+            return True, f"clicked {word['text']!r} at ({cx},{cy}) (ocr)"
+        if time.monotonic() >= deadline:
+            seen = " ".join(w["text"] for w in words)[:300]
+            return False, (f"{verb} button not found within "
+                           f"{timeout}s (no colour blob; ocr: {seen!r})")
+        time.sleep(8)
+
+
 class GuiTestError(Exception):
     """Infra failure: QEMU died, boot never reached login, harness error.
     A check failure is never raised — it is recorded with vm.check()."""
@@ -3464,8 +3575,9 @@ def _store_apply(vm: VM, verb: str, label: str, verify,
     instead, that is reported, not bypassed. verify() returns
     (done, detail) from serial nawa state; the success toast is
     supporting evidence, never the gate."""
-    ok, detail = click_text(vm, [verb], 180, f"{label}-plan",
-                            region=(320, 120, 960, 700), pick="lowest")
+    ok, detail = click_primary(vm, verb, 180, f"{label}-plan",
+                               region=(320, 120, 960, 700),
+                               pick="lowest")
     if not ok:
         return False, f"plan dialog: {detail}"
     auth_detail = "no polkit dialog seen (cached auth?)"
@@ -3685,8 +3797,8 @@ def store_e2e_checks(vm: VM, display: str) -> None:
             raise _Abort("detail failed; dependent store checks not run")
 
         # 5. Install through plan dialog + polkit.
-        ok, d = click_text(vm, ["Install"], 120, "install-button",
-                           region=(700, 100, 1280, 400))
+        ok, d = click_primary(vm, "Install", 120, "install-button",
+                              region=(700, 100, 1280, 400))
         if ok:
             def verify_install():
                 installed, version = _nawa_installed(vm, package)
@@ -3764,15 +3876,13 @@ def store_e2e_checks(vm: VM, display: str) -> None:
             ok, d = click_text(vm, [target], 180, "update-result",
                                region=(140, 180, 1280, 800))
         if ok:
-            word, _s, _w = wait_text(vm, ["Update"], 180,
-                                     "update-detail",
-                                     region=(700, 100, 1280, 400))
-            ok = word is not None
-            d = f"detail for {target} offers Update" if ok else \
-                f"no Update button on {target} detail"
-        if ok:
-            ok, d = click_text(vm, ["Update"], 60, "update-button",
-                               region=(700, 100, 1280, 400))
+            # click_primary polls for the blue button itself; a
+            # separate OCR wait would reintroduce the white-on-blue
+            # misread this path exists to avoid.
+            ok, d = click_primary(vm, "Update", 180, "update-button",
+                                  region=(700, 100, 1280, 400))
+            if not ok:
+                d = f"no Update button on {target} detail: {d}"
         if ok:
             def verify_update():
                 installed, version = _nawa_installed(vm, target)
@@ -3787,9 +3897,9 @@ def store_e2e_checks(vm: VM, display: str) -> None:
             detail_d = d
             ok, d = _store_click_nav(vm, "Updates")
             if ok:
-                ok, d = click_text(vm, ["all"], 120, "update-all",
-                                   region=(140, 60, 1280, 300),
-                                   pick="first")
+                ok, d = click_primary(vm, "all", 120, "update-all",
+                                      region=(140, 60, 1280, 300),
+                                      pick="first")
             if ok:
                 def verify_all():
                     doc, _dd = _nawa_json(vm, "outdated --from repo")
@@ -3825,8 +3935,8 @@ def store_e2e_checks(vm: VM, display: str) -> None:
         ok, d = click_text(vm, [package], 180, "remove-result",
                            region=(140, 180, 1280, 800))
     if ok:
-        ok, d = click_text(vm, ["Remove"], 180, "remove-button",
-                           region=(700, 100, 1280, 400))
+        ok, d = click_primary(vm, "Remove", 180, "remove-button",
+                              region=(700, 100, 1280, 400))
     if ok:
         def verify_remove():
             installed, _v = _nawa_installed(vm, package)
