@@ -431,6 +431,35 @@ def _gnome_frame_settings(x, y):
     return _gnome_frame_window(x, y, _GNOME_DARK, sidebar=(38, 38, 38))
 
 
+def _gnome_frame_store_maximized(x, y):
+    # Faseela Store as painted in run 48950295839 (1280x800, scaled
+    # to this 320x200 fixture): the egui window opens maximised, so
+    # it covers the frame corners the centred-window rule expects to
+    # stay wallpaper — measured corner lapis 99.3% before -> 6.6%
+    # after, corners 93.0% changed, interior lapis 0%, centre region
+    # only 5.9% changed (the pre-launch Software window was already
+    # dark there). This frame reproduces those characteristics:
+    # dark full-frame body, titlebar strip, right nav rail with the
+    # lapis logo tile, search box, blue retry button. Against the
+    # settings before-frame it measures region ~10% changed, corner
+    # lapis 100% -> ~7%, corners ~94% changed.
+    if y < 8:
+        return _GNOME_DARK
+    if y < 16:
+        return _GNOME_GREY
+    if 284 <= x < 308 and 20 <= y < 44:
+        return _GNOME_LAPIS
+    if x >= 272:
+        return (32, 32, 32)
+    if 148 <= x < 172 and 56 <= y < 64:
+        return (30, 110, 230)
+    if 90 <= x < 230 and 24 <= y < 38:
+        return (38, 38, 38)
+    if y < 50:
+        return (42, 42, 42)
+    return (30, 30, 30)
+
+
 def _gnome_frame_lock(x, y):
     if 130 <= x < 190 and 45 <= y < 60:
         return (220, 220, 220)
@@ -464,7 +493,7 @@ class GnomeFakeVM(FakeVM):
             "before-app-software": _gnome_frame_nautilus,
             "app-software": _gnome_frame_settings,
             "before-app-faseela-store": _gnome_frame_settings,
-            "app-faseela-store": _gnome_frame_nautilus,
+            "app-faseela-store": _gnome_frame_store_maximized,
             "before-lock": _gnome_frame_nautilus,
             "lock-screen": _gnome_frame_lock,
             "after-unlock": _gnome_frame_settings,
@@ -1077,6 +1106,122 @@ class GnomeVisualProofTests(unittest.TestCase):
             ok, detail = driver.launch_gnome_app(
                 OverviewVM(), "nautilus", "nautilus", "app-nautilus",
                 display="wayland-0")
+        self.assertFalse(ok)
+        self.assertIn("never painted", detail)
+
+    def test_launch_maximized_store_window_paints(self):
+        # Run 48950295839: Faseela Store painted maximised (corner
+        # lapis 99.3% -> 6.6%, corners 93.0% changed, region 5.9%,
+        # interior lapis 0%) but the wallpaper-corner rule failed it
+        # for 300 s. With allow_maximized_window the same measured
+        # characteristics pass on corner-cover evidence; without it
+        # (every other app's default) the identical frames still
+        # fail, so the centred-window rule is not weakened.
+        vm = GnomeFakeVM()
+        vm.shot("before-app-faseela-store")
+        vm.shot("app-faseela-store")
+        before = vm.out / "before-app-faseela-store.ppm"
+        after = vm.out / "app-faseela-store.ppm"
+        fraction, _d = driver.ppm_region_changed(
+            before, after, driver._GNOME_WINDOW_BOX, threshold=15)
+        fb = driver._read_ppm(before)
+        fa = driver._read_ppm(after)
+        corner_before = driver._gnome_corner_lapis(fb[2], fb[0], fb[1])
+        corner_after = driver._gnome_corner_lapis(fa[2], fa[0], fa[1])
+        corner_changed = driver._gnome_corner_changed(before, after)
+        interior = driver._ppm_box_stats(
+            fa[2], fa[0], fa[1], driver._GNOME_INTERIOR_BOX)[1]
+        # Synthetic values derived from the real frames above.
+        self.assertGreaterEqual(fraction, 0.02)
+        self.assertLess(fraction, 0.15)
+        self.assertEqual(interior, 0.0)
+        self.assertGreater(corner_before, 0.90)
+        self.assertLess(corner_after, 0.25)
+        self.assertGreater(corner_changed, 0.50)
+
+        with mock.patch.object(driver.time, "sleep", lambda _s: None):
+            ok, detail = driver.launch_gnome_app(
+                GnomeFakeVM(), "faseela-store", "faseela-store",
+                "app-faseela-store", display="wayland-0",
+                reactivate_cmd="faseela-store",
+                allow_maximized_window=True)
+        self.assertTrue(ok, detail)
+        self.assertIn("window painted", detail)
+        self.assertIn("corner changed", detail)
+
+        clock = SteppedClock([0, 0, 0, 0, 1000])
+        with mock.patch.object(driver.time, "sleep", lambda _s: None), \
+                mock.patch.object(driver.time, "monotonic", clock):
+            ok, detail = driver.launch_gnome_app(
+                GnomeFakeVM(), "faseela-store", "faseela-store",
+                "app-faseela-store", display="wayland-0")
+        self.assertFalse(ok)
+        self.assertIn("never painted", detail)
+
+    def test_launch_maximized_no_window_still_fails(self):
+        # Negative: the store process is alive but no window ever
+        # appears — every poll returns the pre-launch frame itself
+        # (region 0% changed, corners 0% changed, corner lapis
+        # unchanged). Maximised-cover evidence must stay negative.
+        class NoWindowVM(GnomeFakeVM):
+            def shot(self, name):
+                if name == "app-faseela-store":
+                    self.shots.append(name)
+                    (self.out / f"{name}.ppm").write_bytes(
+                        _ppm_bytes(320, 200, _gnome_frame_settings))
+                    return {"distinct": 42, "black_pct": 12}
+                return super().shot(name)
+
+        vm = NoWindowVM()
+        vm.shot("before-app-faseela-store")
+        vm.shot("app-faseela-store")
+        before = vm.out / "before-app-faseela-store.ppm"
+        after = vm.out / "app-faseela-store.ppm"
+        fraction, _d = driver.ppm_region_changed(
+            before, after, driver._GNOME_WINDOW_BOX, threshold=15)
+        self.assertEqual(fraction, 0.0)
+        self.assertEqual(driver._gnome_corner_changed(before, after),
+                         0.0)
+
+        # Extra zeros: the reactivate check reads the clock each poll.
+        clock = SteppedClock([0] * 8 + [1000])
+        with mock.patch.object(driver.time, "sleep", lambda _s: None), \
+                mock.patch.object(driver.time, "monotonic", clock):
+            ok, detail = driver.launch_gnome_app(
+                NoWindowVM(), "faseela-store", "faseela-store",
+                "app-faseela-store", display="wayland-0",
+                reactivate_cmd="faseela-store",
+                allow_maximized_window=True)
+        self.assertFalse(ok)
+        self.assertIn("never painted", detail)
+        self.assertIn("corner changed 0%", detail)
+
+    def test_launch_maximized_overview_still_fails(self):
+        # Negative: an overview frame also covers the corners
+        # (corner lapis 100% -> 0%, corners ~100% changed), but its
+        # interior is the wallpaper thumbnail, so the interior gate
+        # keeps maximised-cover from passing it as a window.
+        class OverviewVM(GnomeFakeVM):
+            def shot(self, name):
+                if name == "before-app-faseela-store":
+                    self.shots.append(name)
+                    (self.out / f"{name}.ppm").write_bytes(
+                        _ppm_bytes(320, 200, _gnome_frame_plain))
+                    return {"distinct": 42, "black_pct": 12}
+                if name == "app-faseela-store":
+                    self.shots.append(name)
+                    (self.out / f"{name}.ppm").write_bytes(
+                        _ppm_bytes(320, 200, _gnome_frame_overview))
+                    return {"distinct": 42, "black_pct": 12}
+                return super().shot(name)
+
+        clock = SteppedClock([0, 0, 0, 0, 1000])
+        with mock.patch.object(driver.time, "sleep", lambda _s: None), \
+                mock.patch.object(driver.time, "monotonic", clock):
+            ok, detail = driver.launch_gnome_app(
+                OverviewVM(), "faseela-store", "faseela-store",
+                "app-faseela-store", display="wayland-0",
+                allow_maximized_window=True)
         self.assertFalse(ok)
         self.assertIn("never painted", detail)
 
