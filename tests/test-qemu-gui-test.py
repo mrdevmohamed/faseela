@@ -455,6 +455,14 @@ class GnomeFakeVM(FakeVM):
             "app-firefox": _gnome_frame_firefox_dark,
             "before-app-settings": _gnome_frame_firefox_dark,
             "app-settings": _gnome_frame_settings,
+            "before-app-calculator": _gnome_frame_settings,
+            "app-calculator": _gnome_frame_nautilus,
+            "before-app-disks": _gnome_frame_nautilus,
+            "app-disks": _gnome_frame_settings,
+            "before-app-system-monitor": _gnome_frame_settings,
+            "app-system-monitor": _gnome_frame_nautilus,
+            "before-app-software": _gnome_frame_nautilus,
+            "app-software": _gnome_frame_settings,
             "before-lock": _gnome_frame_settings,
             "lock-screen": _gnome_frame_lock,
             "after-unlock": _gnome_frame_settings,
@@ -481,6 +489,10 @@ class GnomeFakeVM(FakeVM):
             return 0, "Type=wayland"
         if "lock-session" in cmd:
             return 0, "locked"
+        if "PasswordMode" in cmd:
+            return 0, "i 1"
+        if "passwd" in cmd:
+            return 0, "password updated successfully"
         if "gdm-password" in cmd:
             return 0, "yes"
         if "command -v firefox" in cmd:
@@ -812,23 +824,37 @@ class GnomeTests(unittest.TestCase):
              "firefox opens (firefox-bin alive)",
              "firefox dark",
              "settings opens",
+             "calculator opens",
+             "disks opens",
+             "system monitor opens",
+             "software opens",
              "PAM gdm-password service exists (nullok)",
              "lock screen paints",
-             "lock screen unlocks with empty password",
+             "lock screen unlocks with password",
              "session type is wayland",
              "no shell extensions enabled by default"])
         self.assertTrue(all(c["ok"] for c in vm.checks))
         # Two Enters at the greeter; Escape closes the overview for
         # the plain-desktop shot and before each app launch; a Shift
         # wake while locked (the locked display blanks to save
-        # power); two Enters at the lock screen.
+        # power); Enter lifts the shield curtain, the throwaway
+        # password is typed, Enter submits it (the shell will not
+        # lock the passwordless live user — run 48903731871).
         self.assertEqual(vm.keys, ["ret", "ret", "esc", "esc", "esc",
-                                   "esc", "esc", "shift", "ret", "ret"])
+                                   "esc", "esc", "esc", "esc", "esc",
+                                   "esc", "shift", "ret", "ret"])
+        self.assertEqual(vm.typed, [driver._GNOME_LOCK_PASSWORD])
         self.assertEqual(vm.shots, ["greeter", "plain-desktop",
                                     "before-app-nautilus", "app-nautilus",
                                     "before-app-kgx", "app-kgx",
                                     "before-app-firefox", "app-firefox",
                                     "before-app-settings", "app-settings",
+                                    "before-app-calculator",
+                                    "app-calculator",
+                                    "before-app-disks", "app-disks",
+                                    "before-app-system-monitor",
+                                    "app-system-monitor",
+                                    "before-app-software", "app-software",
                                     "before-lock", "lock-screen",
                                     "after-unlock"])
         joined = "\n".join(vm.commands)
@@ -840,8 +866,35 @@ class GnomeTests(unittest.TestCase):
         self.assertIn("firefox-bin", joined)
         self.assertIn("color-scheme", joined)
         self.assertIn("مرحبا فاسيلا", joined)
-        self.assertIn("gnome-control-center", joined)
+        # nautilus/Settings launch through their desktop files (gio
+        # launch activation), not as bare binaries — bare launches
+        # from the serial console never painted (run 48903731871) —
+        # with the session identity vars the serial shell lacks.
+        self.assertIn("gio launch "
+                      "/usr/share/applications/org.gnome.Nautilus.desktop",
+                      joined)
+        self.assertIn("gio launch "
+                      "/usr/share/applications/org.gnome.Settings.desktop",
+                      joined)
+        self.assertIn("XDG_CURRENT_DESKTOP=GNOME", joined)
         self.assertIn("gnome-control-c", joined)
+        # P1 apps: desktop-file launch + 15-char truncated comms.
+        for desktop_id, proc in (
+                ("org.gnome.Calculator.desktop", "gnome-calculato"),
+                ("org.gnome.DiskUtility.desktop", "gnome-disks"),
+                ("org.gnome.SystemMonitor.desktop", "gnome-system-mo"),
+                ("org.gnome.Software.desktop", "gnome-software")):
+            self.assertIn(f"gio launch /usr/share/applications/"
+                          f"{desktop_id}", joined)
+            self.assertIn(proc, joined)
+        # Maximised Firefox is closed before Settings so it cannot
+        # cover the Settings window for the whole poll.
+        self.assertIn("pkill -x firefox-bin", joined)
+        # A throwaway password is set before locking (the shell
+        # will not lock the passwordless live user) and Accounts
+        # Service must register it (PasswordMode != NONE).
+        self.assertIn("passwd", joined)
+        self.assertIn("PasswordMode", joined)
         self.assertIn("OverviewActive", joined)
         self.assertIn("GetActive", joined)
         self.assertIn("gdm-password", joined)
@@ -878,7 +931,7 @@ class GnomeTests(unittest.TestCase):
         with mock.patch.object(driver.time, "sleep", lambda _s: None):
             vm = LockedHintYesVM()
             driver.test_gnome(vm)
-        check = self._check("lock screen unlocks with empty password", vm)
+        check = self._check("lock screen unlocks with password", vm)
         self.assertTrue(check["ok"])
         self.assertIn("LockedHint=yes", check["detail"])
 
@@ -1013,6 +1066,86 @@ class GnomeVisualProofTests(unittest.TestCase):
                 display="wayland-0")
         self.assertFalse(ok)
         self.assertIn("never painted", detail)
+
+    def test_launch_reactivates_once_when_window_never_presents(self):
+        # Run 48903731871: nautilus alive, frame byte-unchanged for
+        # 300 s. With a reactivate command the driver re-activates
+        # through the desktop file once after the grace period; the
+        # window painting after that passes, and only one
+        # reactivation is sent.
+        class ReactivateVM(GnomeFakeVM):
+            def __init__(self):
+                super().__init__()
+                self.reactivated = False
+
+            def shot(self, name):
+                if name == "app-nautilus":
+                    fn = (_gnome_frame_nautilus if self.reactivated
+                          else _gnome_frame_plain)
+                    self.shots.append(name)
+                    (self.out / f"{name}.ppm").write_bytes(
+                        _ppm_bytes(320, 200, fn))
+                    return {"distinct": 42, "black_pct": 12}
+                return super().shot(name)
+
+            def run(self, cmd, timeout=60):
+                if "echo reactivated" in cmd:
+                    self.reactivated = True
+                return super().run(cmd, timeout)
+
+        # Clock calls: _launch_app deadline+loop, then deadline,
+        # reactivate_at base (0+60), poll-1 loop, reactivate check
+        # at 70, poll-2 loop — the window paints on poll 2.
+        clock = SteppedClock([0, 0, 0, 0, 0, 70, 80])
+        with mock.patch.object(driver.time, "sleep", lambda _s: None), \
+                mock.patch.object(driver.time, "monotonic", clock):
+            vm = ReactivateVM()
+            cmd = ("gio launch /usr/share/applications/"
+                   "org.gnome.Nautilus.desktop")
+            ok, detail = driver.launch_gnome_app(
+                vm, cmd, "nautilus", "app-nautilus",
+                display="wayland-0", reactivate_cmd=cmd)
+        self.assertTrue(ok, detail)
+        reactivations = [c for c in vm.commands
+                         if "echo reactivated" in c]
+        self.assertEqual(len(reactivations), 1)
+        self.assertIn("org.gnome.Nautilus.desktop", reactivations[0])
+
+    def test_set_live_password_registers(self):
+        # PasswordMode leaves NONE (0) once accounts-daemon notices
+        # the shadow change; only then will the shell lock.
+        class PasswordVM(GnomeFakeVM):
+            def __init__(self):
+                super().__init__()
+                self.modes = ["i 0", "i 1"]
+
+            def run(self, cmd, timeout=60):
+                if "PasswordMode" in cmd:
+                    self.commands.append(cmd)
+                    return 0, self.modes.pop(0)
+                return super().run(cmd, timeout)
+
+        with mock.patch.object(driver.time, "sleep", lambda _s: None):
+            ok, detail = driver.gnome_set_live_password(PasswordVM())
+        self.assertTrue(ok, detail)
+        self.assertIn("PasswordMode=1", detail)
+
+    def test_set_live_password_never_registers_fails(self):
+        # Still NONE at the deadline: fail honestly — the shell
+        # would not lock, so the lock checks must not pass.
+        class NoPasswordVM(GnomeFakeVM):
+            def run(self, cmd, timeout=60):
+                if "PasswordMode" in cmd:
+                    self.commands.append(cmd)
+                    return 0, "i 0"
+                return super().run(cmd, timeout)
+
+        clock = SteppedClock([0, 0, 1000])
+        with mock.patch.object(driver.time, "sleep", lambda _s: None), \
+                mock.patch.object(driver.time, "monotonic", clock):
+            ok, detail = driver.gnome_set_live_password(NoPasswordVM())
+        self.assertFalse(ok)
+        self.assertIn("PasswordMode=0", detail)
 
     def test_lock_screen_while_locked(self):
         with mock.patch.object(driver.time, "sleep", lambda _s: None):
