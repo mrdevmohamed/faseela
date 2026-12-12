@@ -2146,6 +2146,41 @@ class PrimaryButtonBlobTests(unittest.TestCase):
                 p, (320, 120, 960, 700), pick="lowest")
             self.assertEqual(blob["cy"], 580)
 
+    def test_small_dialog_confirm_found(self):
+        # GUI 49026326995: plan dialog confirm measured 50x26 at
+        # (853,657), centre (877,669); the old 70px width floor
+        # excluded it and the dialog sat open for 900 s.
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._frame(tmp, button=(853, 657, 50, 26,
+                                         self.ACCENT_DARK))
+            blob = driver.find_primary_button(
+                p, (320, 120, 960, 700), pick="lowest")
+            self.assertIsNotNone(blob)
+            self.assertEqual((blob["cx"], blob["cy"]), (877, 669))
+            self.assertEqual((blob["w"], blob["h"]), (50, 26))
+
+    def test_square_letter_tile_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._frame(tmp, button=(760, 560, 64, 64,
+                                         self.ACCENT_DARK))
+            self.assertIsNone(driver.find_primary_button(
+                p, (320, 120, 960, 700), pick="lowest"))
+
+    def test_ocr_fallback_ignores_plan_row_verb(self):
+        # GUI 49026326995: with no blob found, OCR fallback clicked
+        # "Install" in the plan row (y=285), not the confirm.
+        vm = FakeVM()
+        words = [_ocr_word("Install", 465, 285),
+                 _ocr_word("Cancel", 800, 660)]
+        with mock.patch.object(driver.time, "sleep", lambda _s: None), \
+                mock.patch.object(driver, "ocr_words",
+                                  lambda v, s: list(words)):
+            ok, detail = driver.click_primary(
+                vm, "Install", 0, "install-plan",
+                region=(320, 120, 960, 700), pick="lowest")
+        self.assertFalse(ok)
+        self.assertEqual(vm.clicks, [])
+
     def test_error_dialog_fails_fast_and_dismisses(self):
         # GUI 49007415270: the plan dry-run error dialog stayed
         # modal and sank the updates-page check behind it.
