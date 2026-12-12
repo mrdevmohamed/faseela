@@ -463,7 +463,9 @@ class GnomeFakeVM(FakeVM):
             "app-system-monitor": _gnome_frame_nautilus,
             "before-app-software": _gnome_frame_nautilus,
             "app-software": _gnome_frame_settings,
-            "before-lock": _gnome_frame_settings,
+            "before-app-faseela-store": _gnome_frame_settings,
+            "app-faseela-store": _gnome_frame_nautilus,
+            "before-lock": _gnome_frame_nautilus,
             "lock-screen": _gnome_frame_lock,
             "after-unlock": _gnome_frame_settings,
         }
@@ -828,6 +830,7 @@ class GnomeTests(unittest.TestCase):
              "disks opens",
              "system monitor opens",
              "software opens",
+             "faseela store opens",
              "PAM gdm-password service exists (nullok)",
              "lock screen paints",
              "lock screen unlocks with password",
@@ -842,7 +845,7 @@ class GnomeTests(unittest.TestCase):
         # lock the passwordless live user — run 48903731871).
         self.assertEqual(vm.keys, ["ret", "ret", "esc", "esc", "esc",
                                    "esc", "esc", "esc", "esc", "esc",
-                                   "esc", "shift", "ret", "ret"])
+                                   "esc", "esc", "shift", "ret", "ret"])
         self.assertEqual(vm.typed, [driver._GNOME_LOCK_PASSWORD])
         self.assertEqual(vm.shots, ["greeter", "plain-desktop",
                                     "before-app-nautilus", "app-nautilus",
@@ -855,6 +858,8 @@ class GnomeTests(unittest.TestCase):
                                     "before-app-system-monitor",
                                     "app-system-monitor",
                                     "before-app-software", "app-software",
+                                    "before-app-faseela-store",
+                                    "app-faseela-store",
                                     "before-lock", "lock-screen",
                                     "after-unlock"])
         joined = "\n".join(vm.commands)
@@ -877,6 +882,10 @@ class GnomeTests(unittest.TestCase):
         self.assertIn("gnome-control-center", joined)
         self.assertIn("gnome-disks", joined)
         self.assertIn("gnome-system-monitor", joined)
+        # Faseela Store is not DBusActivatable: bare exec, never
+        # gio launch of its desktop file.
+        self.assertIn("faseela-store", joined)
+        self.assertNotIn("org.faseela.Store.desktop", joined)
         self.assertNotIn("org.gnome.Nautilus.desktop", joined)
         self.assertNotIn("org.gnome.Settings.desktop", joined)
         self.assertIn("XDG_CURRENT_DESKTOP=GNOME", joined)
@@ -1278,6 +1287,29 @@ class GnomeVisualProofTests(unittest.TestCase):
         self.assertIn("never changed", detail)
 
 
+class FaseelaStoreCheckTests(unittest.TestCase):
+    """faseela-store 0.1.0 ships in every flavor (faseela-repo
+    PR #406), so every GUI flavor flow carries the same-named
+    "faseela store opens" check with the app-faseela-store shot.
+    GNOME/KDE wiring is exercised by their full-flow tests; X11
+    (xfce/mate/cinnamon) and Cosmic have no full-flow harness, so
+    their wiring is asserted on the flow source. Sway has no
+    generic app-launch helper (swaymsg/tree wiring) and nogui has
+    no GUI, so neither carries the check yet."""
+
+    def test_store_check_in_gui_flows(self):
+        import inspect
+        for fn in (driver.test_gnome, driver.test_x11,
+                   driver.test_kde, driver.test_cosmic):
+            src = inspect.getsource(fn)
+            self.assertIn('"faseela store opens"', src, fn.__name__)
+            self.assertIn('"app-faseela-store"', src, fn.__name__)
+            self.assertIn('"faseela-store"', src, fn.__name__)
+        for fn in (driver.test_sway, driver.test_nogui):
+            self.assertNotIn("faseela store opens",
+                             inspect.getsource(fn), fn.__name__)
+
+
 class KdeTests(unittest.TestCase):
     """iso-kde driver support, modelled on test_gnome (Wayland),
     not test_x11. No QEMU, no network: sleeps are stubbed out, so
@@ -1523,6 +1555,7 @@ class KdeTests(unittest.TestCase):
              "dolphin opens",
              "dolphin dark with icons",
              "konsole opens",
+             "faseela store opens",
              "firefox installed",
              "firefox opens (firefox-bin alive)",
              "no QML shell-load errors (panel/overview load)",
@@ -1540,7 +1573,8 @@ class KdeTests(unittest.TestCase):
         self.assertEqual(vm.keys, ["esc", "shift", "ret", "ret"])
         self.assertEqual(vm.typed, [])
         self.assertEqual(vm.shots, ["app-dolphin", "poll-dolphin-1",
-                                    "app-konsole", "app-firefox", "before-kickoff",
+                                    "app-konsole", "app-faseela-store",
+                                    "app-firefox", "before-kickoff",
                                     "poll-kickoff-1", "after-kickoff-close",
                                     "before-battery", "poll-battery-1",
                                     "after-battery-close", "lock-screen",
@@ -1559,6 +1593,7 @@ class KdeTests(unittest.TestCase):
         self.assertIn("kded6", joined)
         self.assertIn("dolphin", joined)
         self.assertIn("konsole", joined)
+        self.assertIn("faseela-store", joined)
         self.assertIn("/etc/pam.d/sddm", joined)
         self.assertIn("/etc/pam.d/kde", joined)
         self.assertIn("journalctl -b", joined)
