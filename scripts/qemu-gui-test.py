@@ -2544,6 +2544,19 @@ def _gnome_corner_lapis(px: bytes, w: int, h: int) -> float:
                for box in _GNOME_CORNER_BOXES) / len(_GNOME_CORNER_BOXES)
 
 
+def _gnome_corner_changed(before: Path, after: Path) -> float:
+    """Mean changed-pixel share of the four frame corners between the
+    pre-launch frame and `after` (same threshold as the window-region
+    metric). A centred window leaves the corners untouched (measured
+    0-1.2% for nautilus/kgx/Settings/Calculator/Disks/System
+    Monitor/Software in run 48950295839); a maximised window paints
+    over them (Firefox 100%, Faseela Store 93.0%); no window at all
+    changes nothing (0%)."""
+    return sum(ppm_region_changed(before, after, box,
+                                  threshold=15)[0]
+               for box in _GNOME_CORNER_BOXES) / len(_GNOME_CORNER_BOXES)
+
+
 def _gnome_overview_active(vm: VM) -> bool | None:
     """org.gnome.Shell OverviewActive, or None when unreadable.
 
@@ -2628,7 +2641,9 @@ def launch_gnome_app(vm: VM, cmd: str, proc: str, label: str,
                      display: str,
                      require_wallpaper_corners: bool = True,
                      paint_timeout: int = 300,
-                     reactivate_cmd: str | None = None) -> tuple[bool, str]:
+                     reactivate_cmd: str | None = None,
+                     allow_maximized_window: bool = False
+                     ) -> tuple[bool, str]:
     """Launch a GNOME app and poll until its window actually paints.
 
     launch_wayland_app alone proves only that the process exists; its
@@ -2640,6 +2655,22 @@ def launch_gnome_app(vm: VM, cmd: str, proc: str, label: str,
     overview, and — for centred windows — the corners are still
     wallpaper (an overview thumbnail has grey corners). Firefox is
     maximised, so its caller waives the corner rule.
+
+    Faseela Store also opens maximised (run 48950295839, its first
+    real-ISO test): the painted window covered the corners (corner
+    lapis 99.3% before -> 6.6% after, corners 93.0% changed) while
+    the centre barely moved (region changed 5.9% — the pre-launch
+    Software window was already dark there), so the wallpaper-corner
+    rule alone failed a clearly painted window for 300 s. Callers
+    whose app is known to open maximised pass
+    allow_maximized_window=True instead of waiving the corner rule:
+    the corners then pass only on positive cover evidence — they
+    were wallpaper before launch, are no longer wallpaper, and
+    mostly changed pixels. A window that never appears leaves the
+    corners wallpaper and unchanged, so it still fails; the
+    overview stays vetoed by OverviewActive and by its wallpaper
+    interior. The default keeps every other app on the original
+    centred-window rule.
 
     Round 3 diagnosis (runs 48910424878, 48918055216, local TCG
     reproduction): dbus-daemon-activated --gapplication-service
@@ -2660,6 +2691,12 @@ def launch_gnome_app(vm: VM, cmd: str, proc: str, label: str,
     time.sleep(5)
     before = f"before-{label}"
     vm.shot(before)
+    corner_before = 0.0
+    if allow_maximized_window:
+        frame = _read_ppm(vm.out / f"{before}.ppm")
+        if frame:
+            corner_before = _gnome_corner_lapis(frame[2], frame[0],
+                                                frame[1])
     cmd = ("env XDG_CURRENT_DESKTOP=GNOME XDG_SESSION_DESKTOP=gnome "
            "DESKTOP_SESSION=gnome XDG_SESSION_TYPE=wayland " + cmd)
     ok, detail = launch_wayland_app(
@@ -2672,6 +2709,8 @@ def launch_gnome_app(vm: VM, cmd: str, proc: str, label: str,
     fraction = 0.0
     interior_lapis = 1.0
     corner = 0.0
+    corner_changed = 0.0
+    corner_note = ""
     overview: bool | None = None
     while time.monotonic() < deadline:
         vm.shot(label)
@@ -2684,6 +2723,10 @@ def launch_gnome_app(vm: VM, cmd: str, proc: str, label: str,
             interior_lapis = _ppm_box_stats(
                 px, w, h, _GNOME_INTERIOR_BOX)[1]
             corner = _gnome_corner_lapis(px, w, h)
+        if allow_maximized_window:
+            corner_changed = _gnome_corner_changed(
+                vm.out / f"{before}.ppm", vm.out / f"{label}.ppm")
+            corner_note = f"corner changed {corner_changed:.0%}, "
         overview = _gnome_overview_active(vm)
         # Round 3 (run 48910424878): nautilus and Settings both
         # STARTED, then exited long before the 300 s poll ended
@@ -2706,16 +2749,27 @@ def launch_gnome_app(vm: VM, cmd: str, proc: str, label: str,
             return False, (f"{proc} exited before its window painted "
                            f"(region changed {fraction:.1%}, "
                            f"interior lapis {interior_lapis:.0%}, "
-                           f"corner lapis {corner:.0%}, "
+                           f"corner lapis {corner:.0%}, {corner_note}"
                            f"overview={overview}; see shot {label})"
                            + (f" [{diag}]" if diag else ""))
-        corners_ok = corner >= 0.25 if require_wallpaper_corners else True
+        # Maximised-window cover evidence (see docstring): corners
+        # were wallpaper, no longer are, and mostly changed. The
+        # measured store frame is 99.3% -> 6.6% lapis, 93.0%
+        # changed; centred apps measure 98.5-100% lapis after and
+        # 0-1.2% changed, a no-window frame 0% changed — so 50%
+        # changed separates cover from untouched corners widely.
+        maximized_cover = (allow_maximized_window
+                           and corner_before >= 0.50
+                           and corner < 0.25
+                           and corner_changed >= 0.50)
+        corners_ok = (corner >= 0.25 or maximized_cover
+                      if require_wallpaper_corners else True)
         if (fraction >= 0.02 and interior_lapis < 0.50 and corners_ok
                 and overview is not True):
             return True, (f"{detail}; window painted "
                           f"(region changed {fraction:.1%}, "
                           f"interior lapis {interior_lapis:.0%}, "
-                          f"corner lapis {corner:.0%}, "
+                          f"corner lapis {corner:.0%}, {corner_note}"
                           f"overview={overview}; shot {label})")
         if overview is True:
             vm.sendkey("esc", 500)
@@ -2746,8 +2800,8 @@ def launch_gnome_app(vm: VM, cmd: str, proc: str, label: str,
     return False, (f"{proc} alive but window never painted within "
                    f"{paint_timeout}s (region changed {fraction:.1%}, "
                    f"interior lapis {interior_lapis:.0%}, "
-                   f"corner lapis {corner:.0%}, overview={overview}; "
-                   f"see shot {label})"
+                   f"corner lapis {corner:.0%}, {corner_note}"
+                   f"overview={overview}; see shot {label})"
                    + (f" [{diag}]" if diag else ""))
 
 
@@ -3207,25 +3261,29 @@ def test_gnome(vm: VM) -> None:
     # egui app, not DBusActivatable, so it also execs bare. The
     # check is window paints + process alive only: on a live ISO
     # its nawa queries may come back empty or error honestly, and
-    # catalog content is not what is being proven here.
-    for check_name, cmd, proc, label in (
+    # catalog content is not what is being proven here. Its window
+    # opens maximised (run 48950295839: corner lapis 99.3% -> 6.6%,
+    # corners 93.0% changed), so it alone gets the maximised-cover
+    # corner evidence; the centred apps keep the wallpaper-corner
+    # rule unchanged.
+    for check_name, cmd, proc, label, maximized in (
             ("calculator opens",
              "gio launch /usr/share/applications/"
              "org.gnome.Calculator.desktop",
-             "gnome-calculato", "app-calculator"),
+             "gnome-calculato", "app-calculator", False),
             ("disks opens", "gnome-disks",
-             "gnome-disks", "app-disks"),
+             "gnome-disks", "app-disks", False),
             ("system monitor opens", "gnome-system-monitor",
-             "gnome-system-mo", "app-system-monitor"),
+             "gnome-system-mo", "app-system-monitor", False),
             ("software opens",
              "gio launch /usr/share/applications/"
              "org.gnome.Software.desktop",
-             "gnome-software", "app-software"),
+             "gnome-software", "app-software", False),
             ("faseela store opens", "faseela-store",
-             "faseela-store", "app-faseela-store")):
-        ok, d = launch_gnome_app(vm, cmd, proc, label,
-                                 display=display,
-                                 reactivate_cmd=cmd)
+             "faseela-store", "app-faseela-store", True)):
+        ok, d = launch_gnome_app(
+            vm, cmd, proc, label, display=display,
+            reactivate_cmd=cmd, allow_maximized_window=maximized)
         vm.check(check_name, ok, d)
 
     # Lock: gnome-shell's shield authenticates against the
