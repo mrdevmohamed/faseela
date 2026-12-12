@@ -963,11 +963,13 @@ class GnomeTests(unittest.TestCase):
                                    "shift", "ret", "ret"])
         self.assertEqual(vm.typed, ["make", "make", "faseela-store",
                                     "make", driver._GNOME_LOCK_PASSWORD])
-        # Store E2E clicks: nav, group, search, result, detail
-        # Install, plan Install, Library, filter, Updates, search,
-        # result, detail Update, plan Update, search, result,
-        # detail Remove, plan Remove.
-        self.assertEqual(len(vm.clicks), 18)
+        # Store E2E clicks: nav, group, Home+search, result, detail
+        # Install, plan Install, Library, filter, Updates,
+        # Home+search, result, detail Update, plan Update,
+        # Home+search, result, detail Remove, plan Remove.
+        # (Search goes Home first: typing on Updates does not
+        # navigate to results, GUI 49030711730.)
+        self.assertEqual(len(vm.clicks), 21)
         self.assertEqual(vm.shots, ["greeter", "plain-desktop",
                                     "before-app-nautilus", "app-nautilus",
                                     "before-app-kgx", "app-kgx",
@@ -993,6 +995,8 @@ class GnomeTests(unittest.TestCase):
                                     "store-e2e-categories-group-after",
                                     "store-e2e-nav-home",
                                     "store-e2e-nav-home-after",
+                                    "store-e2e-nav-home",
+                                    "store-e2e-nav-home-after",
                                     "store-e2e-search-box",
                                     "store-e2e-search-box-after",
                                     "store-e2e-search-results",
@@ -1013,6 +1017,8 @@ class GnomeTests(unittest.TestCase):
                                     "store-e2e-nav-updates",
                                     "store-e2e-nav-updates-after",
                                     "store-e2e-updates-page",
+                                    "store-e2e-nav-home",
+                                    "store-e2e-nav-home-after",
                                     "store-e2e-update-search-box",
                                     "store-e2e-update-search-box-after",
                                     "store-e2e-update-result",
@@ -1024,6 +1030,8 @@ class GnomeTests(unittest.TestCase):
                                     "store-e2e-update-done",
                                     "before-app-faseela-store-updated",
                                     "app-faseela-store-updated",
+                                    "store-e2e-nav-home",
+                                    "store-e2e-nav-home-after",
                                     "store-e2e-remove-search-box",
                                     "store-e2e-remove-search-box-after",
                                     "store-e2e-remove-result",
