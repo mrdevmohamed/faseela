@@ -319,12 +319,158 @@ class LoginctlTests(unittest.TestCase):
         self.assertTrue(driver.greeter_login_x11(vm))
 
 
+# GNOME visual-proof fixtures (320x200): plain desktop corners are
+# lapis wallpaper, overview corners are grey; app windows are centred
+# rects x 55-265 / y 35-175 over the wallpaper; Firefox is full-frame.
+_GNOME_LAPIS = (15, 25, 108)
+_GNOME_DARK = (28, 28, 28)
+_GNOME_GREY = (52, 52, 52)
+_GNOME_LIGHT = (245, 245, 245)
+_GNOME_GOLD = (235, 193, 86)
+
+
+def _gnome_frame_plain(x, y):
+    if y < 8:
+        return _GNOME_DARK
+    if 145 <= x < 175 and 80 <= y < 120:
+        return _GNOME_GOLD
+    return _GNOME_LAPIS
+
+
+def _gnome_frame_overview(x, y):
+    if 110 <= x < 210 and 12 <= y < 22:
+        return (70, 70, 70)
+    if 105 <= x < 215 and 172 <= y < 192:
+        return (70, 70, 70)
+    if 45 <= x < 275 and 25 <= y < 165:
+        return _GNOME_LAPIS
+    return (34, 34, 34)
+
+
+def _gnome_frame_window(x, y, bg, sidebar=None):
+    if not (55 <= x < 265 and 35 <= y < 175):
+        return _gnome_frame_plain(x, y)
+    if y < 50:
+        return _GNOME_GREY
+    if sidebar is not None and x < 105:
+        return sidebar
+    return bg
+
+
+def _gnome_frame_nautilus(x, y):
+    if 120 <= x < 145 and 70 <= y < 90:
+        return (147, 169, 207)
+    return _gnome_frame_window(x, y, _GNOME_DARK, sidebar=(38, 38, 38))
+
+
+def _gnome_frame_nautilus_light(x, y):
+    return _gnome_frame_window(x, y, _GNOME_LIGHT, sidebar=(230, 230, 230))
+
+
+def _gnome_glyph_pixels(tofu):
+    pixels = set()
+    for row in range(5):
+        for col in range(10):
+            ox, oy = 70 + col * 18, 62 + row * 20
+            if tofu:
+                for dx in range(10):
+                    pixels.add((ox + dx, oy))
+                    pixels.add((ox + dx, oy + 13))
+                for dy in range(14):
+                    pixels.add((ox, oy + dy))
+                    pixels.add((ox + 9, oy + dy))
+            else:
+                for dx, dy in ((0, 8), (1, 7), (2, 7), (3, 8), (4, 9),
+                               (5, 9), (6, 8), (7, 7), (8, 7), (9, 8),
+                               (4, 2), (5, 2), (4, 3), (5, 3)):
+                    pixels.add((ox + dx, oy + dy))
+    return pixels
+
+
+_GNOME_ARABIC_PIXELS = _gnome_glyph_pixels(tofu=False)
+_GNOME_TOFU_PIXELS = _gnome_glyph_pixels(tofu=True)
+
+
+def _gnome_frame_kgx(x, y, pixels):
+    if (x, y) in pixels:
+        return (235, 235, 235)
+    return _gnome_frame_window(x, y, (24, 24, 24))
+
+
+def _gnome_frame_kgx_arabic(x, y):
+    return _gnome_frame_kgx(x, y, _GNOME_ARABIC_PIXELS)
+
+
+def _gnome_frame_kgx_tofu(x, y):
+    return _gnome_frame_kgx(x, y, _GNOME_TOFU_PIXELS)
+
+
+def _gnome_frame_kgx_blank(x, y):
+    return _gnome_frame_kgx(x, y, set())
+
+
+def _gnome_frame_firefox_dark(x, y):
+    if y < 8:
+        return _GNOME_DARK
+    if y < 36:
+        return (45, 45, 45)
+    return _GNOME_DARK
+
+
+def _gnome_frame_firefox_light(x, y):
+    if y < 8:
+        return _GNOME_DARK
+    return _GNOME_LIGHT
+
+
+def _gnome_frame_settings(x, y):
+    if 120 <= x < 250 and 65 <= y < 75:
+        return (70, 70, 70)
+    if 120 <= x < 250 and 85 <= y < 95:
+        return (70, 70, 70)
+    return _gnome_frame_window(x, y, _GNOME_DARK, sidebar=(38, 38, 38))
+
+
+def _gnome_frame_lock(x, y):
+    if 130 <= x < 190 and 45 <= y < 60:
+        return (220, 220, 220)
+    if 120 <= x < 200 and 90 <= y < 125:
+        return _GNOME_GREY
+    return (32, 34, 58)
+
+
 class GnomeFakeVM(FakeVM):
     """FakeVM that answers GNOME guest probes by command content
     (same style as FakeVM's lightdm/xprobe special cases)."""
 
+    def shot(self, name):
+        self.shots.append(name)
+        frames = {
+            "plain-desktop": _gnome_frame_plain,
+            "before-app-nautilus": _gnome_frame_plain,
+            "app-nautilus": _gnome_frame_nautilus,
+            "before-app-kgx": _gnome_frame_nautilus,
+            "app-kgx": _gnome_frame_kgx_arabic,
+            "before-app-firefox": _gnome_frame_kgx_arabic,
+            "app-firefox": _gnome_frame_firefox_dark,
+            "before-app-settings": _gnome_frame_firefox_dark,
+            "app-settings": _gnome_frame_settings,
+            "before-lock": _gnome_frame_settings,
+            "lock-screen": _gnome_frame_lock,
+            "after-unlock": _gnome_frame_settings,
+        }
+        fn = frames.get(name, _gnome_frame_plain)
+        (self.out / f"{name}.ppm").write_bytes(_ppm_bytes(320, 200, fn))
+        return {"distinct": 42, "black_pct": 12}
+
     def run(self, cmd, timeout=60):
         self.commands.append(cmd)
+        if "color-scheme" in cmd:
+            return 0, "'prefer-dark'\n"
+        if "OverviewActive" in cmd:
+            return 0, "b false"
+        if "GetActive" in cmd:
+            return 0, "b true"
         if "systemctl is-active gdm" in cmd:
             return 0, "active"
         if "WAYLAND_DISPLAY" in cmd:
@@ -651,28 +797,39 @@ class GnomeTests(unittest.TestCase):
             ["greeter paints",
              "greeter login starts a session",
              "desktop paints",
+             "plain desktop paints",
              "session processes alive",
              "audio stack answers (pactl/wpctl)",
              "theme Faseela-Dark / Faseela",
+             "color scheme prefer-dark",
              "systemd: 0 failed units",
              "NetworkManager active + enabled, networkd inactive",
              "nautilus opens",
+             "nautilus dark",
              "kgx opens",
+             "arabic renders in kgx",
              "firefox installed",
              "firefox opens (firefox-bin alive)",
+             "firefox dark",
+             "settings opens",
              "PAM gdm-password service exists (nullok)",
              "lock screen paints",
              "lock screen unlocks with empty password",
              "session type is wayland",
              "no shell extensions enabled by default"])
         self.assertTrue(all(c["ok"] for c in vm.checks))
-        # Two Enters at the greeter, a Shift wake before the lock shot
-        # (the locked display blanks to save power — the shield is up
-        # but the frame goes black without a wake), two at the lock
-        # screen.
-        self.assertEqual(vm.keys, ["ret", "ret", "shift", "ret", "ret"])
-        self.assertEqual(vm.shots, ["greeter", "app-nautilus", "app-kgx",
-                                    "app-firefox", "lock-screen",
+        # Two Enters at the greeter; Escape closes the overview for
+        # the plain-desktop shot and before each app launch; a Shift
+        # wake while locked (the locked display blanks to save
+        # power); two Enters at the lock screen.
+        self.assertEqual(vm.keys, ["ret", "ret", "esc", "esc", "esc",
+                                   "esc", "esc", "shift", "ret", "ret"])
+        self.assertEqual(vm.shots, ["greeter", "plain-desktop",
+                                    "before-app-nautilus", "app-nautilus",
+                                    "before-app-kgx", "app-kgx",
+                                    "before-app-firefox", "app-firefox",
+                                    "before-app-settings", "app-settings",
+                                    "before-lock", "lock-screen",
                                     "after-unlock"])
         joined = "\n".join(vm.commands)
         self.assertIn("systemctl is-active gdm", joined)
@@ -681,6 +838,12 @@ class GnomeTests(unittest.TestCase):
         self.assertIn("WAYLAND_DISPLAY=wayland-0", joined)
         self.assertIn("MOZ_ENABLE_WAYLAND=1 firefox about:blank", joined)
         self.assertIn("firefox-bin", joined)
+        self.assertIn("color-scheme", joined)
+        self.assertIn("مرحبا فاسيلا", joined)
+        self.assertIn("gnome-control-center", joined)
+        self.assertIn("gnome-control-c", joined)
+        self.assertIn("OverviewActive", joined)
+        self.assertIn("GetActive", joined)
         self.assertIn("gdm-password", joined)
         # The session-manager probe is pgrep -f on the 21-char
         # gnome-session-service comm (pgrep -x can never match it);
@@ -718,6 +881,195 @@ class GnomeTests(unittest.TestCase):
         check = self._check("lock screen unlocks with empty password", vm)
         self.assertTrue(check["ok"])
         self.assertIn("LockedHint=yes", check["detail"])
+
+
+class GnomeVisualProofTests(unittest.TestCase):
+    """The lagging-screenshot gaps (runs 48497037879, 48504101791,
+    48872144869, 48879787019): process-alive checks passed while
+    app-nautilus showed the overview, app-firefox showed KGX, and
+    lock-screen showed the unlocked Firefox. The visual checks must
+    judge the named frame — and fail on the lagging frame."""
+
+    def _vm_with_frame(self, label, fn):
+        vm = GnomeFakeVM()
+        (vm.out / f"{label}.ppm").write_bytes(_ppm_bytes(320, 200, fn))
+        return vm
+
+    def test_plain_desktop_passes(self):
+        with mock.patch.object(driver.time, "sleep", lambda _s: None):
+            vm = GnomeFakeVM()
+            ok, detail = driver.gnome_plain_desktop(vm)
+        self.assertTrue(ok, detail)
+        self.assertEqual(vm.keys, ["esc"])
+        self.assertEqual(vm.shots, ["plain-desktop"])
+
+    def test_overview_frame_is_not_plain_desktop(self):
+        class OverviewVM(GnomeFakeVM):
+            def shot(self, name):
+                self.shots.append(name)
+                (self.out / f"{name}.ppm").write_bytes(
+                    _ppm_bytes(320, 200, _gnome_frame_overview))
+                return {"distinct": 42, "black_pct": 12}
+
+        clock = SteppedClock([0, 0, 1000])
+        with mock.patch.object(driver.time, "sleep", lambda _s: None), \
+                mock.patch.object(driver.time, "monotonic", clock):
+            ok, detail = driver.gnome_plain_desktop(OverviewVM())
+        self.assertFalse(ok)
+        self.assertIn("never captured", detail)
+
+    def test_color_scheme_prefer_dark(self):
+        vm = FakeVM(run_script=["'prefer-dark'\n"])
+        ok, detail = driver.gnome_color_scheme_check(vm)
+        self.assertTrue(ok, detail)
+        self.assertIn("prefer-dark", detail)
+        vm = FakeVM(run_script=["'default'\n"])
+        ok, detail = driver.gnome_color_scheme_check(vm)
+        self.assertFalse(ok)
+        self.assertIn("default", detail)
+
+    def test_nautilus_dark_and_light(self):
+        vm = self._vm_with_frame("app-nautilus", _gnome_frame_nautilus)
+        ok, detail = driver.nautilus_dark(vm)
+        self.assertTrue(ok, detail)
+        vm = self._vm_with_frame("app-nautilus",
+                                 _gnome_frame_nautilus_light)
+        ok, detail = driver.nautilus_dark(vm)
+        self.assertFalse(ok)
+        self.assertIn("LIGHT", detail)
+        # The overview frame (the lagging shot) must not pass either.
+        vm = self._vm_with_frame("app-nautilus", _gnome_frame_overview)
+        ok, detail = driver.nautilus_dark(vm)
+        self.assertFalse(ok)
+        self.assertIn("not in frame", detail)
+
+    def test_firefox_dark_and_light(self):
+        vm = self._vm_with_frame("app-firefox",
+                                 _gnome_frame_firefox_dark)
+        ok, detail = driver.firefox_dark(vm)
+        self.assertTrue(ok, detail)
+        vm = self._vm_with_frame("app-firefox",
+                                 _gnome_frame_firefox_light)
+        ok, detail = driver.firefox_dark(vm)
+        self.assertFalse(ok)
+        self.assertIn("LIGHT", detail)
+
+    def test_arabic_glyphs_pass_tofu_and_blank_fail(self):
+        vm = self._vm_with_frame("app-kgx", _gnome_frame_kgx_arabic)
+        ok, detail = driver.arabic_renders_in_kgx(vm)
+        self.assertTrue(ok, detail)
+        vm = self._vm_with_frame("app-kgx", _gnome_frame_kgx_tofu)
+        ok, detail = driver.arabic_renders_in_kgx(vm)
+        self.assertFalse(ok, detail)
+        self.assertIn("tofu=", detail)
+        vm = self._vm_with_frame("app-kgx", _gnome_frame_kgx_blank)
+        ok, detail = driver.arabic_renders_in_kgx(vm)
+        self.assertFalse(ok, detail)
+
+    def test_launch_polls_until_window_paints(self):
+        # First poll is the lagging overview frame; the window paints
+        # on the second. The named shot must end up the window.
+        class LaggingVM(GnomeFakeVM):
+            def __init__(self):
+                super().__init__()
+                self._app_shots = 0
+
+            def shot(self, name):
+                if name == "app-nautilus":
+                    self._app_shots += 1
+                    fn = (_gnome_frame_overview if self._app_shots == 1
+                          else _gnome_frame_nautilus)
+                    self.shots.append(name)
+                    (self.out / f"{name}.ppm").write_bytes(
+                        _ppm_bytes(320, 200, fn))
+                    return {"distinct": 42, "black_pct": 12}
+                return super().shot(name)
+
+        with mock.patch.object(driver.time, "sleep", lambda _s: None):
+            vm = LaggingVM()
+            ok, detail = driver.launch_gnome_app(
+                vm, "nautilus", "nautilus", "app-nautilus",
+                display="wayland-0")
+        self.assertTrue(ok, detail)
+        self.assertEqual(vm.shots, ["before-app-nautilus",
+                                    "app-nautilus", "app-nautilus"])
+        self.assertEqual(vm.keys, ["esc"])
+
+    def test_launch_window_never_paints_fails(self):
+        class OverviewVM(GnomeFakeVM):
+            def shot(self, name):
+                if name == "app-nautilus":
+                    self.shots.append(name)
+                    (self.out / f"{name}.ppm").write_bytes(
+                        _ppm_bytes(320, 200, _gnome_frame_overview))
+                    return {"distinct": 42, "black_pct": 12}
+                return super().shot(name)
+
+        clock = SteppedClock([0, 0, 0, 0, 1000])
+        with mock.patch.object(driver.time, "sleep", lambda _s: None), \
+                mock.patch.object(driver.time, "monotonic", clock):
+            ok, detail = driver.launch_gnome_app(
+                OverviewVM(), "nautilus", "nautilus", "app-nautilus",
+                display="wayland-0")
+        self.assertFalse(ok)
+        self.assertIn("never painted", detail)
+
+    def test_lock_screen_while_locked(self):
+        with mock.patch.object(driver.time, "sleep", lambda _s: None):
+            vm = GnomeFakeVM()
+            vm.shot("before-lock")
+            ok, detail = driver.gnome_lock_screen(vm)
+        self.assertTrue(ok, detail)
+        self.assertEqual(vm.keys, ["shift"])
+        self.assertEqual(vm.shots, ["before-lock", "lock-screen"])
+
+    def test_lock_screen_unchanged_frame_fails(self):
+        # The lagging evidence: lock-screen identical to the pre-lock
+        # frame and the shell says the saver is not active.
+        class UnlockedVM(GnomeFakeVM):
+            def shot(self, name):
+                self.shots.append(name)
+                (self.out / f"{name}.ppm").write_bytes(
+                    _ppm_bytes(320, 200, _gnome_frame_settings))
+                return {"distinct": 42, "black_pct": 12}
+
+            def run(self, cmd, timeout=60):
+                if "GetActive" in cmd:
+                    self.commands.append(cmd)
+                    return 0, "b false"
+                return super().run(cmd, timeout)
+
+        clock = SteppedClock([0, 0, 1000])
+        with mock.patch.object(driver.time, "sleep", lambda _s: None), \
+                mock.patch.object(driver.time, "monotonic", clock):
+            vm = UnlockedVM()
+            vm.shot("before-lock")
+            ok, detail = driver.gnome_lock_screen(vm)
+        self.assertFalse(ok)
+        self.assertIn("never painted while locked", detail)
+
+    def test_after_unlock_requires_frame_change(self):
+        with mock.patch.object(driver.time, "sleep", lambda _s: None):
+            vm = GnomeFakeVM()
+            vm.shot("lock-screen")
+            ok, detail = driver.gnome_after_unlock(vm)
+        self.assertTrue(ok, detail)
+
+        class StillLockedVM(GnomeFakeVM):
+            def shot(self, name):
+                self.shots.append(name)
+                (self.out / f"{name}.ppm").write_bytes(
+                    _ppm_bytes(320, 200, _gnome_frame_lock))
+                return {"distinct": 42, "black_pct": 12}
+
+        clock = SteppedClock([0, 0, 1000])
+        with mock.patch.object(driver.time, "sleep", lambda _s: None), \
+                mock.patch.object(driver.time, "monotonic", clock):
+            vm = StillLockedVM()
+            vm.shot("lock-screen")
+            ok, detail = driver.gnome_after_unlock(vm)
+        self.assertFalse(ok)
+        self.assertIn("never changed", detail)
 
 
 class KdeTests(unittest.TestCase):
