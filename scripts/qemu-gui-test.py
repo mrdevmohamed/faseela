@@ -452,8 +452,12 @@ def find_primary_button(ppm_path: Path,
     for the full 120 s poll while the button sat plainly visible),
     so the button is found by its fill instead: connected
     accent/destructive pixels inside `region` whose bounding box is
-    button-sized (70-340 x 26-80 px, >=55% filled — the real button
-    measured 190x42 at (1043,223) on the evidence frame). `pick`:
+    button-sized (40-340 x 20-80 px, wider than tall, >=55% filled
+    — the detail button measured 190x42 at (1043,223) and the plan
+    dialog's confirm only 50x26 at (853,657) on GUI 49026326995;
+    the old 70px width floor excluded the dialog button, so the OCR
+    fallback clicked the verb in a plan row instead and the dialog
+    sat open for the full 900 s apply timeout). `pick`:
     largest / lowest (dialog buttons) / first (topmost). Returns
     {x, y, w, h, cx, cy} in framebuffer pixels, or None."""
     frame = _read_ppm(ppm_path)
@@ -491,7 +495,9 @@ def find_primary_button(ppm_path: Path,
                     hits.discard(nb)
                     stack.append(nb)
         bw, bh = max_x - min_x + 1, max_y - min_y + 1
-        if 70 <= bw <= 340 and 26 <= bh <= 80 \
+        # Wider-than-tall keeps square letter tiles / icon blobs
+        # out while admitting small dialog confirms (50x26).
+        if 40 <= bw <= 340 and 20 <= bh <= 80 and bw >= 1.4 * bh \
                 and area >= 0.55 * bw * bh:
             blobs.append({"x": min_x, "y": min_y, "w": bw, "h": bh,
                           "cx": (min_x + max_x) // 2,
@@ -544,6 +550,14 @@ def click_primary(vm: VM, verb: str, timeout: int, label: str,
             return False, f"store error dialog (ocr: {seen!r})"
         word = find_word(words, verb, region=region,
                          pick="lowest" if pick == "lowest" else "first")
+        if word is not None and pick == "lowest" \
+                and word["y"] < region[1] + 2 * (region[3]
+                                                 - region[1]) // 3:
+            # Dialog confirm buttons sit at the dialog bottom; the
+            # same verb higher up is plan-row text (GUI 49026326995:
+            # OCR clicked "Install" in the make plan row at y=285
+            # and the real confirm at y=669 never got pressed).
+            word = None
         if word is not None:
             cx = word["x"] + word["w"] // 2
             cy = word["y"] + word["h"] // 2
@@ -3606,6 +3620,8 @@ def _store_apply(vm: VM, verb: str, label: str, verify,
         return False, f"plan dialog: {detail}"
     auth_detail = "no polkit dialog seen (cached auth?)"
     auth_clicked = False
+    enter_sent = 0
+    plan_dialog_since = None
     progress_shot = False
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -3615,20 +3631,58 @@ def _store_apply(vm: VM, verb: str, label: str, verify,
             return True, f"{auth_detail}; {vdetail}"
         vm.shot(f"store-e2e-{label}-wait")
         words = ocr_words(vm, f"store-e2e-{label}-wait")
-        if find_word(words, "Authenticate") is not None:
+        # GNOME's polkit dialog: title "Authentication Required",
+        # buttons Cancel/Authenticate. Detect on either word — the
+        # button label alone OCRs unreliably (white on accent).
+        polkit_up = find_word(words, "Authenticate") is not None \
+            or find_word(words, "Authentication") is not None
+        if polkit_up:
+            plan_dialog_since = None
             vm.shot(f"store-e2e-{label}-auth")
             if not auth_clicked:
                 ok, d = click_text(vm, ["Authenticate"], 30,
                                    f"{label}-auth-click")
+                if not ok:
+                    blob = find_primary_button(
+                        vm.out / f"store-e2e-{label}-auth.ppm",
+                        (320, 120, 960, 700), pick="lowest")
+                    if blob is not None:
+                        vm.mouse_click(blob["cx"], blob["cy"])
+                        time.sleep(3)
+                        vm.shot(f"store-e2e-{label}-auth-after")
+                        ok = True
+                        d = (f"clicked Authenticate button (colour "
+                             f"blob {blob['w']}x{blob['h']} at "
+                             f"({blob['cx']},{blob['cy']}))")
                 auth_detail = f"polkit dialog: {d}"
                 auth_clicked = ok
-            else:
+            elif enter_sent < 3:
                 # Dialog still up after Authenticate: a password is
-                # being demanded. Press Enter once (empty password
-                # is the live user's real credential) and record it.
+                # being demanded. Press Enter (empty password is
+                # the live user's real credential), capped so a
+                # rejecting dialog fails instead of looping.
                 vm.sendkey("ret", 500)
+                enter_sent += 1
                 auth_detail += "; dialog persisted, sent Enter"
                 time.sleep(10)
+            else:
+                return False, (f"{auth_detail}; polkit dialog "
+                               f"persisted after Authenticate + "
+                               f"{enter_sent} Enter presses (see "
+                               f"store-e2e-{label}-wait.png)")
+        elif find_word(words, "Cancel") is not None \
+                and not auth_clicked:
+            # Plan dialog still open (Cancel without Authenticate):
+            # the confirm click missed. Fail in ~2 min with the
+            # frame instead of burning the full apply timeout
+            # (GUI 49026326995 sat 900 s on an unclicked confirm).
+            if plan_dialog_since is None:
+                plan_dialog_since = time.monotonic()
+            elif time.monotonic() - plan_dialog_since > 120:
+                return False, (f"{auth_detail}; plan dialog still "
+                               f"open 120s after confirm click — "
+                               f"confirm missed (see "
+                               f"store-e2e-{label}-wait.png)")
         elif find_word(words, "wrong") is not None:
             return False, (f"{auth_detail}; polkit rejected the "
                            f"empty-password auth (see "
@@ -3640,6 +3694,9 @@ def _store_apply(vm: VM, verb: str, label: str, verify,
         elif not progress_shot and find_word(words, "Working") is not None:
             vm.shot(f"store-e2e-{label}-progress")
             progress_shot = True
+            plan_dialog_since = None
+        elif find_word(words, "Cancel") is None:
+            plan_dialog_since = None
         time.sleep(12)
     done, vdetail = verify()
     return done, f"{auth_detail}; timed out after {timeout}s; {vdetail}"
