@@ -2634,22 +2634,21 @@ def launch_gnome_app(vm: VM, cmd: str, proc: str, label: str,
     wallpaper (an overview thumbnail has grey corners). Firefox is
     maximised, so its caller waives the corner rule.
 
-    Round 2 (run 48903731871, 18/23): nautilus and Settings stayed
-    alive for the full 300 s with the frame byte-unchanged (bare
-    desktop / maximised Firefox), while KGX and Firefox launched the
-    same bare-binary way painted. The serial console is not a user
-    launch: it carries no xdg-activation token and none of the
-    session identity vars (XDG_CURRENT_DESKTOP & friends), so a
-    DBusActivatable GtkApplication can start without ever presenting
-    a window on the current workspace. Callers therefore launch
-    nautilus/Settings the way a user does — `gio launch <desktop
-    file>`, which goes through GDesktopAppInfo activation — this
-    helper adds the missing session identity to the launch env, and
-    if the window still has not painted after a grace period it
-    re-activates once via `reactivate_cmd` (the equivalent of
-    clicking the dash icon again). The pass criteria are unchanged:
-    a window that never paints still fails, now with the app log
-    and process state in the detail."""
+    Round 3 diagnosis (runs 48910424878, 48918055216, local TCG
+    reproduction): dbus-daemon-activated --gapplication-service
+    apps (nautilus, Settings, Disks, System Monitor) never present
+    a window when launched with `gio launch` from the serial
+    console — the service starts, then exits on GApplication
+    inactivity — while directly-exec'd apps (kgx, firefox,
+    calculator) and the systemd-activated gnome-software paint.
+    The serial console has no xdg-activation token, unlike a dock
+    click. Callers therefore exec those apps bare; this helper
+    adds the session identity vars (XDG_CURRENT_DESKTOP & friends,
+    whose absence killed round-1 Settings) to the launch env, and
+    re-activates once via `reactivate_cmd` after a grace period.
+    The pass criteria are unchanged: a window that never paints
+    still fails, now with process-exit detection and journal
+    evidence in the detail."""
     vm.sendkey("esc", 500)
     time.sleep(5)
     before = f"before-{label}"
@@ -2679,6 +2678,30 @@ def launch_gnome_app(vm: VM, cmd: str, proc: str, label: str,
                 px, w, h, _GNOME_INTERIOR_BOX)[1]
             corner = _gnome_corner_lapis(px, w, h)
         overview = _gnome_overview_active(vm)
+        # Round 3 (run 48910424878): nautilus and Settings both
+        # STARTED, then exited long before the 300 s poll ended
+        # (final ps showed only the header), yet the detail claimed
+        # "alive but window never painted" and the whole timeout
+        # burned. Poll process existence too: an exited app fails
+        # promptly, with its journal lines attached, and is never
+        # reported as alive.
+        _rc, alive_out = vm.run(
+            f"pgrep -x {proc} >/dev/null && echo yes || echo no",
+            timeout=60)
+        if "yes" not in alive_out:
+            _rc, diag = vm.run(
+                f"tail -n 15 /tmp/{label}.log 2>/dev/null; "
+                f"journalctl -b --no-pager -o cat _COMM={proc} "
+                "2>/dev/null | tail -n 15",
+                timeout=60)
+            diag = " | ".join(ln.strip() for ln in diag.splitlines()
+                               if ln.strip())[:600]
+            return False, (f"{proc} exited before its window painted "
+                           f"(region changed {fraction:.1%}, "
+                           f"interior lapis {interior_lapis:.0%}, "
+                           f"corner lapis {corner:.0%}, "
+                           f"overview={overview}; see shot {label})"
+                           + (f" [{diag}]" if diag else ""))
         corners_ok = corner >= 0.25 if require_wallpaper_corners else True
         if (fraction >= 0.02 and interior_lapis < 0.50 and corners_ok
                 and overview is not True):
@@ -2707,10 +2730,12 @@ def launch_gnome_app(vm: VM, cmd: str, proc: str, label: str,
             time.sleep(10)
     _rc, diag = vm.run(
         f"tail -n 15 /tmp/{label}.log 2>/dev/null; "
-        f"ps -o pid,etimes,stat,comm -C {proc} 2>/dev/null",
+        f"ps -o pid,etimes,stat,comm -C {proc} 2>/dev/null; "
+        f"journalctl -b --no-pager -o cat _COMM={proc} "
+        "2>/dev/null | tail -n 15",
         timeout=60)
     diag = " | ".join(ln.strip() for ln in diag.splitlines()
-                       if ln.strip())[:400]
+                       if ln.strip())[:600]
     return False, (f"{proc} alive but window never painted within "
                    f"{paint_timeout}s (region changed {fraction:.1%}, "
                    f"interior lapis {interior_lapis:.0%}, "
@@ -2885,9 +2910,13 @@ def gnome_set_live_password(vm: VM) -> tuple[bool, str]:
     PAM unlock path the driver sets a throwaway password first —
     /etc/pam.d/passwd carries nullok on both auth and password
     (shadow recipe), so the empty current password is accepted —
-    then polls AccountsService until PasswordMode leaves NONE
+    then polls AccountsService until PasswordMode is REGULAR
     (accounts-daemon must notice the shadow change before the
-    shell will lock)."""
+    shell will lock). The enum is REGULAR=0, SET_AT_LOGIN=1,
+    NONE=2 (accountsservice UserPasswordMode) — round 2 read it
+    backwards, treated NONE (2) as success, and the typed
+    "unlock" password landed in Calculator because the shield
+    had never locked (run 48910424878)."""
     vm.run(f"printf '\\n%s\\n%s\\n' '{_GNOME_LOCK_PASSWORD}' "
            f"'{_GNOME_LOCK_PASSWORD}' | passwd 2>&1 | tail -n 2",
            timeout=60)
@@ -2902,12 +2931,14 @@ def gnome_set_live_password(vm: VM) -> tuple[bool, str]:
         parts = out.split()
         if len(parts) >= 2 and parts[0] == "i":
             mode = parts[1]
-            if mode != "0":
-                return True, f"live password set (PasswordMode={mode})"
+            if mode == "0":
+                return True, (f"live password set "
+                              f"(PasswordMode={mode}/REGULAR)")
         time.sleep(5)
     return False, (f"live password not registered "
-                   f"(PasswordMode={mode}, want != 0/NONE); "
-                   "gnome-shell will not lock a passwordless user")
+                   f"(PasswordMode={mode}, want 0/REGULAR; "
+                   "2 is NONE); gnome-shell will not lock a "
+                   "passwordless user")
 
 
 def gnome_lock_screen(vm: VM, before: str = "before-lock",
@@ -2925,6 +2956,7 @@ def gnome_lock_screen(vm: VM, before: str = "before-lock",
     fraction = 0.0
     active: bool | None = None
     stats: dict = {}
+    curtain_lifted = False
     while time.monotonic() < deadline:
         vm.sendkey("shift", 500)
         time.sleep(2)
@@ -2933,7 +2965,18 @@ def gnome_lock_screen(vm: VM, before: str = "before-lock",
         fraction, _d = ppm_region_changed(
             vm.out / f"{before}.ppm", vm.out / "lock-screen.ppm",
             (0.0, 0.0, 1.0, 1.0), threshold=15)
-        if (active is not False and fraction >= 0.05
+        # A real lock reports GetActive true; the round-3 frame was
+        # 99.9% black with active=False (unlocked shield curtain)
+        # and must not pass. If the shield is active but the frame
+        # is still the black curtain, Return lifts it to the
+        # password prompt while staying locked — capture that.
+        if (active is True and not curtain_lifted
+                and (stats.get("black_pct") or 0) > 90):
+            curtain_lifted = True
+            vm.sendkey("ret", 800)
+            time.sleep(5)
+            continue
+        if (active is True and fraction >= 0.05
                 and is_painted(stats)):
             return True, (f"lock shield painted while locked "
                           f"(screensaver active={active}, "
@@ -3032,13 +3075,24 @@ def test_gnome(vm: VM) -> None:
     # terminal (survey: Wave 2 apps). Each launch polls for the
     # window to paint (launch_gnome_app) — the process alone and an
     # immediate shot are the lagging evidence the earlier runs had.
-    # nautilus/Settings launch through their desktop files (gio
-    # launch = GDesktopAppInfo activation, the user path): launched
-    # as bare binaries from the serial console they stayed alive
-    # 300 s without ever painting (run 48903731871), while KGX and
-    # Firefox painted the same way.
-    nautilus_cmd = ("gio launch "
-                    "/usr/share/applications/org.gnome.Nautilus.desktop")
+    # Launch method matters, proven by the paint pattern across
+    # runs 48910424878 + 48918055216: apps exec'd directly paint
+    # (kgx, firefox, calculator — no DBusActivatable), and
+    # gnome-software paints (DBusActivatable but systemd-activated,
+    # Type=dbus user service). The dbus-daemon-activated
+    # --gapplication-service apps never paint from `gio launch` on
+    # the serial console (nautilus, Settings, Disks, System
+    # Monitor): the service starts, no window presents, and the
+    # process exits on GApplication inactivity. The serial console
+    # carries no xdg-activation token, unlike a real dock click
+    # (gnome-shell supplies one in platform-data), so gio launch
+    # from here is NOT the user path. Bare exec with the session
+    # identity vars (launch_gnome_app adds them; round 1 lacked
+    # XDG_CURRENT_DESKTOP, which Settings requires) paints —
+    # proven live for Settings on this ISO. Nautilus additionally
+    # aborted on the missing localsearch schema (faseela-repo
+    # PR #401); that was a distro bug, this launch path is not.
+    nautilus_cmd = "nautilus --new-window"
     ok, d = launch_gnome_app(vm, nautilus_cmd, "nautilus",
                              "app-nautilus", display=display,
                              reactivate_cmd=nautilus_cmd)
@@ -3089,8 +3143,7 @@ def test_gnome(vm: VM) -> None:
     # launch as nautilus) could not paint into the frame either way.
     vm.run("pkill -x firefox-bin; sleep 3; echo firefox-closed",
            timeout=60)
-    settings_cmd = ("gio launch "
-                    "/usr/share/applications/org.gnome.Settings.desktop")
+    settings_cmd = "gnome-control-center"
     ok, d = launch_gnome_app(vm, settings_cmd,
                              "gnome-control-c", "app-settings",
                              display=display,
@@ -3105,16 +3158,24 @@ def test_gnome(vm: VM) -> None:
     # gnome-calculato, gnome-system-monitor (20) as
     # gnome-system-mo. Desktop ids verified against the recipes'
     # install guards in faseela-repo.
-    for check_name, desktop_id, proc, label in (
-            ("calculator opens", "org.gnome.Calculator.desktop",
+    # Calculator (no DBusActivatable) and Software (systemd
+    # Type=dbus service) paint via gio launch; Disks and System
+    # Monitor are dbus-daemon --gapplication-service apps and
+    # never paint that way from the serial console (see the
+    # nautilus comment above), so they exec bare like Settings.
+    for check_name, cmd, proc, label in (
+            ("calculator opens",
+             "gio launch /usr/share/applications/"
+             "org.gnome.Calculator.desktop",
              "gnome-calculato", "app-calculator"),
-            ("disks opens", "org.gnome.DiskUtility.desktop",
+            ("disks opens", "gnome-disks",
              "gnome-disks", "app-disks"),
-            ("system monitor opens", "org.gnome.SystemMonitor.desktop",
+            ("system monitor opens", "gnome-system-monitor",
              "gnome-system-mo", "app-system-monitor"),
-            ("software opens", "org.gnome.Software.desktop",
+            ("software opens",
+             "gio launch /usr/share/applications/"
+             "org.gnome.Software.desktop",
              "gnome-software", "app-software")):
-        cmd = f"gio launch /usr/share/applications/{desktop_id}"
         ok, d = launch_gnome_app(vm, cmd, proc, label,
                                  display=display,
                                  reactivate_cmd=cmd)
@@ -3163,6 +3224,16 @@ def test_gnome(vm: VM) -> None:
     ok, d = gnome_lock_screen(vm)
     vm.check("lock screen paints", ok,
              d if pw_ok else f"{pw_detail}; {d}")
+    if not ok:
+        # Never type the password into an unlocked desktop: round 3
+        # typed it into Calculator and the frame change then
+        # false-passed the unlock check. Fail honestly instead.
+        vm.check("lock screen unlocks with password", False,
+                 "lock never engaged; password not typed "
+                 f"({pw_detail}; {d})")
+        test_gnome_extras(vm)
+        _set_gnome_idle_delay(vm, 300)
+        return
     vm.sendkey("ret", 800)
     time.sleep(10)
     vm.type_text(_GNOME_LOCK_PASSWORD)
