@@ -3885,7 +3885,9 @@ class CinnamonPolkitTests(unittest.TestCase):
         self.assertIn("pkexec rc=0", detail)
         self.assertIn("cinnamon-polkit-dialog", vm.shots)
         self.assertTrue(vm.restored)
-        self.assertTrue(any("rules.d" in c for c in vm.commands))
+        # Override lives in /etc (evaluated before /usr/share).
+        self.assertTrue(any("/etc/polkit-1/rules.d/00-" in c
+                            for c in vm.commands))
 
     def test_missing_shell_fails_without_launching_pkexec(self):
         vm = CinnamonPolkitFakeVM(shell=False)

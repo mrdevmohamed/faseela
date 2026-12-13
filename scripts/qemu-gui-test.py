@@ -2708,7 +2708,7 @@ def test_x11(vm: VM, flavor: str) -> None:
         test_mate_extras(vm)
 
 
-_CINNAMON_POLKIT_RULE = "/usr/share/polkit-1/rules.d/00-faseela-gui-test.rules"
+_CINNAMON_POLKIT_RULE = "/etc/polkit-1/rules.d/00-faseela-gui-test.rules"
 
 
 def cinnamon_polkit_check(vm: VM) -> tuple[bool, str]:
@@ -2737,8 +2737,13 @@ def cinnamon_polkit_check(vm: VM) -> tuple[bool, str]:
     As on Sway (run 49053333828) the shipped live session grants
     pkexec silently with no dialog, so a temporary rules.d
     override forces AUTH_ADMIN for org.freedesktop.policykit.exec
-    (00- sorts first, first non-null result wins; removed in
-    `finally`). Unlike Sway no throwaway password is set: the
+    (removed in `finally`). The override must live in
+    /etc/polkit-1/rules.d: polkitd evaluates /etc rules before
+    /usr/share ones regardless of filename, and run 49075037570
+    proved a /usr/share 00- override still lost to a shipped
+    /etc rule (pkexec rc=0, no dialog; /etc/polkit-1/rules.d is
+    unreadable unprivileged, so diagnostics go through doas).
+    Unlike Sway no throwaway password is set: the
     empty password IS the credential under test. A pkexec that
     exits with no dialog ever seen fails — the dialog painting
     and accepting the empty submission is the proof."""
@@ -2750,14 +2755,19 @@ def cinnamon_polkit_check(vm: VM) -> tuple[bool, str]:
         return False, ("cinnamon shell (the session polkit agent) "
                        "not running in the live session")
     # Evidence: who the subject is and every rule polkitd loaded.
-    vm.run("id; ls -la /etc/polkit-1/rules.d "
+    # /etc/polkit-1/rules.d is 0750 root:polkitd — read via doas
+    # or the shipped granting rule stays invisible (49075037570).
+    vm.run("id; timeout 20 doas ls -la /etc/polkit-1/rules.d "
            "/usr/share/polkit-1/rules.d 2>&1; "
-           "grep -R . /etc/polkit-1/rules.d "
+           "timeout 20 doas grep -R . /etc/polkit-1/rules.d "
            "/usr/share/polkit-1/rules.d 2>/dev/null; echo rules-end",
            timeout=60)
     try:
-        # Temporary AUTH_ADMIN override (see docstring).
+        # Temporary AUTH_ADMIN override (see docstring). /etc
+        # rules evaluate before /usr/share ones, and 00- sorts
+        # first within /etc.
         vm.run(
+            "timeout 20 doas mkdir -p /etc/polkit-1/rules.d; "
             "printf '%s\\n' "
             "'polkit.addRule(function(action, subject) {' "
             "'  if (action.id == "
@@ -2777,6 +2787,11 @@ def cinnamon_polkit_check(vm: VM) -> tuple[bool, str]:
                            "rule override; shipped rules grant "
                            "the live user without a dialog")
         time.sleep(3)  # polkitd rules.d reload (inotify)
+        # Evidence the override took: pkcheck without user
+        # interaction must now refuse (AUTH_ADMIN), not grant.
+        vm.run("pkcheck --action-id org.freedesktop.policykit.exec "
+               "--process $$ 2>&1; echo pkcheck-rc=$?",
+               timeout=30)
         # Runner script the shell spawns in-session; pkexec stderr
         # kept for diagnosis (e.g. no agent found).
         vm.run(
