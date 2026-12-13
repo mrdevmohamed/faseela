@@ -19,8 +19,8 @@ artifacts.
 Environment:
     QEMU_ACCEL   auto|kvm|tcg (default auto — KVM when /dev/kvm is
                  usable, else TCG; same rule as scripts/qemu-boot-test.sh)
-    QEMU_MEM     guest RAM in MiB (default 2048; floored at 1280 by
-                 _guest_mem — see below)
+    QEMU_MEM     guest RAM in MiB (default 2048, 4096 for
+                 iso-gnome; floored by _guest_mem — see below)
     QEMU_CPUS    guest vCPUs (default 2)
     GUI_RUN_ID   CI run id of the ISO build, recorded in the verdict
                  (default: $GITHUB_RUN_ID or "local")
@@ -88,15 +88,28 @@ GLOBAL_DEADLINE = 11_500  # ~3h10m; the workflow job timeout is 240 min
 # manual/local run that passes a smaller QEMU_MEM.
 MIN_GUEST_MEM_MIB = 1280
 
+# iso-gnome floor. The live overlay's upper layer is a tmpfs
+# (bootstrap/initramfs.sh mounts it with no size=, so the kernel
+# default caps it at half of RAM) and the store E2E installs a
+# real Flathub app + its GNOME runtime into that overlay. At the
+# old 2048 MiB the overlay held 1024 MiB, ~525 MiB was free when
+# the Flathub install started, flatpak refused the runtime delta
+# for lack of space, and the tmpfs pressure OOM-killed session
+# processes until even `flatpak list` timed out (GUI
+# 49114898646). 4096 MiB doubles the overlay to 2048 MiB and
+# leaves RAM headroom for the session beside it.
+GNOME_GUEST_MEM_MIB = 4096
 
-def _guest_mem() -> int:
-    """Guest RAM from QEMU_MEM, floored at MIN_GUEST_MEM_MIB."""
-    mem = int(os.environ.get("QEMU_MEM", "2048"))
-    if mem < MIN_GUEST_MEM_MIB:
-        log(f"QEMU_MEM={mem} MiB is below the {MIN_GUEST_MEM_MIB} MiB "
-            f"floor (Firefox thrashes on squashfs below it); "
-            f"using {MIN_GUEST_MEM_MIB} MiB")
-        return MIN_GUEST_MEM_MIB
+
+def _guest_mem(flavor: str | None = None) -> int:
+    """Guest RAM from QEMU_MEM, floored per flavor (see above)."""
+    floor = (GNOME_GUEST_MEM_MIB if flavor == "iso-gnome"
+             else MIN_GUEST_MEM_MIB)
+    mem = int(os.environ.get("QEMU_MEM", str(max(2048, floor))))
+    if mem < floor:
+        log(f"QEMU_MEM={mem} MiB is below the {floor} MiB floor "
+            f"for {flavor or 'this flavor'}; using {floor} MiB")
+        return floor
     return mem
 
 ANSI_RE = re.compile(
@@ -4095,9 +4108,22 @@ def _store_search(vm: VM, term: str, label: str) -> tuple[bool, str]:
 # No network / no catalog is an honest failure, never a skip: the
 # GNOME flavor boots with a user-mode NIC precisely so this path is
 # exercised. Screenshots are store-flathub-*.png.
-FLATHUB_E2E_APP_ID = "org.gnome.Calculator"
-FLATHUB_E2E_APP_NAME = "Calculator"
-FLATHUB_E2E_SEARCH = "Calculator"
+#
+# The app is Amberol, not GNOME Calculator: searching "Calculator"
+# returns a dozen calculators and clicking the first OCR match
+# opened Uno Calculator (uno.platform.uno-calculator), whose
+# org.freedesktop.Sdk runtime delta alone needed 894.2 MB —
+# GUI 49114898646 failed on disk space in the RAM-backed live
+# overlay and OOM-killed the session. "Amberol" is a distinctive
+# name (its card is the only one carrying the word) and the app
+# itself is a few MB on the GNOME Platform runtime; the detail
+# check below additionally OCR-verifies the Application ID
+# before anything is installed, so a wrong card can never be
+# installed silently. Guest RAM for iso-gnome is floored at
+# GNOME_GUEST_MEM_MIB so the overlay can hold the runtime.
+FLATHUB_E2E_APP_ID = "io.bassi.Amberol"
+FLATHUB_E2E_APP_NAME = "Amberol"
+FLATHUB_E2E_SEARCH = "Amberol"
 
 
 def _flatpak_installed(vm: VM, app_id: str) -> tuple[bool | None, str]:
@@ -4105,11 +4131,17 @@ def _flatpak_installed(vm: VM, app_id: str) -> tuple[bool | None, str]:
 
     The state oracle for the Flathub flow, mirroring _nawa_installed:
     a screenshot of a toast never proves an install. None means the
-    probe itself failed (no flatpak binary, list errored)."""
-    rc, out = vm.run(
-        "flatpak list --app --columns=application 2>&1; "
-        "echo FLATPAK_RC=$?",
-        timeout=120)
+    probe itself failed (no flatpak binary, list errored, or the
+    serial command timed out — a timeout must fail the check
+    honestly, not escape as a harness infra error that masks the
+    remaining checks, as it did on GUI 49114898646)."""
+    try:
+        rc, out = vm.run(
+            "flatpak list --app --columns=application 2>&1; "
+            "echo FLATPAK_RC=$?",
+            timeout=120)
+    except GuiTestError as e:
+        return None, f"flatpak list probe failed: {e}"
     m = re.search(r"FLATPAK_RC=(\d+)", out)
     if not m or m.group(1) != "0":
         return None, f"flatpak list failed: {out.strip()[:200]!r}"
@@ -4235,9 +4267,28 @@ def _store_flathub_checks(vm: VM, record) -> None:
             region=(140, 100, 1280, 800), prefix="store-flathub")
         seen = " ".join(w["text"] for w in words)
         ok = word is not None and "Couldn't" not in seen
-        d = (f"detail page for {FLATHUB_E2E_APP_ID} paints"
-             if ok else
-             f"detail page never painted (ocr: {seen[:200]!r})")
+        if ok:
+            # The detail page must be the intended app, verified
+            # by its Application ID, before Install is clicked:
+            # GUI 49114898646 opened Uno Calculator while the
+            # check claimed org.gnome.Calculator. Poll briefly —
+            # the ID paints with the rest of the page, but OCR of
+            # one frame can drop it.
+            for _ in range(12):
+                if FLATHUB_E2E_APP_ID in seen:
+                    break
+                time.sleep(10)
+                vm.shot("store-flathub-detail")
+                words = ocr_words(vm, "store-flathub-detail")
+                seen = " ".join(w["text"] for w in words)
+            ok = FLATHUB_E2E_APP_ID in seen
+            d = (f"detail page for {FLATHUB_E2E_APP_ID} paints "
+                 f"(Application ID OCR-verified)"
+                 if ok else
+                 f"detail page opened the wrong app (want "
+                 f"{FLATHUB_E2E_APP_ID}, ocr: {seen[:200]!r})")
+        else:
+            d = f"detail page never painted (ocr: {seen[:200]!r})"
     if not rec("store flathub detail opens", ok, d):
         fail_rest("Flathub detail failed; dependent Flathub "
                   "checks not run")
@@ -5662,7 +5713,7 @@ def main() -> int:
     log(f"flavor {flavor}, ISO {args.iso.name}, sha256 {sha256[:16]}…")
 
     accel = os.environ.get("QEMU_ACCEL", "auto")
-    mem = _guest_mem()
+    mem = _guest_mem(flavor)
     cpus = int(os.environ.get("QEMU_CPUS", "2"))
     run_id = os.environ.get("GUI_RUN_ID")
     run_id = run_id or os.environ.get("GITHUB_RUN_ID", "local")
