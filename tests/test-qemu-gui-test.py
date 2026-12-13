@@ -1611,6 +1611,10 @@ class FaseelaStoreCheckTests(unittest.TestCase):
         # Sway also proves its polkit agent authenticates.
         self.assertIn('"sway polkit agent authenticates"',
                       inspect.getsource(driver.test_sway))
+        # Cinnamon proves its shell agent accepts an empty password.
+        self.assertIn('"cinnamon polkit agent authenticates '
+                      '(empty password)"',
+                      inspect.getsource(driver.test_cinnamon_extras))
 
 
 class KdeTests(unittest.TestCase):
@@ -3693,13 +3697,15 @@ class SwayPolkitFakeVM(FakeVM):
             return 0, "sway-polkit-restored"
         if "pw-set" in cmd and "grep -q" in cmd:
             return 0, "pw-set" if self.pw_set else "pw-missing"
+        if "pw-set" in cmd:
+            return 0, "pw-set"
         if "rule-set" in cmd and "test -s" in cmd:
             return 0, "rule-set" if self.rule_set else "rule-missing"
         if "swaymsg exec" in cmd and "pkexec" in cmd:
             self.launched = True
             return 0, ""
         if "cat /tmp/sway-polkit-rc" in cmd:
-            if self.clicks and self.rc_after_click is not None:
+            if self.typed and self.rc_after_click is not None:
                 return 0, self.rc_after_click
             if self.rc_before_dialog is not None:
                 return 0, self.rc_before_dialog
@@ -3804,6 +3810,195 @@ class SwayPolkitTests(unittest.TestCase):
         self.assertEqual(driver.sway_wayland_display(vm), "wayland-1")
         vm = FakeVM(run_script=[""])
         self.assertEqual(driver.sway_wayland_display(vm), "")
+
+
+class CinnamonPolkitFakeVM(FakeVM):
+    """Answers cinnamon_polkit_check probes by command content:
+    shell presence, AUTH_ADMIN-override setup, the in-session
+    Eval pkexec launch, and the rc marker (which only appears
+    after the Authenticate click, unless scripted to appear
+    early / never)."""
+
+    def __init__(self, shell=True, rc_after_click="0",
+                 rc_before_dialog=None, rule_set=True,
+                 launch_ok=True):
+        super().__init__()
+        self.shell = shell
+        self.rc_after_click = rc_after_click
+        self.rc_before_dialog = rc_before_dialog
+        self.rule_set = rule_set
+        self.launch_ok = launch_ok
+        self.launched = False
+        self.restored = False
+
+    def run(self, cmd, timeout=60):
+        self.commands.append(cmd)
+        if "pgrep -x cinnamon" in cmd:
+            return 0, "shell-yes" if self.shell else "shell-no"
+        if "cinnamon-polkit-restored" in cmd:
+            self.restored = True
+            return 0, "cinnamon-polkit-restored"
+        if "pw-set" in cmd:
+            return 0, "pw-set"
+        if "rule-set" in cmd and "test -s" in cmd:
+            return 0, "rule-set" if self.rule_set else "rule-missing"
+        if "org.Cinnamon.Eval" in cmd:
+            self.launched = True
+            return 0, "(true, '1234')" if self.launch_ok \
+                else "(false, 'error')"
+        if "cat /tmp/cinnamon-polkit-rc" in cmd:
+            if self.typed and self.rc_after_click is not None:
+                return 0, self.rc_after_click
+            if self.rc_before_dialog is not None:
+                return 0, self.rc_before_dialog
+            return 0, ""
+        return 0, ""
+
+
+class CinnamonPolkitTests(unittest.TestCase):
+    """cinnamon_polkit_check: shell agent alive + AUTH_ADMIN
+    override set up (the shipped live session grants pkexec
+    silently) + dialog paints + Authenticate clicked with the
+    entry EMPTY (the regression: upstream disabled the button
+    and dropped empty responses) + pkexec rc verified from its
+    marker + override removed. OCR/sleeps stubbed like
+    SwayPolkitTests."""
+
+    AUTH_WORD = [{"text": "Authenticate", "x": 700, "y": 420,
+                  "w": 110, "h": 20, "conf": 90.0}]
+
+    # GUI 49079901379 verbatim OCR of the painted dialog frame:
+    # title + body read fine, but neither the white-on-blue
+    # "Authenticate" label nor the "Password" placeholder ever
+    # OCR'd, so word-only detection polled the full 180 s and
+    # reported "never painted" over a plainly painted dialog.
+    DIALOG_OCR_49079901379 = [
+        {"text": t, "x": 500 + 40 * i, "y": 260, "w": 38,
+         "h": 16, "conf": 80.0}
+        for i, t in enumerate(
+            "Authentication Required Authentication is needed "
+            "to run /usr/bin/true' as the super user".split())]
+    # Blue Authenticate button measured on that run's frame.
+    AUTH_BLOB = {"x": 646, "y": 521, "w": 150, "h": 41,
+                 "cx": 720, "cy": 541, "area": 5639}
+
+    def _run_check(self, vm, words, blob=None):
+        clock = itertools.count(0, 100)
+        with mock.patch.object(driver, "ocr_words",
+                               return_value=words), \
+                mock.patch.object(driver, "find_primary_button",
+                                  return_value=blob), \
+                mock.patch.object(driver.time, "sleep",
+                                  lambda s: None), \
+                mock.patch.object(driver.time, "monotonic",
+                                  lambda: next(clock)):
+            return driver.cinnamon_polkit_check(vm)
+
+    def test_authenticates_with_empty_password(self):
+        vm = CinnamonPolkitFakeVM()
+        ok, detail = self._run_check(vm, self.AUTH_WORD)
+        self.assertTrue(ok, detail)
+        self.assertTrue(vm.launched)
+        # Empty submitted first (rejected, dialog stayed), then
+        # the throwaway password typed and authenticated.
+        self.assertEqual(len(vm.typed), 1)
+        self.assertEqual(vm.clicks, [(755, 430), (755, 430)])
+        self.assertIn("empty submission", detail)
+        self.assertIn("pkexec rc=0", detail)
+        self.assertIn("cinnamon-polkit-dialog", vm.shots)
+        self.assertTrue(vm.restored)
+        # Override lives in /etc (evaluated before /usr/share).
+        self.assertTrue(any("/etc/polkit-1/rules.d/00-" in c
+                            for c in vm.commands))
+
+    def test_missing_shell_fails_without_launching_pkexec(self):
+        vm = CinnamonPolkitFakeVM(shell=False)
+        ok, detail = self._run_check(vm, self.AUTH_WORD)
+        self.assertFalse(ok)
+        self.assertFalse(vm.launched)
+        self.assertIn("not running", detail)
+
+    def test_rule_setup_failure_fails_without_launch(self):
+        vm = CinnamonPolkitFakeVM(rule_set=False)
+        ok, detail = self._run_check(vm, self.AUTH_WORD)
+        self.assertFalse(ok)
+        self.assertFalse(vm.launched)
+        self.assertIn("AUTH_ADMIN", detail)
+        self.assertTrue(vm.restored)
+
+    def test_launch_failure_fails(self):
+        vm = CinnamonPolkitFakeVM(launch_ok=False)
+        ok, detail = self._run_check(vm, self.AUTH_WORD)
+        self.assertFalse(ok)
+        self.assertIn("could not launch pkexec", detail)
+        self.assertTrue(vm.restored)
+
+    def test_dialog_never_paints_fails(self):
+        vm = CinnamonPolkitFakeVM(rc_after_click=None)
+        ok, detail = self._run_check(vm, [])
+        self.assertFalse(ok)
+        self.assertIn("never painted", detail)
+        self.assertEqual(vm.clicks, [])
+        self.assertTrue(vm.restored)
+
+    def test_pkexec_without_dialog_is_not_a_pass(self):
+        # Silent grant even with the override: pkexec exits
+        # before any dialog — not a pass (and override removed).
+        vm = CinnamonPolkitFakeVM(rc_before_dialog="0")
+        ok, detail = self._run_check(vm, [])
+        self.assertFalse(ok)
+        self.assertIn("no authentication dialog", detail)
+        self.assertTrue(vm.restored)
+
+    def test_rejected_empty_password_fails(self):
+        vm = CinnamonPolkitFakeVM(rc_after_click="126")
+        ok, detail = self._run_check(vm, self.AUTH_WORD)
+        self.assertFalse(ok)
+        self.assertIn("pkexec rc=126", detail)
+
+    def test_dialog_detected_by_markers_and_blue_button(self):
+        # 49079901379 regression: no Authenticate/Password OCR
+        # words at all — markers + blue blob must find the
+        # dialog, click Authenticate empty, focus the entry by
+        # geometry, type, and authenticate.
+        vm = CinnamonPolkitFakeVM()
+        ok, detail = self._run_check(
+            vm, self.DIALOG_OCR_49079901379, blob=self.AUTH_BLOB)
+        self.assertTrue(ok, detail)
+        self.assertEqual(vm.clicks,
+                         [(720, 541), (640, 471), (720, 541)])
+        self.assertEqual(len(vm.typed), 1)
+        self.assertIn("pkexec rc=0", detail)
+        self.assertTrue(vm.restored)
+
+    def test_truncated_title_marker_still_detects(self):
+        words = [{"text": t, "x": 500, "y": 260, "w": 90,
+                  "h": 16, "conf": 70.0}
+                 for t in ("Authentication", "Requir")]
+        vm = CinnamonPolkitFakeVM()
+        ok, detail = self._run_check(vm, words,
+                                     blob=self.AUTH_BLOB)
+        self.assertTrue(ok, detail)
+
+    def test_markers_without_button_never_paints(self):
+        # Dialog text but no clickable Authenticate (no word,
+        # no blue blob): not a usable dialog — honest failure,
+        # no blind clicks.
+        vm = CinnamonPolkitFakeVM(rc_after_click=None)
+        ok, detail = self._run_check(
+            vm, self.DIALOG_OCR_49079901379, blob=None)
+        self.assertFalse(ok)
+        self.assertIn("never painted", detail)
+        self.assertEqual(vm.clicks, [])
+        self.assertTrue(vm.restored)
+
+    def test_blue_blob_without_dialog_text_never_paints(self):
+        # A blue blob alone (browser chrome) is not the dialog.
+        vm = CinnamonPolkitFakeVM(rc_after_click=None)
+        ok, detail = self._run_check(vm, [], blob=self.AUTH_BLOB)
+        self.assertFalse(ok)
+        self.assertIn("never painted", detail)
+        self.assertEqual(vm.clicks, [])
 
 
 class QemuCmdTests(unittest.TestCase):
