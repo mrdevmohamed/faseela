@@ -591,7 +591,7 @@ class GnomeFakeVM(FakeVM):
         if "gtk-theme" in cmd:
             return 0, "'Faseela-Dark'\n'Faseela'\n"
         if "enabled-extensions" in cmd:
-            return 0, "@as []\n"
+            return 0, "['ding@rastersoft.com']\n"
         if "pactl info" in cmd:
             return 0, "AUDIO-OK"
         if "pgrep" in cmd:
@@ -895,24 +895,47 @@ class GnomeTests(unittest.TestCase):
         self.assertEqual(vm.keys, ["ret", "ret"])
 
     def test_gnome_extras(self):
-        vm = FakeVM(run_script=["Type=wayland\n", "@as []\n"])
+        # ding is enabled for the live user only (installer desktop
+        # icon, faseela-repo PR #423) and is the only extension on.
+        vm = FakeVM(run_script=["Type=wayland\n",
+                                "['ding@rastersoft.com']\n"])
         driver.test_gnome_extras(vm)
         self.assertTrue(self._check("session type is wayland", vm)["ok"])
         self.assertTrue(
-            self._check("no shell extensions enabled by default",
+            self._check("only ding shell extension enabled by default",
                         vm)["ok"])
 
     def test_gnome_extras_x11_session_fails(self):
-        vm = FakeVM(run_script=["Type=x11\n", "@as []\n"])
+        vm = FakeVM(run_script=["Type=x11\n",
+                                "['ding@rastersoft.com']\n"])
         driver.test_gnome_extras(vm)
         self.assertFalse(self._check("session type is wayland", vm)["ok"])
 
-    def test_gnome_extras_extension_enabled_fails(self):
-        vm = FakeVM(run_script=["Type=wayland\n",
-                                "@as ['dash-to-dock@micxgx.gmail.com']\n"])
+    def test_gnome_extras_no_extension_fails(self):
+        # No ding: the live-only autostart did not run, so the
+        # installer desktop icon would be missing.
+        vm = FakeVM(run_script=["Type=wayland\n", "@as []\n"])
         driver.test_gnome_extras(vm)
         self.assertFalse(
-            self._check("no shell extensions enabled by default",
+            self._check("only ding shell extension enabled by default",
+                        vm)["ok"])
+
+    def test_gnome_extras_extension_enabled_fails(self):
+        vm = FakeVM(run_script=["Type=wayland\n",
+                                "['dash-to-dock@micxgx.gmail.com']\n"])
+        driver.test_gnome_extras(vm)
+        self.assertFalse(
+            self._check("only ding shell extension enabled by default",
+                        vm)["ok"])
+
+    def test_gnome_extras_ding_plus_other_extension_fails(self):
+        vm = FakeVM(run_script=[
+            "Type=wayland\n",
+            "['ding@rastersoft.com', "
+            "'dash-to-dock@micxgx.gmail.com']\n"])
+        driver.test_gnome_extras(vm)
+        self.assertFalse(
+            self._check("only ding shell extension enabled by default",
                         vm)["ok"])
 
     def test_full_gnome_flow(self):
@@ -963,7 +986,7 @@ class GnomeTests(unittest.TestCase):
              "lock screen paints",
              "lock screen unlocks with password",
              "session type is wayland",
-             "no shell extensions enabled by default"])
+             "only ding shell extension enabled by default"])
         self.assertTrue(all(c["ok"] for c in vm.checks))
         # Two Enters at the greeter; Escape closes the overview for
         # the plain-desktop shot and before each app launch; a Shift

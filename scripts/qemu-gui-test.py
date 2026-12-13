@@ -3250,13 +3250,19 @@ def test_gnome_extras(vm: VM) -> None:
         "loginctl show-session $(cat /tmp/session.id) -p Type", timeout=60)
     vm.check("session type is wayland",
              "Type=wayland" in out, out.strip())
-    # v1 ships no shell extensions: a non-empty list means something
-    # pulled one in (or the session defaulted one on).
+    # Exactly one shell extension is enabled by default in the live
+    # session: ding@rastersoft.com (Desktop Icons NG), turned on for
+    # the live user only so the installer icon shows on the desktop
+    # (faseela-repo PR #423); installed GNOME keeps its stock desktop.
+    # An empty list means that live-only autostart did not run (no
+    # installer icon); any other extension means something pulled one
+    # in (or the session defaulted one on).
     rc, out = vm.run(
         GUEST_ENV + "gsettings get org.gnome.shell enabled-extensions",
         timeout=60)
-    vm.check("no shell extensions enabled by default",
-             "@as []" in out, out.strip())
+    vm.check("only ding shell extension enabled by default",
+             re.findall(r"'([^']*)'", out) == ["ding@rastersoft.com"],
+             out.strip())
 
 
 # -- GNOME visual-proof helpers -------------------------------------------
