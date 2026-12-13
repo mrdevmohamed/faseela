@@ -3679,18 +3679,18 @@ class GuestMemFloorTests(unittest.TestCase):
         with mock.patch.dict("os.environ", {}, clear=True):
             self.assertEqual(driver._guest_mem(), 2048)
 
-    def test_gnome_defaults_to_4096(self):
+    def test_gnome_defaults_to_8192(self):
         # GUI 49114898646: the live overlay is a tmpfs capped at
         # half of RAM, and the store E2E installs a Flathub app +
         # GNOME runtime into it; 2048 MiB left ~525 MiB free and
         # the install died on space + OOM.
         with mock.patch.dict("os.environ", {}, clear=True):
-            self.assertEqual(driver._guest_mem("iso-gnome"), 4096)
+            self.assertEqual(driver._guest_mem("iso-gnome"), 8192)
             self.assertEqual(driver._guest_mem("iso-kde"), 2048)
 
     def test_gnome_below_floor_is_raised(self):
         with mock.patch.dict("os.environ", {"QEMU_MEM": "2048"}):
-            self.assertEqual(driver._guest_mem("iso-gnome"), 4096)
+            self.assertEqual(driver._guest_mem("iso-gnome"), 8192)
 
     def test_gnome_above_floor_unchanged(self):
         with mock.patch.dict("os.environ", {"QEMU_MEM": "8192"}):
