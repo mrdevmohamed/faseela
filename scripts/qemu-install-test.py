@@ -1496,8 +1496,16 @@ def test_installed(vm: VM, firmware: str = "bios") -> None:
     env = _installed_env(vm)
     _gui._set_screensaver(vm, "iso-mate", False, env)
     desktop_paints(vm, "installed-desktop")
+    # session_procs_alive defaults to user="live" (the GUI test's
+    # session); the installed system has no live user (#338), so the
+    # probes must target the installed user — run 49097372957 failed
+    # this check 33/34 with all four procs "missing" on a healthy
+    # installed desktop for exactly this reason. The BIOS path shares
+    # test_installed, so it carried the same bug since the user
+    # filter landed (f8bc784, after the 31/31 BIOS proof).
     ok, d = session_procs_alive(
-        vm, ["mate-session", "marco", "mate-panel", "caja"])
+        vm, ["mate-session", "marco", "mate-panel", "caja"],
+        user=INSTALL_USER)
     vm.check("installed session processes alive", ok, d)
     ok, d = audio_check(vm, env)
     vm.check("installed audio stack answers (pactl/wpctl)", ok, d)
