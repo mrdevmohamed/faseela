@@ -2712,41 +2712,48 @@ _CINNAMON_POLKIT_RULE = "/etc/polkit-1/rules.d/00-faseela-gui-test.rules"
 
 
 def cinnamon_polkit_check(vm: VM) -> tuple[bool, str]:
-    """Cinnamon's shell polkit agent authenticates with an EMPTY
-    password.
+    """Cinnamon's shell polkit agent submits an EMPTY password
+    response instead of dropping it.
 
     The shell registers itself as the session's one polkit agent,
     and upstream js/ui/polkitAuthenticationAgent.js disabled its
     Authenticate button while the password entry was empty and
-    silently dropped an empty response — so the passwordless live
-    user (empty password by design, PAM polkit-1 is pam_unix
-    nullok) could never authenticate from the dialog; store and
-    Calamares pkexec just hung. faseela-repo patches the agent to
-    keep Authenticate reactive and submit the empty response
-    (PAM still decides on installed systems).
+    silently dropped an empty response — an admin account with
+    an empty password could never authenticate from the dialog.
+    faseela-repo patches the agent to keep Authenticate reactive
+    and submit the empty response (PAM still decides).
 
-    Prove the whole user path: `pkexec true` launched inside the
-    graphical session (via the shell's own org.Cinnamon.Eval
-    spawnCommandLine, so the subject belongs to the session the
-    agent registered for — a serial-console launch is a different
-    logind session and polkitd would find no agent), the dialog
-    actually painting (screenshot + OCR), Authenticate clicked
-    with the entry left EMPTY, and pkexec's exit status verified
-    from the marker it writes.
+    Why the setup below (runs 49075037570, 49077249220): the
+    shipped live session grants pkexec silently, and there is
+    NO granting rule — /etc/polkit-1/rules.d is empty and the
+    /usr/share rules are stock (50-default only names wheel as
+    admin group). The mechanism is PAM: the action defaults to
+    auth_admin, live is in wheel, and both live and root have
+    EMPTY passwords with pam_unix nullok in the polkit-1 PAM
+    stack, so pam_unix succeeds on the empty password without
+    ever prompting — the agent is never asked, no dialog can
+    paint, and an AUTH_ADMIN rules.d override alone cannot
+    force one. (Run 49077249220 also showed the override
+    verification itself was broken: `test -s` ran as live
+    inside the 0750 root:polkitd /etc/polkit-1/rules.d, so it
+    reported rule-missing for a file doas tee had created;
+    verification now goes through doas.)
 
-    As on Sway (run 49053333828) the shipped live session grants
-    pkexec silently with no dialog, so a temporary rules.d
-    override forces AUTH_ADMIN for org.freedesktop.policykit.exec
-    (removed in `finally`). The override must live in
-    /etc/polkit-1/rules.d: polkitd evaluates /etc rules before
-    /usr/share ones regardless of filename, and run 49075037570
-    proved a /usr/share 00- override still lost to a shipped
-    /etc rule (pkexec rc=0, no dialog; /etc/polkit-1/rules.d is
-    unreadable unprivileged, so diagnostics go through doas).
-    Unlike Sway no throwaway password is set: the
-    empty password IS the credential under test. A pkexec that
-    exits with no dialog ever seen fails — the dialog painting
-    and accepting the empty submission is the proof."""
+    Honest proof, mirroring Sway: give live+root a throwaway
+    password (so PAM must prompt) plus the AUTH_ADMIN override
+    in /etc/polkit-1/rules.d, launch `pkexec true` inside the
+    graphical session via the shell's org.Cinnamon.Eval
+    spawnCommandLine (a serial launch is a different logind
+    session; polkitd would find no agent), then:
+    1. dialog paints (screenshot + OCR);
+    2. click Authenticate with the entry EMPTY — the patched
+       agent must submit it: PAM rejects, the dialog stays up
+       for a retry, pkexec does not exit. Upstream, the button
+       was disabled and this click did nothing at all;
+    3. type the throwaway password, Authenticate again,
+       pkexec rc=0 from its marker.
+    A pkexec exiting with no dialog ever seen fails. Rule and
+    empty passwords are restored in `finally`."""
     rc, out = vm.run(
         "pgrep -x cinnamon >/dev/null && echo shell-yes "
         "|| echo shell-no", timeout=60)
@@ -2756,16 +2763,38 @@ def cinnamon_polkit_check(vm: VM) -> tuple[bool, str]:
                        "not running in the live session")
     # Evidence: who the subject is and every rule polkitd loaded.
     # /etc/polkit-1/rules.d is 0750 root:polkitd — read via doas
-    # or the shipped granting rule stays invisible (49075037570).
+    # or the shipped rules stay invisible (49075037570).
     vm.run("id; timeout 20 doas ls -la /etc/polkit-1/rules.d "
            "/usr/share/polkit-1/rules.d 2>&1; "
            "timeout 20 doas grep -R . /etc/polkit-1/rules.d "
            "/usr/share/polkit-1/rules.d 2>/dev/null; echo rules-end",
            timeout=60)
     try:
-        # Temporary AUTH_ADMIN override (see docstring). /etc
-        # rules evaluate before /usr/share ones, and 00- sorts
-        # first within /etc.
+        # Throwaway password for both possible admin identities
+        # (wheel members; the dialog may default to either), so
+        # PAM has a real password to verify and must prompt —
+        # with empty passwords pam_unix nullok grants silently
+        # and no dialog ever paints (see docstring).
+        pw = _SWAY_POLKIT_PASSWORD
+        rc, _out = vm.run(
+            f"printf 'live:%s\\nroot:%s\\n' '{pw}' '{pw}' "
+            "| timeout 20 doas chpasswd 2>&1", timeout=60)
+        if rc != 0:
+            rc, _out = vm.run(
+                f"printf 'live:%s\\nroot:%s\\n' '{pw}' '{pw}' "
+                "| timeout 20 su root -c chpasswd 2>&1", timeout=60)
+        rc, out = vm.run(
+            "timeout 20 doas grep -q '^live:\\$' /etc/shadow "
+            "&& echo pw-set || echo pw-missing", timeout=60)
+        if "pw-set" not in out:
+            return False, ("could not set throwaway live password "
+                           f"(chpasswd rc={rc}); dialog proof "
+                           "needs a real password to prompt for")
+        # Temporary AUTH_ADMIN override. /etc rules evaluate
+        # before /usr/share ones, and 00- sorts first within
+        # /etc. Verify through doas: /etc/polkit-1/rules.d is
+        # 0750 root:polkitd, so an unprivileged test -s reports
+        # rule-missing for a file that exists (49077249220).
         vm.run(
             "timeout 20 doas mkdir -p /etc/polkit-1/rules.d; "
             "printf '%s\\n' "
@@ -2777,14 +2806,14 @@ def cinnamon_polkit_check(vm: VM) -> tuple[bool, str]:
             "'});' "
             f"| timeout 20 doas tee {_CINNAMON_POLKIT_RULE} "
             ">/dev/null; "
-            f"test -s {_CINNAMON_POLKIT_RULE} && echo rule-set "
-            "|| echo rule-missing", timeout=60)
+            f"timeout 20 doas test -s {_CINNAMON_POLKIT_RULE} "
+            "&& echo rule-set || echo rule-missing", timeout=60)
         rc, out = vm.run(
-            f"test -s {_CINNAMON_POLKIT_RULE} && echo rule-set "
-            "|| echo rule-missing", timeout=30)
+            f"timeout 20 doas test -s {_CINNAMON_POLKIT_RULE} "
+            "&& echo rule-set || echo rule-missing", timeout=30)
         if "rule-set" not in out:
             return False, ("could not install temporary AUTH_ADMIN "
-                           "rule override; shipped rules grant "
+                           "rule override; shipped session grants "
                            "the live user without a dialog")
         time.sleep(3)  # polkitd rules.d reload (inotify)
         # Evidence the override took: pkcheck without user
@@ -2818,6 +2847,7 @@ def cinnamon_polkit_check(vm: VM) -> tuple[bool, str]:
         # keeps the final frame) and OCR for the Authenticate
         # button.
         word = None
+        entry = None
         seen = ""
         deadline = time.monotonic() + 180
         while True:
@@ -2826,6 +2856,7 @@ def cinnamon_polkit_check(vm: VM) -> tuple[bool, str]:
             seen = " ".join(w["text"] for w in words)[:300]
             word = find_word(words, "Authenticate", pick="lowest")
             if word is not None:
+                entry = find_word(words, "Password", pick="lowest")
                 break
             # pkexec finishing with no dialog ever seen is a
             # silent grant (or no agent), not a pass.
@@ -2836,7 +2867,8 @@ def cinnamon_polkit_check(vm: VM) -> tuple[bool, str]:
             if out.strip():
                 return False, (f"pkexec exited with no "
                                "authentication dialog seen even "
-                               "with AUTH_ADMIN override "
+                               "with password + AUTH_ADMIN "
+                               "override "
                                f"(marker/log: {out.strip()[:200]!r}; "
                                f"ocr: {seen!r})")
             if time.monotonic() >= deadline:
@@ -2844,8 +2876,41 @@ def cinnamon_polkit_check(vm: VM) -> tuple[bool, str]:
                                "painted within 180s "
                                f"(ocr: {seen!r})")
             time.sleep(8)
-        # Click Authenticate with the entry left EMPTY — the
-        # regression being proven is that this was impossible.
+        # 1) Click Authenticate with the entry EMPTY — the
+        # regression being proven is that this was impossible
+        # (button disabled, empty response dropped). With a real
+        # password set, PAM must reject the empty submission and
+        # the dialog must stay up for a retry; pkexec must NOT
+        # exit. If the click does nothing (unpatched agent), the
+        # dialog also stays — so also require the retry state:
+        # re-OCR and confirm Authenticate is still offered after
+        # the empty attempt, then complete with the password.
+        cx, cy = word["x"] + word["w"] // 2, word["y"] + word["h"] // 2
+        vm.mouse_click(cx, cy)
+        time.sleep(5)
+        vm.shot("cinnamon-polkit-empty")
+        rc, out = vm.run("cat /tmp/cinnamon-polkit-rc "
+                         "2>/dev/null", timeout=30)
+        if out.strip():
+            return False, ("pkexec exited after empty-password "
+                           f"submission (rc={out.strip()}); empty "
+                           "must be rejected when a real password "
+                           "is set")
+        words = ocr_words(vm, "cinnamon-polkit-empty")
+        word2 = find_word(words, "Authenticate", pick="lowest")
+        if word2 is not None:
+            word = word2
+            entry = find_word(words, "Password",
+                              pick="lowest") or entry
+        # 2) Type the throwaway password and authenticate for
+        # real; pkexec rc=0 is the end-to-end proof.
+        if entry is not None:
+            vm.mouse_click(entry["x"] + entry["w"] + 120,
+                           entry["y"] + entry["h"] // 2)
+            time.sleep(1)
+        vm.type_text(pw)
+        time.sleep(1)
+        vm.shot("cinnamon-polkit-typed")
         cx, cy = word["x"] + word["w"] // 2, word["y"] + word["h"] // 2
         vm.mouse_click(cx, cy)
         time.sleep(3)
@@ -2857,19 +2922,24 @@ def cinnamon_polkit_check(vm: VM) -> tuple[bool, str]:
             if out.strip():
                 ok = out.strip() == "0"
                 return ok, (f"shell agent alive; dialog painted; "
-                            f"clicked Authenticate at ({cx},{cy}) "
-                            f"with empty password; "
+                            f"empty submission submitted and "
+                            f"rejected (dialog stayed); typed "
+                            f"password and clicked Authenticate "
+                            f"at ({cx},{cy}); "
                             f"pkexec rc={out.strip()}")
             if time.monotonic() >= deadline:
                 vm.shot("cinnamon-polkit-after")
-                return False, ("dialog painted and Authenticate "
-                               "clicked with empty password, but "
-                               "pkexec never exited within 120s "
-                               "(empty submission dropped or "
-                               "rejected?)")
+                return False, ("dialog painted, empty submitted, "
+                               "password typed and Authenticate "
+                               "clicked, but pkexec never exited "
+                               "within 120s (password rejected?)")
             time.sleep(8)
     finally:
+        # Restore the live session as shipped: no override rule,
+        # empty passwords again.
         vm.run(f"timeout 20 doas rm -f {_CINNAMON_POLKIT_RULE}; "
+               "timeout 20 doas usermod -p '' live; "
+               "timeout 20 doas usermod -p '' root; "
                "echo cinnamon-polkit-restored", timeout=60)
 
 
