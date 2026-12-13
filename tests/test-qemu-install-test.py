@@ -45,7 +45,8 @@ in a real run:
   screenshot): the fixed target lands ON the radio / inside the
   field, the old target does NOT, and the measured CI fractions
   survive only as fallbacks.
-* Plan detection: the "After:" plan bar is a long red bar, not an
+* Plan detection: the "After:" plan bar is a long segmented bar
+  (red on BIOS; small red EFI + large orange root on UEFI), not an
   OCR substring — run 47985126246 clicked the detected radio and
   the bar rendered, but tesseract never returned "After:" and the
   run failed at exactly that check. AfterPlanTests pins the pixel
@@ -539,6 +540,13 @@ class AfterPlanTests(unittest.TestCase):
     real client rect (129,167,1024,520)."""
 
     PLAN_FIXTURE = REPO / "tests" / "fixtures" / "partitions-after-plan.ppm.gz"
+    # UEFI variant: strip of erase-check.ppm from run 49095090077
+    # (ISO 49089391320), same crop/coords. The plan bar there is a
+    # 31 px red EFI segment + 722 px orange Faseela segment; the
+    # red-only detector reported no plan on runs 49093621618 and
+    # 49095090077 although Erase was selected and Next enabled.
+    UEFI_PLAN_FIXTURE = (REPO / "tests" / "fixtures"
+                         / "partitions-after-plan-uefi.ppm.gz")
     NO_PLAN_FIXTURE = REPO / "tests" / "fixtures" / "partitions-no-plan.ppm.gz"
     STRIP_X, STRIP_Y = 320, 420
     REAL_WIN = {"xid": "400001", "w": 1024, "h": 520, "x": 129, "y": 167,
@@ -556,6 +564,30 @@ class AfterPlanTests(unittest.TestCase):
         self.assertEqual(install._after_plan_bar(ppm, self.REAL_WIN),
                          (381, 1143, 550, 579))
 
+    def test_uefi_frame_reports_plan_bar(self):
+        ppm = self._parsed_canvas(self.UEFI_PLAN_FIXTURE)
+        assert ppm is not None
+        # Bottom clipped by the strip (ends y=600; the live bar
+        # runs to y=610).
+        self.assertEqual(install._after_plan_bar(ppm, self.REAL_WIN),
+                         (388, 1142, 581, 600))
+
+    def test_uefi_segments_read_as_one_run(self):
+        # The mechanism, pinned: on the UEFI frame the red EFI
+        # segment alone is 31 px (why the red-only detector
+        # missed), but red+orange read as one 755 px run; the
+        # gold sidebar highlight is not a plan segment.
+        ppm = self._parsed_canvas(self.UEFI_PLAN_FIXTURE)
+        assert ppm is not None
+        x0 = self.REAL_WIN["x"] + int(0.19 * self.REAL_WIN["w"])
+        x1 = self.REAL_WIN["x"] + self.REAL_WIN["w"] - 1
+        self.assertGreaterEqual(
+            install._longest_plan_run(ppm, 590, x0, x1)[1],
+            int(0.5 * self.REAL_WIN["w"]))
+        self.assertTrue(install._is_plan_segment((192, 57, 43)))
+        self.assertTrue(install._is_plan_segment((243, 156, 31)))
+        self.assertFalse(install._is_plan_segment((235, 193, 86)))
+
     def test_pre_click_frame_reports_no_plan(self):
         ppm = self._parsed_canvas(self.NO_PLAN_FIXTURE)
         assert ppm is not None
@@ -564,10 +596,10 @@ class AfterPlanTests(unittest.TestCase):
     def test_no_frame_is_none(self):
         self.assertIsNone(install._after_plan_bar(None, self.REAL_WIN))
 
-    def test_red_runs_separate_plan_from_noise(self):
+    def test_plan_runs_separate_plan_from_noise(self):
         # The regression's mechanism, pinned: the plan bar's rows
-        # each hold a red run of ~760 px (>= half the window width),
-        # while the no-plan strip holds no red run longer than 1 px
+        # each hold a plan run of ~760 px (>= half the window width),
+        # while the no-plan strip holds no plan run longer than 1 px
         # (the red "delete" in the Erase description sits outside
         # the strip; the "Current:" bar is dark gray, not red).
         ppm = self._parsed_canvas(self.PLAN_FIXTURE)
@@ -575,11 +607,11 @@ class AfterPlanTests(unittest.TestCase):
         x0 = self.REAL_WIN["x"] + int(0.19 * self.REAL_WIN["w"])
         x1 = self.REAL_WIN["x"] + self.REAL_WIN["w"] - 1
         self.assertGreaterEqual(
-            install._longest_red_run(ppm, 552, x0, x1)[1],
+            install._longest_plan_run(ppm, 552, x0, x1)[1],
             int(0.5 * self.REAL_WIN["w"]))
         ppm = self._parsed_canvas(self.NO_PLAN_FIXTURE)
         assert ppm is not None
-        longest = max(install._longest_red_run(ppm, y, x0, x1)[1]
+        longest = max(install._longest_plan_run(ppm, y, x0, x1)[1]
                       for y in range(self.REAL_WIN["y"],
                                      self.REAL_WIN["y"] + self.REAL_WIN["h"]))
         self.assertLess(longest, 50)

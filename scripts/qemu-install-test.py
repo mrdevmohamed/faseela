@@ -77,10 +77,15 @@ guessed:
     measured CI fractions survive only as fallbacks, used when the
     frame cannot be read, and the log says which path was taken.
   * The "After:" plan is read off the live frame, not OCR: the plan
-    bar is a long red bar in the lower content area (a red run of
-    at least half the window width on >= 10 consecutive rows), so
-    its presence IS the plan — before a mode is chosen the page
-    holds no red run at all. The old check gated on tesseract
+    bar is a long segmented bar in the lower content area (a run of
+    plan-segment pixels — red and/or orange, see _is_plan_segment —
+    of at least half the window width on >= 10 consecutive rows),
+    so its presence IS the plan — before a mode is chosen the page
+    holds no such run at all. BIOS renders one red segment; UEFI
+    renders a small red EFI segment beside a large orange root
+    segment (runs 49093621618/49095090077: red run 31 px, orange
+    722 px, contiguous 755 px — a red-only detector missed the
+    rendered plan twice). The old check gated on tesseract
     returning the literal "After:" and missed it on run 47985126246
     although the bar was rendered, the radio was clicked, and the
     log recorded the Erase choice. The "Current:" bar is not read:
@@ -317,16 +322,20 @@ _RADIO_STRIP_Y1_FRAC = 0.75
 _ERASE_RADIO_FRAC = (0.201, 0.137)
 _USERS_NAME_FRAC = (0.296, 0.096)
 # "After:" plan bar, as fractions of the window rect: on the real
-# 1024x520 CI window (run 47985126246's erase-check.ppm) the bar
-# spans 0.247..0.987 of the window width and 0.737..0.792 of its
-# height, solid (192,57,43) with a highlight to ~(207,105,95), 30
-# rows tall. The scan starts below the radios (0.55) and requires
-# a red run of at least half the window width on >= 10 consecutive
-# rows. Before a mode is chosen the page holds no red run at all
-# (step-partitions-b.ppm: zero red runs in the content area); the
-# small red texts ("delete" in the Erase description, the "Faseela"
-# label swatch) never exceed a 19 px run, so the threshold has an
-# order of magnitude of margin on both sides.
+# 1024x520 CI window (run 47985126246's erase-check.ppm, BIOS) the
+# bar spans 0.247..0.987 of the window width and 0.737..0.792 of
+# its height, solid red (192,57,43) with a highlight to
+# ~(207,105,95), 30 rows tall. UEFI (runs 49093621618 and
+# 49095090077, same window) splits it: a 31 px red EFI segment
+# (512 MiB of 12 GiB) beside a 722 px orange (243,156,31) Faseela
+# segment, contiguous over 755 px on >= 19 rows. The scan starts
+# below the radios (0.55) and requires a plan-segment run (red or
+# orange, _is_plan_segment) of at least half the window width on
+# >= 10 consecutive rows. Before a mode is chosen the page holds
+# no such run at all (step-partitions-b.ppm: longest 1 px); the
+# small red/orange texts and label swatches never exceed a 19 px
+# run, so the threshold has an order of magnitude of margin on
+# both sides.
 _PLAN_BAR_X0_FRAC = 0.19
 _PLAN_BAR_Y0_FRAC = 0.55
 _PLAN_BAR_MIN_WIDTH_FRAC = 0.5
@@ -714,16 +723,26 @@ def _find_erase_radio(ppm: tuple[int, int, bytes] | None,
     return rings[0] if rings else None
 
 
-def _is_plan_red(px: tuple[int, int, int] | None) -> bool:
-    """A pixel of the red "After:" plan bar: Calamares renders the
-    to-be-created partition as a red gradient, solid (192,57,43)
-    with a highlight to ~(207,105,95). Red-dominant with low green
-    and blue separates it from the page (#EFEFEF), the dark-gray
-    "Current:" bar, the gold sidebar, and the yellow warning icon."""
+def _is_plan_segment(px: tuple[int, int, int] | None) -> bool:
+    """A pixel of an "After:" plan-bar segment. Calamares colours
+    each to-be-created partition separately: BIOS shows one red
+    segment, solid (192,57,43) with a highlight to ~(207,105,95);
+    UEFI shows that red for the 512 MiB EFI partition beside an
+    orange (243,156,31, gradient to ~(246,178,81)) Faseela root
+    segment (measured on runs 49093621618/49095090077). Either
+    colour counts, so the segments read as one contiguous run.
+    Both predicates separate from the page (#EFEFEF), the dark-gray
+    "Current:" bar, and the gold sidebar highlight (#EBC156:
+    g=193 and b=86 fail the orange g<190 / r-g>50 bounds); the
+    scan band also starts right of the sidebar and below the
+    yellow warning icon."""
     if px is None:
         return False
     r, g, b = px
-    return r > 120 and g < 110 and b < 110 and r - g > 60 and r - b > 60
+    red = r > 120 and g < 110 and b < 110 and r - g > 60 and r - b > 60
+    orange = r > 200 and 90 < g < 190 and b < 90 and r - g > 50 \
+        and g - b > 50
+    return red or orange
 
 
 def _is_title_dark(px: tuple[int, int, int] | None) -> bool:
@@ -753,15 +772,15 @@ def _dark_pixel_span(ppm: tuple[int, int, bytes], y: int,
     return first, last, count
 
 
-def _longest_red_run(ppm: tuple[int, int, bytes], y: int,
+def _longest_plan_run(ppm: tuple[int, int, bytes], y: int,
                      x0: int, x1: int) -> tuple[int, int]:
-    """The longest run of plan-red pixels on row y between x0 and
-    x1, as (start, length) — (0, 0) when the row holds no red."""
+    """The longest run of plan-segment pixels on row y between x0
+    and x1, as (start, length) — (0, 0) when the row holds none."""
     best_start = best_len = 0
     cur_start: int | None = None
     cur_len = 0
     for x in range(x0, x1 + 1):
-        if _is_plan_red(_ppm_pixel(ppm, x, y)):
+        if _is_plan_segment(_ppm_pixel(ppm, x, y)):
             if cur_start is None:
                 cur_start, cur_len = x, 1
             else:
@@ -777,10 +796,10 @@ def _longest_red_run(ppm: tuple[int, int, bytes], y: int,
 
 def _after_plan_bar(ppm: tuple[int, int, bytes] | None,
                     win: dict) -> tuple[int, int, int, int] | None:
-    """The red "After:" plan bar on the Partitions page as
+    """The segmented "After:" plan bar on the Partitions page as
     (x0, x1, y0, y1), or None when no plan is shown. The bar
-    appears only once a partitioning mode is chosen, so a long red
-    bar in the lower content area IS the plan — no OCR label
+    appears only once a partitioning mode is chosen, so a long
+    plan-segment bar in the lower content area IS the plan — no OCR label
     matching: tesseract never returned the literal "After:" for the
     rendered frame on run 47985126246 although the bar was visible,
     the radio was clicked, and the log recorded the Erase choice.
@@ -794,11 +813,12 @@ def _after_plan_bar(ppm: tuple[int, int, bytes] | None,
     y0 = win["y"] + int(_PLAN_BAR_Y0_FRAC * win["h"])
     y1 = win["y"] + win["h"] - 1
     min_len = int(_PLAN_BAR_MIN_WIDTH_FRAC * win["w"])
-    # Longest run of consecutive rows that each hold a long red run.
+    # Longest run of consecutive rows that each hold a long
+    # plan-segment run.
     band: list[int] | None = None
     cur: list[int] | None = None
     for y in range(y0, y1 + 1):
-        start, length = _longest_red_run(ppm, y, x0, x1)
+        start, length = _longest_plan_run(ppm, y, x0, x1)
         if length >= min_len:
             if cur is None:
                 cur = [y, y, start, start + length - 1]
@@ -1258,7 +1278,7 @@ def walk_wizard(vm: VM) -> bool:
     report = xtest_click(vm, x, y)
     log(f"erase-disk click: {report} ({how})")
     # The "After:" plan bar appears only once a mode is chosen: read
-    # it off the live frame (a long red bar in the lower content
+    # it off the live frame (a long segmented bar in the lower
     # area), not from OCR — the old substring check gated on
     # tesseract returning the literal "After:" and missed it on run
     # 47985126246 although the bar was rendered, the radio was
@@ -1273,7 +1293,7 @@ def walk_wizard(vm: VM) -> bool:
         time.sleep(10)
     vm.check("Erase disk selected (After: plan appears)", chosen,
              report if chosen
-             else f"no red After: plan bar after the click at {x},{y} ({how})")
+             else f"no After: plan bar after the click at {x},{y} ({how})")
     if not chosen:
         return False
     if not _advance(vm, "alt-n", "Users"):
