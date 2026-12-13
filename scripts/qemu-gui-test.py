@@ -19,8 +19,8 @@ artifacts.
 Environment:
     QEMU_ACCEL   auto|kvm|tcg (default auto — KVM when /dev/kvm is
                  usable, else TCG; same rule as scripts/qemu-boot-test.sh)
-    QEMU_MEM     guest RAM in MiB (default 2048; floored at 1280 by
-                 _guest_mem — see below)
+    QEMU_MEM     guest RAM in MiB (default 2048, 8192 for
+                 iso-gnome; floored by _guest_mem — see below)
     QEMU_CPUS    guest vCPUs (default 2)
     GUI_RUN_ID   CI run id of the ISO build, recorded in the verdict
                  (default: $GITHUB_RUN_ID or "local")
@@ -88,15 +88,32 @@ GLOBAL_DEADLINE = 11_500  # ~3h10m; the workflow job timeout is 240 min
 # manual/local run that passes a smaller QEMU_MEM.
 MIN_GUEST_MEM_MIB = 1280
 
+# iso-gnome floor. The live overlay's upper layer is a tmpfs
+# (bootstrap/initramfs.sh mounts it with no size=, so the kernel
+# default caps it at half of RAM) and the store E2E installs a
+# real Flathub app + its GNOME runtime into that overlay. At the
+# old 2048 MiB the overlay held 1024 MiB, ~525 MiB was free when
+# the Flathub install started, flatpak refused the runtime delta
+# for lack of space, and the tmpfs pressure OOM-killed session
+# processes until even `flatpak list` timed out (GUI
+# 49114898646). 4096 MiB (overlay 2048 MiB) still failed GUI
+# 49135178858: pulling org.gnome.Platform 51 hit flatpak's
+# 500 MiB min-free-space guard with only 14.4 MiB to spare --
+# the session + nawa install + caches eat most of the overlay
+# before Flathub starts. 8192 MiB gives a 4096 MiB overlay,
+# comfortably holding session writes + runtime + guard.
+GNOME_GUEST_MEM_MIB = 8192
 
-def _guest_mem() -> int:
-    """Guest RAM from QEMU_MEM, floored at MIN_GUEST_MEM_MIB."""
-    mem = int(os.environ.get("QEMU_MEM", "2048"))
-    if mem < MIN_GUEST_MEM_MIB:
-        log(f"QEMU_MEM={mem} MiB is below the {MIN_GUEST_MEM_MIB} MiB "
-            f"floor (Firefox thrashes on squashfs below it); "
-            f"using {MIN_GUEST_MEM_MIB} MiB")
-        return MIN_GUEST_MEM_MIB
+
+def _guest_mem(flavor: str | None = None) -> int:
+    """Guest RAM from QEMU_MEM, floored per flavor (see above)."""
+    floor = (GNOME_GUEST_MEM_MIB if flavor == "iso-gnome"
+             else MIN_GUEST_MEM_MIB)
+    mem = int(os.environ.get("QEMU_MEM", str(max(2048, floor))))
+    if mem < floor:
+        log(f"QEMU_MEM={mem} MiB is below the {floor} MiB floor "
+            f"for {flavor or 'this flavor'}; using {floor} MiB")
+        return floor
     return mem
 
 ANSI_RE = re.compile(
@@ -393,13 +410,14 @@ def find_word(words: list[dict], needle: str,
 
 def wait_text(vm: VM, needles: list[str], timeout: int, label: str,
               region: tuple[int, int, int, int] | None = None,
-              pick: str = "first") -> tuple[dict | None, str, list[dict]]:
+              pick: str = "first",
+              prefix: str = "store-e2e") -> tuple[dict | None, str, list[dict]]:
     """Poll screendumps until any needle is OCR-visible.
 
     Returns (word, shot_name, words). The shot name is stable across
     polls (each poll overwrites it), so the artifact keeps the final
     frame for the stage."""
-    shot_name = f"store-e2e-{label}"
+    shot_name = f"{prefix}-{label}"
     deadline = time.monotonic() + timeout
     words: list[dict] = []
     while True:
@@ -416,10 +434,12 @@ def wait_text(vm: VM, needles: list[str], timeout: int, label: str,
 
 def click_text(vm: VM, needles: list[str], timeout: int, label: str,
                region: tuple[int, int, int, int] | None = None,
-               pick: str = "first") -> tuple[bool, str]:
+               pick: str = "first",
+               prefix: str = "store-e2e") -> tuple[bool, str]:
     """Wait for a label, click its centre, screenshot the result."""
     word, shot_name, words = wait_text(vm, needles, timeout, label,
-                                       region=region, pick=pick)
+                                       region=region, pick=pick,
+                                       prefix=prefix)
     if word is None:
         seen = " ".join(w["text"] for w in words)[:300]
         return False, (f"{'/'.join(needles)} not visible within "
@@ -427,7 +447,7 @@ def click_text(vm: VM, needles: list[str], timeout: int, label: str,
     cx, cy = word["x"] + word["w"] // 2, word["y"] + word["h"] // 2
     vm.mouse_click(cx, cy)
     time.sleep(3)
-    vm.shot(f"store-e2e-{label}-after")
+    vm.shot(f"{prefix}-{label}-after")
     return True, f"clicked {word['text']!r} at ({cx},{cy})"
 
 
@@ -513,11 +533,12 @@ def find_primary_button(ppm_path: Path,
 
 def click_primary(vm: VM, verb: str, timeout: int, label: str,
                   region: tuple[int, int, int, int],
-                  pick: str = "largest") -> tuple[bool, str]:
+                  pick: str = "largest",
+                  prefix: str = "store-e2e") -> tuple[bool, str]:
     """Click a primary action button: colour blob first, OCR label
     as fallback. Polls like wait_text; the shot name is stable so
     the artifact keeps the final frame for the stage."""
-    shot_name = f"store-e2e-{label}"
+    shot_name = f"{prefix}-{label}"
     deadline = time.monotonic() + timeout
     words: list[dict] = []
     while True:
@@ -527,7 +548,7 @@ def click_primary(vm: VM, verb: str, timeout: int, label: str,
         if blob is not None:
             vm.mouse_click(blob["cx"], blob["cy"])
             time.sleep(3)
-            vm.shot(f"store-e2e-{label}-after")
+            vm.shot(f"{prefix}-{label}-after")
             return True, (f"clicked {verb} button (colour blob "
                           f"{blob['w']}x{blob['h']} at "
                           f"({blob['cx']},{blob['cy']}))")
@@ -546,7 +567,7 @@ def click_primary(vm: VM, verb: str, timeout: int, label: str,
                 vm.mouse_click(ok_word["x"] + ok_word["w"] // 2,
                                ok_word["y"] + ok_word["h"] // 2)
                 time.sleep(3)
-                vm.shot(f"store-e2e-{label}-after")
+                vm.shot(f"{prefix}-{label}-after")
             return False, f"store error dialog (ocr: {seen!r})"
         word = find_word(words, verb, region=region,
                          pick="lowest" if pick == "lowest" else "first")
@@ -563,7 +584,7 @@ def click_primary(vm: VM, verb: str, timeout: int, label: str,
             cy = word["y"] + word["h"] // 2
             vm.mouse_click(cx, cy)
             time.sleep(3)
-            vm.shot(f"store-e2e-{label}-after")
+            vm.shot(f"{prefix}-{label}-after")
             return True, f"clicked {word['text']!r} at ({cx},{cy}) (ocr)"
         if time.monotonic() >= deadline:
             seen = " ".join(w["text"] for w in words)[:300]
@@ -3233,13 +3254,19 @@ def test_gnome_extras(vm: VM) -> None:
         "loginctl show-session $(cat /tmp/session.id) -p Type", timeout=60)
     vm.check("session type is wayland",
              "Type=wayland" in out, out.strip())
-    # v1 ships no shell extensions: a non-empty list means something
-    # pulled one in (or the session defaulted one on).
+    # Exactly one shell extension is enabled by default in the live
+    # session: ding@rastersoft.com (Desktop Icons NG), turned on for
+    # the live user only so the installer icon shows on the desktop
+    # (faseela-repo PR #423); installed GNOME keeps its stock desktop.
+    # An empty list means that live-only autostart did not run (no
+    # installer icon); any other extension means something pulled one
+    # in (or the session defaulted one on).
     rc, out = vm.run(
         GUEST_ENV + "gsettings get org.gnome.shell enabled-extensions",
         timeout=60)
-    vm.check("no shell extensions enabled by default",
-             "@as []" in out, out.strip())
+    vm.check("only ding shell extension enabled by default",
+             re.findall(r"'([^']*)'", out) == ["ding@rastersoft.com"],
+             out.strip())
 
 
 # -- GNOME visual-proof helpers -------------------------------------------
@@ -3935,7 +3962,8 @@ def _store_wait_network(vm: VM, timeout: int = 240) -> tuple[bool, str]:
 
 
 def _store_apply(vm: VM, verb: str, label: str, verify,
-                 timeout: int = 900) -> tuple[bool, str]:
+                 timeout: int = 900,
+                 prefix: str = "store-e2e") -> tuple[bool, str]:
     """Confirm a store plan dialog, answer polkit, wait for verify().
 
     `verb` is the plan dialog's primary button (Install/Remove/
@@ -3950,7 +3978,7 @@ def _store_apply(vm: VM, verb: str, label: str, verify,
     supporting evidence, never the gate."""
     ok, detail = click_primary(vm, verb, 180, f"{label}-plan",
                                region=(320, 120, 960, 700),
-                               pick="lowest")
+                               pick="lowest", prefix=prefix)
     if not ok:
         return False, f"plan dialog: {detail}"
     auth_detail = "no polkit dialog seen (cached auth?)"
@@ -3962,10 +3990,10 @@ def _store_apply(vm: VM, verb: str, label: str, verify,
     while time.monotonic() < deadline:
         done, vdetail = verify()
         if done:
-            vm.shot(f"store-e2e-{label}-done")
+            vm.shot(f"{prefix}-{label}-done")
             return True, f"{auth_detail}; {vdetail}"
-        vm.shot(f"store-e2e-{label}-wait")
-        words = ocr_words(vm, f"store-e2e-{label}-wait")
+        vm.shot(f"{prefix}-{label}-wait")
+        words = ocr_words(vm, f"{prefix}-{label}-wait")
         # GNOME's polkit dialog: title "Authentication Required",
         # buttons Cancel/Authenticate. Detect on either word — the
         # button label alone OCRs unreliably (white on accent).
@@ -3973,18 +4001,19 @@ def _store_apply(vm: VM, verb: str, label: str, verify,
             or find_word(words, "Authentication") is not None
         if polkit_up:
             plan_dialog_since = None
-            vm.shot(f"store-e2e-{label}-auth")
+            vm.shot(f"{prefix}-{label}-auth")
             if not auth_clicked:
                 ok, d = click_text(vm, ["Authenticate"], 30,
-                                   f"{label}-auth-click")
+                                   f"{label}-auth-click",
+                                   prefix=prefix)
                 if not ok:
                     blob = find_primary_button(
-                        vm.out / f"store-e2e-{label}-auth.ppm",
+                        vm.out / f"{prefix}-{label}-auth.ppm",
                         (320, 120, 960, 700), pick="lowest")
                     if blob is not None:
                         vm.mouse_click(blob["cx"], blob["cy"])
                         time.sleep(3)
-                        vm.shot(f"store-e2e-{label}-auth-after")
+                        vm.shot(f"{prefix}-{label}-auth-after")
                         ok = True
                         d = (f"clicked Authenticate button (colour "
                              f"blob {blob['w']}x{blob['h']} at "
@@ -4004,7 +4033,7 @@ def _store_apply(vm: VM, verb: str, label: str, verify,
                 return False, (f"{auth_detail}; polkit dialog "
                                f"persisted after Authenticate + "
                                f"{enter_sent} Enter presses (see "
-                               f"store-e2e-{label}-wait.png)")
+                               f"{prefix}-{label}-wait.png)")
         elif find_word(words, "Cancel") is not None \
                 and not auth_clicked:
             # Plan dialog still open (Cancel without Authenticate):
@@ -4017,17 +4046,17 @@ def _store_apply(vm: VM, verb: str, label: str, verify,
                 return False, (f"{auth_detail}; plan dialog still "
                                f"open 120s after confirm click — "
                                f"confirm missed (see "
-                               f"store-e2e-{label}-wait.png)")
+                               f"{prefix}-{label}-wait.png)")
         elif find_word(words, "wrong") is not None:
             return False, (f"{auth_detail}; polkit rejected the "
                            f"empty-password auth (see "
-                           f"store-e2e-{label}-wait.png)")
+                           f"{prefix}-{label}-wait.png)")
         elif (find_word(words, "failed") is not None
               or find_word(words, "wrong") is not None):
             seen = " ".join(w["text"] for w in words)[:300]
             return False, f"store reported failure (ocr: {seen!r})"
         elif not progress_shot and find_word(words, "Working") is not None:
-            vm.shot(f"store-e2e-{label}-progress")
+            vm.shot(f"{prefix}-{label}-progress")
             progress_shot = True
             plan_dialog_since = None
         elif find_word(words, "Cancel") is None:
@@ -4038,22 +4067,23 @@ def _store_apply(vm: VM, verb: str, label: str, verify,
 
 
 STORE_NAV_Y = {"Home": 228, "Categories": 308, "Library": 388,
-               "Updates": 468}
+               "Updates": 468, "Flathub": 548}
 
 
-def _store_click_nav(vm: VM, label: str) -> tuple[bool, str]:
+def _store_click_nav(vm: VM, label: str,
+                     prefix: str = "store-e2e") -> tuple[bool, str]:
     """Click a nav-rail item: OCR first, rail geometry as fallback.
 
     The fallback is verified by the caller's page-content wait, so
     a wrong click still fails the check honestly."""
     ok, detail = click_text(vm, [label], 45, f"nav-{label.lower()}",
-                            region=(0, 0, 140, 800))
+                            region=(0, 0, 140, 800), prefix=prefix)
     if ok:
         return ok, detail
     y = STORE_NAV_Y[label]
     vm.mouse_click(52, y)
     time.sleep(3)
-    vm.shot(f"store-e2e-nav-{label.lower()}-after")
+    vm.shot(f"{prefix}-nav-{label.lower()}-after")
     return True, f"{label} not OCR-visible; clicked rail at (52,{y})"
 
 
@@ -4080,8 +4110,238 @@ def _store_search(vm: VM, term: str, label: str) -> tuple[bool, str]:
     return True, detail
 
 
+# Flathub section E2E (same GNOME store session, after the repo
+# flow): catalog loads from the real Flathub remote, search finds a
+# small app, its detail page opens, install goes through the store's
+# confirm dialog + flatpak's polkit helper, state is verified over
+# serial with `flatpak list`, then remove is verified the same way.
+# No network / no catalog is an honest failure, never a skip: the
+# GNOME flavor boots with a user-mode NIC precisely so this path is
+# exercised. Screenshots are store-flathub-*.png.
+#
+# The app is Amberol, not GNOME Calculator: searching "Calculator"
+# returns a dozen calculators and clicking the first OCR match
+# opened Uno Calculator (uno.platform.uno-calculator), whose
+# org.freedesktop.Sdk runtime delta alone needed 894.2 MB —
+# GUI 49114898646 failed on disk space in the RAM-backed live
+# overlay and OOM-killed the session. "Amberol" is a distinctive
+# name (its card is the only one carrying the word) and the app
+# itself is a few MB on the GNOME Platform runtime; the detail
+# check below additionally OCR-verifies the Application ID
+# before anything is installed, so a wrong card can never be
+# installed silently. Guest RAM for iso-gnome is floored at
+# GNOME_GUEST_MEM_MIB so the overlay can hold the runtime.
+FLATHUB_E2E_APP_ID = "io.bassi.Amberol"
+FLATHUB_E2E_APP_NAME = "Amberol"
+FLATHUB_E2E_SEARCH = "Amberol"
+
+
+def _flatpak_installed(vm: VM, app_id: str) -> tuple[bool | None, str]:
+    """(installed, detail) for a Flatpak app id, via `flatpak list`.
+
+    The state oracle for the Flathub flow, mirroring _nawa_installed:
+    a screenshot of a toast never proves an install. None means the
+    probe itself failed (no flatpak binary, list errored, or the
+    serial command timed out — a timeout must fail the check
+    honestly, not escape as a harness infra error that masks the
+    remaining checks, as it did on GUI 49114898646)."""
+    try:
+        rc, out = vm.run(
+            "flatpak list --app --columns=application 2>&1; "
+            "echo FLATPAK_RC=$?",
+            timeout=120)
+    except GuiTestError as e:
+        return None, f"flatpak list probe failed: {e}"
+    m = re.search(r"FLATPAK_RC=(\d+)", out)
+    if not m or m.group(1) != "0":
+        return None, f"flatpak list failed: {out.strip()[:200]!r}"
+    ids = [line.strip() for line in out.splitlines()
+           if line.strip() and not line.startswith("FLATPAK_RC=")]
+    if app_id in ids:
+        return True, f"{app_id} in flatpak list ({len(ids)} apps)"
+    return False, f"{app_id} not in flatpak list ({len(ids)} apps)"
+
+
+def _store_flathub_checks(vm: VM, record) -> None:
+    """Drive the store's Flathub section; record 5 checks.
+
+    Fail-soft chain like the repo flow: a failed prerequisite
+    records the dependent checks as failed with the reason instead
+    of clicking blind. Runs inside the already-open English store
+    session; the caller kills the store afterwards."""
+    names = [
+        "store flathub catalog loads",
+        "store flathub search finds app",
+        "store flathub detail opens",
+        "store flathub install completes",
+        "store flathub remove completes",
+    ]
+    done: set[str] = set()
+
+    def rec(name: str, ok: bool, detail: str) -> bool:
+        done.add(name)
+        return record(name, ok, detail)
+
+    def fail_rest(reason: str) -> None:
+        for name in names:
+            if name not in done:
+                rec(name, False, reason)
+
+    # The app must start absent, or install/remove prove nothing.
+    installed, detail = _flatpak_installed(vm, FLATHUB_E2E_APP_ID)
+    if installed is None:
+        fail_rest(f"flatpak state probe failed: {detail}")
+        return
+    if installed:
+        fail_rest(f"{FLATHUB_E2E_APP_ID} already installed before "
+                  f"the Flathub flow ({detail}); install/remove "
+                  f"would prove nothing")
+        return
+
+    # 1. Catalog: open the Flathub section and wait for real
+    # content. First load downloads the remote metadata, so poll
+    # generously; the error state ("Couldn't load Flathub") is an
+    # honest failure with its OCR text, not a skip.
+    ok, d = _store_click_nav(vm, "Flathub", prefix="store-flathub")
+    catalog_ok = False
+    seen = ""
+    if ok:
+        deadline = time.monotonic() + 600
+        while True:
+            vm.shot("store-flathub-catalog")
+            words = ocr_words(vm, "store-flathub-catalog")
+            seen = " ".join(w["text"] for w in words)
+            # The "{count} Flathub apps" label only paints with a
+            # loaded non-empty catalog; the page title/description
+            # paint during loading and error too, so they cannot
+            # gate this check.
+            content = find_word(words, "apps",
+                                region=(140, 150, 1280, 800))
+            if content is not None and "Couldn't" not in seen \
+                    and "Couldn" not in seen:
+                catalog_ok = True
+                d += f"; catalog paints ({seen[:160]!r})"
+                break
+            if "Couldn't" in seen or "Couldn" in seen:
+                d += f"; catalog error state (ocr: {seen[:200]!r})"
+                break
+            if time.monotonic() >= deadline:
+                d += (f"; catalog never loaded within 600s "
+                      f"(ocr: {seen[:200]!r})")
+                break
+            time.sleep(10)
+    if not rec("store flathub catalog loads", catalog_ok, d):
+        fail_rest("Flathub catalog did not load; dependent "
+                  "Flathub checks not run")
+        return
+
+    # 2. Search from the Flathub page: the top search box searches
+    # the Flathub catalog while this section is selected (typing
+    # on Home would search the Faseela repo instead), so do NOT
+    # go Home first like _store_search does.
+    ok, d = click_text(vm, ["Search"], 45, "search-box",
+                       region=(140, 60, 1100, 180),
+                       prefix="store-flathub")
+    if not ok:
+        # Placeholder gone (the repo flow's term is still in the
+        # box): click the box by geometry, as _store_search does.
+        vm.mouse_click(690, 105)
+        time.sleep(2)
+        vm.shot("store-flathub-search-box-after")
+        d = "search box clicked by geometry"
+    vm.sendkey("ctrl-a", 400)
+    vm.type_text(FLATHUB_E2E_SEARCH)
+    time.sleep(5)
+    word, _s, words = wait_text(
+        vm, [FLATHUB_E2E_APP_NAME], 300, "search-results",
+        region=(140, 180, 1280, 800), prefix="store-flathub")
+    seen = " ".join(w["text"] for w in words)
+    search_ok = word is not None and "Couldn't" not in seen
+    d = (f"search {FLATHUB_E2E_SEARCH!r} shows "
+         f"{FLATHUB_E2E_APP_NAME}" if search_ok else
+         f"search {FLATHUB_E2E_SEARCH!r} shows no "
+         f"{FLATHUB_E2E_APP_NAME} (ocr: {seen[:200]!r})")
+    if not rec("store flathub search finds app", search_ok, d):
+        fail_rest("Flathub search failed; dependent Flathub "
+                  "checks not run")
+        return
+
+    # 3. Detail page for the app.
+    ok, d = click_text(vm, [FLATHUB_E2E_APP_NAME], 60, "search-result",
+                       region=(140, 180, 1280, 800),
+                       prefix="store-flathub")
+    if ok:
+        word, _s, words = wait_text(
+            vm, ["Description", "Additional", "Application"],
+            300, "detail",
+            region=(140, 100, 1280, 800), prefix="store-flathub")
+        seen = " ".join(w["text"] for w in words)
+        ok = word is not None and "Couldn't" not in seen
+        if ok:
+            # The detail page must be the intended app, verified
+            # by its Application ID, before Install is clicked:
+            # GUI 49114898646 opened Uno Calculator while the
+            # check claimed org.gnome.Calculator. Poll briefly —
+            # the ID paints with the rest of the page, but OCR of
+            # one frame can drop it.
+            for _ in range(12):
+                if FLATHUB_E2E_APP_ID in seen:
+                    break
+                time.sleep(10)
+                vm.shot("store-flathub-detail")
+                words = ocr_words(vm, "store-flathub-detail")
+                seen = " ".join(w["text"] for w in words)
+            ok = FLATHUB_E2E_APP_ID in seen
+            d = (f"detail page for {FLATHUB_E2E_APP_ID} paints "
+                 f"(Application ID OCR-verified)"
+                 if ok else
+                 f"detail page opened the wrong app (want "
+                 f"{FLATHUB_E2E_APP_ID}, ocr: {seen[:200]!r})")
+        else:
+            d = f"detail page never painted (ocr: {seen[:200]!r})"
+    if not rec("store flathub detail opens", ok, d):
+        fail_rest("Flathub detail failed; dependent Flathub "
+                  "checks not run")
+        return
+
+    # 4. Install through confirm dialog + flatpak polkit helper.
+    # First install also downloads the GNOME runtime, hence the
+    # long apply timeout; verify polls `flatpak list` over serial.
+    ok, d = click_primary(vm, "Install", 120, "install-button",
+                          region=(700, 100, 1280, 400),
+                          prefix="store-flathub")
+    if ok:
+        def verify_install():
+            installed, detail = _flatpak_installed(
+                vm, FLATHUB_E2E_APP_ID)
+            return installed is True, detail
+        ok, d = _store_apply(vm, "Install", "install",
+                             verify_install, timeout=1500,
+                             prefix="store-flathub")
+    install_ok = rec("store flathub install completes", ok, d)
+    if not install_ok:
+        rec("store flathub remove completes", False,
+            "Flathub install did not complete")
+        return
+
+    # 5. Remove from the same detail page (the store reloads it
+    # after the run, so the primary button becomes Remove).
+    ok, d = click_primary(vm, "Remove", 300, "remove-button",
+                          region=(700, 100, 1280, 400),
+                          prefix="store-flathub")
+    if ok:
+        def verify_remove():
+            installed, detail = _flatpak_installed(
+                vm, FLATHUB_E2E_APP_ID)
+            return installed is False, detail
+        ok, d = _store_apply(vm, "Remove", "remove",
+                             verify_remove, timeout=900,
+                             prefix="store-flathub")
+    rec("store flathub remove completes", ok, d)
+
+
 def store_e2e_checks(vm: VM, display: str) -> None:
-    """Drive the store through its full user flow; record 9 checks.
+    """Drive the store through its full user flow; record 14 checks.
 
     Fail-soft chain: a failed prerequisite records the dependent
     checks as failed with the reason instead of clicking blind.
@@ -4093,6 +4353,11 @@ def store_e2e_checks(vm: VM, display: str) -> None:
         "store install completes", "store installed lists package",
         "store updates page", "store update applies",
         "store remove completes",
+        "store flathub catalog loads",
+        "store flathub search finds app",
+        "store flathub detail opens",
+        "store flathub install completes",
+        "store flathub remove completes",
     ]
     done: dict[str, tuple[bool, str]] = {}
 
@@ -4113,7 +4378,9 @@ def store_e2e_checks(vm: VM, display: str) -> None:
 
     def abort_missing(reason: str) -> None:
         for name in names:
-            if name not in done and not name.startswith("store update"):
+            if name not in done \
+                    and not name.startswith("store update") \
+                    and not name.startswith("store flathub"):
                 record(name, False, reason)
 
     # Arabic-default home first (the opens check already launched
@@ -4350,6 +4617,7 @@ def store_e2e_checks(vm: VM, display: str) -> None:
         if "store remove completes" not in done:
             record("store remove completes", False,
                    "install did not complete")
+        _store_flathub_checks(vm, record)
         finish("done")
         return
     ok, d = _store_search(vm, package, "remove-search-box")
@@ -4369,6 +4637,10 @@ def store_e2e_checks(vm: VM, display: str) -> None:
                              timeout=60)
             d += f"; binary: {out.strip()[:80]}"
     record("store remove completes", ok, d)
+
+    # 10. Flathub section: catalog, search, detail, install,
+    # remove — same session, verified via flatpak list.
+    _store_flathub_checks(vm, record)
     finish("done")
 
 
@@ -5451,7 +5723,7 @@ def main() -> int:
     log(f"flavor {flavor}, ISO {args.iso.name}, sha256 {sha256[:16]}…")
 
     accel = os.environ.get("QEMU_ACCEL", "auto")
-    mem = _guest_mem()
+    mem = _guest_mem(flavor)
     cpus = int(os.environ.get("QEMU_CPUS", "2"))
     run_id = os.environ.get("GUI_RUN_ID")
     run_id = run_id or os.environ.get("GITHUB_RUN_ID", "local")

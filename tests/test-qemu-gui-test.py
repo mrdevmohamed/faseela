@@ -571,6 +571,15 @@ class GnomeFakeVM(FakeVM):
                        '"installed":{"version":"0.1.0","rel":3},'
                        '"available":{"version":"0.1.0","rel":4}}]}\n'
                        "NAWA_ERR_BEGIN\n")
+        if "flatpak list" in cmd:
+            # Flathub flow queue: pre-check absent, install verify
+            # present, remove verify absent.
+            queue = getattr(self, "_flatpak_queue", None)
+            if queue is None:
+                queue = self._flatpak_queue = [
+                    "", "io.bassi.Amberol\n", ""]
+            ids = queue.pop(0) if len(queue) > 1 else queue[0]
+            return 0, ids + "FLATPAK_RC=0\n"
         if "command -v make" in cmd:
             return 0, "/usr/bin/make"
         if "pkill -x faseela-store" in cmd:
@@ -582,7 +591,7 @@ class GnomeFakeVM(FakeVM):
         if "gtk-theme" in cmd:
             return 0, "'Faseela-Dark'\n'Faseela'\n"
         if "enabled-extensions" in cmd:
-            return 0, "@as []\n"
+            return 0, "['ding@rastersoft.com']\n"
         if "pactl info" in cmd:
             return 0, "AUDIO-OK"
         if "pgrep" in cmd:
@@ -741,6 +750,9 @@ def _ocr_word(text, x, y):
 STORE_OCR_WORDS = [
     _ocr_word("Home", 20, 200), _ocr_word("Categories", 20, 280),
     _ocr_word("Library", 20, 360), _ocr_word("Updates", 20, 440),
+    _ocr_word("Flathub", 20, 520), _ocr_word("apps", 300, 320),
+    _ocr_word("Amberol", 400, 400),
+    _ocr_word("io.bassi.Amberol", 400, 650),
     _ocr_word("Search", 400, 95), _ocr_word("Internet", 300, 300),
     _ocr_word("Featured", 300, 250), _ocr_word("packages", 300, 350),
     _ocr_word("View", 300, 500), _ocr_word("make", 400, 400),
@@ -883,24 +895,47 @@ class GnomeTests(unittest.TestCase):
         self.assertEqual(vm.keys, ["ret", "ret"])
 
     def test_gnome_extras(self):
-        vm = FakeVM(run_script=["Type=wayland\n", "@as []\n"])
+        # ding is enabled for the live user only (installer desktop
+        # icon, faseela-repo PR #423) and is the only extension on.
+        vm = FakeVM(run_script=["Type=wayland\n",
+                                "['ding@rastersoft.com']\n"])
         driver.test_gnome_extras(vm)
         self.assertTrue(self._check("session type is wayland", vm)["ok"])
         self.assertTrue(
-            self._check("no shell extensions enabled by default",
+            self._check("only ding shell extension enabled by default",
                         vm)["ok"])
 
     def test_gnome_extras_x11_session_fails(self):
-        vm = FakeVM(run_script=["Type=x11\n", "@as []\n"])
+        vm = FakeVM(run_script=["Type=x11\n",
+                                "['ding@rastersoft.com']\n"])
         driver.test_gnome_extras(vm)
         self.assertFalse(self._check("session type is wayland", vm)["ok"])
 
-    def test_gnome_extras_extension_enabled_fails(self):
-        vm = FakeVM(run_script=["Type=wayland\n",
-                                "@as ['dash-to-dock@micxgx.gmail.com']\n"])
+    def test_gnome_extras_no_extension_fails(self):
+        # No ding: the live-only autostart did not run, so the
+        # installer desktop icon would be missing.
+        vm = FakeVM(run_script=["Type=wayland\n", "@as []\n"])
         driver.test_gnome_extras(vm)
         self.assertFalse(
-            self._check("no shell extensions enabled by default",
+            self._check("only ding shell extension enabled by default",
+                        vm)["ok"])
+
+    def test_gnome_extras_extension_enabled_fails(self):
+        vm = FakeVM(run_script=["Type=wayland\n",
+                                "['dash-to-dock@micxgx.gmail.com']\n"])
+        driver.test_gnome_extras(vm)
+        self.assertFalse(
+            self._check("only ding shell extension enabled by default",
+                        vm)["ok"])
+
+    def test_gnome_extras_ding_plus_other_extension_fails(self):
+        vm = FakeVM(run_script=[
+            "Type=wayland\n",
+            "['ding@rastersoft.com', "
+            "'dash-to-dock@micxgx.gmail.com']\n"])
+        driver.test_gnome_extras(vm)
+        self.assertFalse(
+            self._check("only ding shell extension enabled by default",
                         vm)["ok"])
 
     def test_full_gnome_flow(self):
@@ -942,11 +977,16 @@ class GnomeTests(unittest.TestCase):
              "store updates page",
              "store update applies",
              "store remove completes",
+             "store flathub catalog loads",
+             "store flathub search finds app",
+             "store flathub detail opens",
+             "store flathub install completes",
+             "store flathub remove completes",
              "PAM gdm-password service exists (nullok)",
              "lock screen paints",
              "lock screen unlocks with password",
              "session type is wayland",
-             "no shell extensions enabled by default"])
+             "only ding shell extension enabled by default"])
         self.assertTrue(all(c["ok"] for c in vm.checks))
         # Two Enters at the greeter; Escape closes the overview for
         # the plain-desktop shot and before each app launch; a Shift
@@ -960,16 +1000,18 @@ class GnomeTests(unittest.TestCase):
                                    "esc", "esc", "esc", "esc", "esc",
                                    "esc", "esc", "esc",
                                    "ctrl-a", "ctrl-a", "esc", "ctrl-a",
+                                   "ctrl-a",
                                    "shift", "ret", "ret"])
         self.assertEqual(vm.typed, ["make", "make", "faseela-store",
-                                    "make", driver._GNOME_LOCK_PASSWORD])
+                                    "make", "Amberol",
+                                    driver._GNOME_LOCK_PASSWORD])
         # Store E2E clicks: nav, group, Home+search, result, detail
         # Install, plan Install, Library, filter, Updates,
         # Home+search, result, detail Update, plan Update,
         # Home+search, result, detail Remove, plan Remove.
         # (Search goes Home first: typing on Updates does not
         # navigate to results, GUI 49030711730.)
-        self.assertEqual(len(vm.clicks), 21)
+        self.assertEqual(len(vm.clicks), 28)
         self.assertEqual(vm.shots, ["greeter", "plain-desktop",
                                     "before-app-nautilus", "app-nautilus",
                                     "before-app-kgx", "app-kgx",
@@ -1041,6 +1083,25 @@ class GnomeTests(unittest.TestCase):
                                     "store-e2e-remove-plan",
                                     "store-e2e-remove-plan-after",
                                     "store-e2e-remove-done",
+                                    "store-flathub-nav-flathub",
+                                    "store-flathub-nav-flathub-after",
+                                    "store-flathub-catalog",
+                                    "store-flathub-search-box",
+                                    "store-flathub-search-box-after",
+                                    "store-flathub-search-results",
+                                    "store-flathub-search-result",
+                                    "store-flathub-search-result-after",
+                                    "store-flathub-detail",
+                                    "store-flathub-install-button",
+                                    "store-flathub-install-button-after",
+                                    "store-flathub-install-plan",
+                                    "store-flathub-install-plan-after",
+                                    "store-flathub-install-done",
+                                    "store-flathub-remove-button",
+                                    "store-flathub-remove-button-after",
+                                    "store-flathub-remove-plan",
+                                    "store-flathub-remove-plan-after",
+                                    "store-flathub-remove-done",
                                     "before-lock", "lock-screen",
                                     "after-unlock"])
         joined = "\n".join(vm.commands)
@@ -3618,6 +3679,23 @@ class GuestMemFloorTests(unittest.TestCase):
         with mock.patch.dict("os.environ", {}, clear=True):
             self.assertEqual(driver._guest_mem(), 2048)
 
+    def test_gnome_defaults_to_8192(self):
+        # GUI 49114898646: the live overlay is a tmpfs capped at
+        # half of RAM, and the store E2E installs a Flathub app +
+        # GNOME runtime into it; 2048 MiB left ~525 MiB free and
+        # the install died on space + OOM.
+        with mock.patch.dict("os.environ", {}, clear=True):
+            self.assertEqual(driver._guest_mem("iso-gnome"), 8192)
+            self.assertEqual(driver._guest_mem("iso-kde"), 2048)
+
+    def test_gnome_below_floor_is_raised(self):
+        with mock.patch.dict("os.environ", {"QEMU_MEM": "2048"}):
+            self.assertEqual(driver._guest_mem("iso-gnome"), 8192)
+
+    def test_gnome_above_floor_unchanged(self):
+        with mock.patch.dict("os.environ", {"QEMU_MEM": "8192"}):
+            self.assertEqual(driver._guest_mem("iso-gnome"), 8192)
+
 
 class StoreE2ETests(unittest.TestCase):
     """OCR label location + fail-soft cascade for store_e2e_checks."""
@@ -3664,10 +3742,104 @@ class StoreE2ETests(unittest.TestCase):
                 mock.patch.object(driver.time, "monotonic", clock):
             vm = NoNetVM()
             driver.store_e2e_checks(vm, "wayland-0")
-        self.assertEqual(len(vm.checks), 9)
+        self.assertEqual(len(vm.checks), 14)
         self.assertTrue(all(not c["ok"] for c in vm.checks))
         self.assertIn("network", vm.checks[0]["detail"])
         self.assertEqual(vm.clicks, [])
+
+    def test_flathub_catalog_error_fails_honestly(self):
+        # No catalog (offline / missing remote): the error state
+        # fails the catalog check and cascades, never skips.
+        words = [_ocr_word("Flathub", 20, 520),
+                 _ocr_word("Couldn't", 300, 300),
+                 _ocr_word("load", 400, 300),
+                 _ocr_word("Flathub", 460, 300)]
+        recorded = []
+        def record(name, ok, detail):
+            recorded.append((name, ok, detail))
+            return ok
+        with mock.patch.object(driver.time, "sleep", lambda _s: None), \
+                mock.patch.object(driver, "ocr_words",
+                                  return_value=words):
+            vm = GnomeFakeVM()
+            driver._store_flathub_checks(vm, record)
+        self.assertEqual(len(recorded), 5)
+        self.assertTrue(all(not ok for _n, ok, _d in recorded))
+        self.assertIn("catalog error state", recorded[0][2])
+        self.assertIn("store-flathub-catalog", vm.shots)
+        self.assertEqual(vm.typed, [])
+
+    def test_flathub_missing_flatpak_fails_honestly(self):
+        class NoFlatpakVM(GnomeFakeVM):
+            def run(self, cmd, timeout=60):
+                if "flatpak list" in cmd:
+                    self.commands.append(cmd)
+                    return 0, "flatpak: not found\nFLATPAK_RC=127\n"
+                return super().run(cmd, timeout)
+        recorded = []
+        def record(name, ok, detail):
+            recorded.append((name, ok, detail))
+            return ok
+        vm = NoFlatpakVM()
+        driver._store_flathub_checks(vm, record)
+        self.assertEqual(len(recorded), 5)
+        self.assertTrue(all(not ok for _n, ok, _d in recorded))
+        self.assertIn("flatpak state probe failed", recorded[0][2])
+        self.assertEqual(vm.clicks, [])
+
+    def test_flathub_probe_timeout_fails_honestly(self):
+        # GUI 49114898646: `flatpak list` timed out after 120 s
+        # and the GuiTestError escaped as a harness infra error,
+        # masking the install/remove checks. A probe timeout is
+        # a check failure with a reason, never an exception.
+        class SlowFlatpakVM(GnomeFakeVM):
+            def run(self, cmd, timeout=60):
+                if "flatpak list" in cmd:
+                    self.commands.append(cmd)
+                    raise driver.GuiTestError(
+                        "command timed out after 120s: flatpak list")
+                return super().run(cmd, timeout)
+        recorded = []
+        def record(name, ok, detail):
+            recorded.append((name, ok, detail))
+            return ok
+        vm = SlowFlatpakVM()
+        driver._store_flathub_checks(vm, record)
+        self.assertEqual(len(recorded), 5)
+        self.assertTrue(all(not ok for _n, ok, _d in recorded))
+        self.assertIn("flatpak state probe failed", recorded[0][2])
+        self.assertIn("timed out", recorded[0][2])
+        self.assertEqual(vm.clicks, [])
+
+    def test_flathub_wrong_detail_app_fails_honestly(self):
+        # GUI 49114898646: searching "Calculator" opened Uno
+        # Calculator while the detail check claimed the intended
+        # app. The detail page's Application ID is OCR-verified
+        # before Install; a wrong card fails, never installs.
+        def fake_ocr(vm, shot_name):
+            if "detail" in shot_name:
+                return [_ocr_word("Additional", 300, 600),
+                        _ocr_word("uno.platform.uno-calculator",
+                                  400, 650)]
+            return list(STORE_OCR_WORDS)
+        recorded = []
+        def record(name, ok, detail):
+            recorded.append((name, ok, detail))
+            return ok
+        with mock.patch.object(driver.time, "sleep", lambda _s: None), \
+                mock.patch.object(driver, "ocr_words",
+                                  side_effect=fake_ocr):
+            vm = GnomeFakeVM()
+            driver._store_flathub_checks(vm, record)
+        self.assertEqual(len(recorded), 5)
+        self.assertTrue(recorded[0][1])   # catalog loads
+        self.assertTrue(recorded[1][1])   # search finds app
+        self.assertFalse(recorded[2][1])  # detail opens
+        self.assertIn("wrong app", recorded[2][2])
+        self.assertIn(driver.FLATHUB_E2E_APP_ID, recorded[2][2])
+        self.assertFalse(recorded[3][1])  # install not attempted
+        self.assertFalse(recorded[4][1])  # remove not attempted
+        self.assertEqual(vm.typed, [driver.FLATHUB_E2E_SEARCH])
 
 
 class SwayPolkitFakeVM(FakeVM):
