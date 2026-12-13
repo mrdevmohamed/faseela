@@ -577,7 +577,7 @@ class GnomeFakeVM(FakeVM):
             queue = getattr(self, "_flatpak_queue", None)
             if queue is None:
                 queue = self._flatpak_queue = [
-                    "", "org.gnome.Calculator\n", ""]
+                    "", "io.bassi.Amberol\n", ""]
             ids = queue.pop(0) if len(queue) > 1 else queue[0]
             return 0, ids + "FLATPAK_RC=0\n"
         if "command -v make" in cmd:
@@ -751,7 +751,8 @@ STORE_OCR_WORDS = [
     _ocr_word("Home", 20, 200), _ocr_word("Categories", 20, 280),
     _ocr_word("Library", 20, 360), _ocr_word("Updates", 20, 440),
     _ocr_word("Flathub", 20, 520), _ocr_word("apps", 300, 320),
-    _ocr_word("Calculator", 400, 400),
+    _ocr_word("Amberol", 400, 400),
+    _ocr_word("io.bassi.Amberol", 400, 650),
     _ocr_word("Search", 400, 95), _ocr_word("Internet", 300, 300),
     _ocr_word("Featured", 300, 250), _ocr_word("packages", 300, 350),
     _ocr_word("View", 300, 500), _ocr_word("make", 400, 400),
@@ -979,7 +980,7 @@ class GnomeTests(unittest.TestCase):
                                    "ctrl-a",
                                    "shift", "ret", "ret"])
         self.assertEqual(vm.typed, ["make", "make", "faseela-store",
-                                    "make", "Calculator",
+                                    "make", "Amberol",
                                     driver._GNOME_LOCK_PASSWORD])
         # Store E2E clicks: nav, group, Home+search, result, detail
         # Install, plan Install, Library, filter, Updates,
@@ -3655,6 +3656,23 @@ class GuestMemFloorTests(unittest.TestCase):
         with mock.patch.dict("os.environ", {}, clear=True):
             self.assertEqual(driver._guest_mem(), 2048)
 
+    def test_gnome_defaults_to_4096(self):
+        # GUI 49114898646: the live overlay is a tmpfs capped at
+        # half of RAM, and the store E2E installs a Flathub app +
+        # GNOME runtime into it; 2048 MiB left ~525 MiB free and
+        # the install died on space + OOM.
+        with mock.patch.dict("os.environ", {}, clear=True):
+            self.assertEqual(driver._guest_mem("iso-gnome"), 4096)
+            self.assertEqual(driver._guest_mem("iso-kde"), 2048)
+
+    def test_gnome_below_floor_is_raised(self):
+        with mock.patch.dict("os.environ", {"QEMU_MEM": "2048"}):
+            self.assertEqual(driver._guest_mem("iso-gnome"), 4096)
+
+    def test_gnome_above_floor_unchanged(self):
+        with mock.patch.dict("os.environ", {"QEMU_MEM": "8192"}):
+            self.assertEqual(driver._guest_mem("iso-gnome"), 8192)
+
 
 class StoreE2ETests(unittest.TestCase):
     """OCR label location + fail-soft cascade for store_e2e_checks."""
@@ -3745,6 +3763,60 @@ class StoreE2ETests(unittest.TestCase):
         self.assertTrue(all(not ok for _n, ok, _d in recorded))
         self.assertIn("flatpak state probe failed", recorded[0][2])
         self.assertEqual(vm.clicks, [])
+
+    def test_flathub_probe_timeout_fails_honestly(self):
+        # GUI 49114898646: `flatpak list` timed out after 120 s
+        # and the GuiTestError escaped as a harness infra error,
+        # masking the install/remove checks. A probe timeout is
+        # a check failure with a reason, never an exception.
+        class SlowFlatpakVM(GnomeFakeVM):
+            def run(self, cmd, timeout=60):
+                if "flatpak list" in cmd:
+                    self.commands.append(cmd)
+                    raise driver.GuiTestError(
+                        "command timed out after 120s: flatpak list")
+                return super().run(cmd, timeout)
+        recorded = []
+        def record(name, ok, detail):
+            recorded.append((name, ok, detail))
+            return ok
+        vm = SlowFlatpakVM()
+        driver._store_flathub_checks(vm, record)
+        self.assertEqual(len(recorded), 5)
+        self.assertTrue(all(not ok for _n, ok, _d in recorded))
+        self.assertIn("flatpak state probe failed", recorded[0][2])
+        self.assertIn("timed out", recorded[0][2])
+        self.assertEqual(vm.clicks, [])
+
+    def test_flathub_wrong_detail_app_fails_honestly(self):
+        # GUI 49114898646: searching "Calculator" opened Uno
+        # Calculator while the detail check claimed the intended
+        # app. The detail page's Application ID is OCR-verified
+        # before Install; a wrong card fails, never installs.
+        def fake_ocr(vm, shot_name):
+            if "detail" in shot_name:
+                return [_ocr_word("Additional", 300, 600),
+                        _ocr_word("uno.platform.uno-calculator",
+                                  400, 650)]
+            return list(STORE_OCR_WORDS)
+        recorded = []
+        def record(name, ok, detail):
+            recorded.append((name, ok, detail))
+            return ok
+        with mock.patch.object(driver.time, "sleep", lambda _s: None), \
+                mock.patch.object(driver, "ocr_words",
+                                  side_effect=fake_ocr):
+            vm = GnomeFakeVM()
+            driver._store_flathub_checks(vm, record)
+        self.assertEqual(len(recorded), 5)
+        self.assertTrue(recorded[0][1])   # catalog loads
+        self.assertTrue(recorded[1][1])   # search finds app
+        self.assertFalse(recorded[2][1])  # detail opens
+        self.assertIn("wrong app", recorded[2][2])
+        self.assertIn(driver.FLATHUB_E2E_APP_ID, recorded[2][2])
+        self.assertFalse(recorded[3][1])  # install not attempted
+        self.assertFalse(recorded[4][1])  # remove not attempted
+        self.assertEqual(vm.typed, [driver.FLATHUB_E2E_SEARCH])
 
 
 class SwayPolkitFakeVM(FakeVM):
