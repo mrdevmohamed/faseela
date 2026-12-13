@@ -944,6 +944,7 @@ jobs:
               case "$base" in
                 faseela-x86_64.iso) what="live ISO without a graphical desktop" ;;
                 faseela-sway-x86_64.iso) what="live ISO with the Sway / Wayland desktop" ;;
+                faseela-hyprland-x86_64.iso) what="live ISO with the Hyprland / Wayland desktop" ;;
                 faseela-*-x86_64.iso)
                   flavor="iso-${base#faseela-}"
                   flavor="${flavor%-x86_64.iso}"
