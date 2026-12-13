@@ -2708,7 +2708,160 @@ def test_x11(vm: VM, flavor: str) -> None:
         test_mate_extras(vm)
 
 
+_CINNAMON_POLKIT_RULE = "/usr/share/polkit-1/rules.d/00-faseela-gui-test.rules"
+
+
+def cinnamon_polkit_check(vm: VM) -> tuple[bool, str]:
+    """Cinnamon's shell polkit agent authenticates with an EMPTY
+    password.
+
+    The shell registers itself as the session's one polkit agent,
+    and upstream js/ui/polkitAuthenticationAgent.js disabled its
+    Authenticate button while the password entry was empty and
+    silently dropped an empty response — so the passwordless live
+    user (empty password by design, PAM polkit-1 is pam_unix
+    nullok) could never authenticate from the dialog; store and
+    Calamares pkexec just hung. faseela-repo patches the agent to
+    keep Authenticate reactive and submit the empty response
+    (PAM still decides on installed systems).
+
+    Prove the whole user path: `pkexec true` launched inside the
+    graphical session (via the shell's own org.Cinnamon.Eval
+    spawnCommandLine, so the subject belongs to the session the
+    agent registered for — a serial-console launch is a different
+    logind session and polkitd would find no agent), the dialog
+    actually painting (screenshot + OCR), Authenticate clicked
+    with the entry left EMPTY, and pkexec's exit status verified
+    from the marker it writes.
+
+    As on Sway (run 49053333828) the shipped live session grants
+    pkexec silently with no dialog, so a temporary rules.d
+    override forces AUTH_ADMIN for org.freedesktop.policykit.exec
+    (00- sorts first, first non-null result wins; removed in
+    `finally`). Unlike Sway no throwaway password is set: the
+    empty password IS the credential under test. A pkexec that
+    exits with no dialog ever seen fails — the dialog painting
+    and accepting the empty submission is the proof."""
+    rc, out = vm.run(
+        "pgrep -x cinnamon >/dev/null && echo shell-yes "
+        "|| echo shell-no", timeout=60)
+    if "shell-yes" not in out:
+        vm.shot("cinnamon-polkit-dialog")
+        return False, ("cinnamon shell (the session polkit agent) "
+                       "not running in the live session")
+    # Evidence: who the subject is and every rule polkitd loaded.
+    vm.run("id; ls -la /etc/polkit-1/rules.d "
+           "/usr/share/polkit-1/rules.d 2>&1; "
+           "grep -R . /etc/polkit-1/rules.d "
+           "/usr/share/polkit-1/rules.d 2>/dev/null; echo rules-end",
+           timeout=60)
+    try:
+        # Temporary AUTH_ADMIN override (see docstring).
+        vm.run(
+            "printf '%s\\n' "
+            "'polkit.addRule(function(action, subject) {' "
+            "'  if (action.id == "
+            "\"org.freedesktop.policykit.exec\") {' "
+            "'    return polkit.Result.AUTH_ADMIN;' "
+            "'  }' "
+            "'});' "
+            f"| timeout 20 doas tee {_CINNAMON_POLKIT_RULE} "
+            ">/dev/null; "
+            f"test -s {_CINNAMON_POLKIT_RULE} && echo rule-set "
+            "|| echo rule-missing", timeout=60)
+        rc, out = vm.run(
+            f"test -s {_CINNAMON_POLKIT_RULE} && echo rule-set "
+            "|| echo rule-missing", timeout=30)
+        if "rule-set" not in out:
+            return False, ("could not install temporary AUTH_ADMIN "
+                           "rule override; shipped rules grant "
+                           "the live user without a dialog")
+        time.sleep(3)  # polkitd rules.d reload (inotify)
+        # Runner script the shell spawns in-session; pkexec stderr
+        # kept for diagnosis (e.g. no agent found).
+        vm.run(
+            "printf '%s\\n' '#!/bin/sh' "
+            "'pkexec true 2>/tmp/cinnamon-polkit.log' "
+            "'echo $? > /tmp/cinnamon-polkit-rc' "
+            "> /tmp/cinnamon-polkit-run.sh; "
+            "chmod +x /tmp/cinnamon-polkit-run.sh; "
+            "rm -f /tmp/cinnamon-polkit-rc /tmp/cinnamon-polkit.log",
+            timeout=60)
+        rc, out = vm.run(
+            GUEST_ENV +
+            "gdbus call --session --dest org.Cinnamon "
+            "--object-path /org/Cinnamon "
+            "--method org.Cinnamon.Eval "
+            "'imports.misc.util.spawnCommandLine("
+            "\"/bin/sh /tmp/cinnamon-polkit-run.sh\")' 2>&1",
+            timeout=60)
+        if "true" not in out:
+            return False, ("could not launch pkexec inside the "
+                           f"Cinnamon session via Eval: "
+                           f"{out.strip()[:200]!r}")
+        # Poll for the dialog: screenshot each round (the artifact
+        # keeps the final frame) and OCR for the Authenticate
+        # button.
+        word = None
+        seen = ""
+        deadline = time.monotonic() + 180
+        while True:
+            vm.shot("cinnamon-polkit-dialog")
+            words = ocr_words(vm, "cinnamon-polkit-dialog")
+            seen = " ".join(w["text"] for w in words)[:300]
+            word = find_word(words, "Authenticate", pick="lowest")
+            if word is not None:
+                break
+            # pkexec finishing with no dialog ever seen is a
+            # silent grant (or no agent), not a pass.
+            rc, out = vm.run("cat /tmp/cinnamon-polkit-rc "
+                             "2>/dev/null; "
+                             "cat /tmp/cinnamon-polkit.log "
+                             "2>/dev/null", timeout=30)
+            if out.strip():
+                return False, (f"pkexec exited with no "
+                               "authentication dialog seen even "
+                               "with AUTH_ADMIN override "
+                               f"(marker/log: {out.strip()[:200]!r}; "
+                               f"ocr: {seen!r})")
+            if time.monotonic() >= deadline:
+                return False, ("authentication dialog never "
+                               "painted within 180s "
+                               f"(ocr: {seen!r})")
+            time.sleep(8)
+        # Click Authenticate with the entry left EMPTY — the
+        # regression being proven is that this was impossible.
+        cx, cy = word["x"] + word["w"] // 2, word["y"] + word["h"] // 2
+        vm.mouse_click(cx, cy)
+        time.sleep(3)
+        vm.shot("cinnamon-polkit-after")
+        deadline = time.monotonic() + 120
+        while True:
+            rc, out = vm.run("cat /tmp/cinnamon-polkit-rc "
+                             "2>/dev/null", timeout=30)
+            if out.strip():
+                ok = out.strip() == "0"
+                return ok, (f"shell agent alive; dialog painted; "
+                            f"clicked Authenticate at ({cx},{cy}) "
+                            f"with empty password; "
+                            f"pkexec rc={out.strip()}")
+            if time.monotonic() >= deadline:
+                vm.shot("cinnamon-polkit-after")
+                return False, ("dialog painted and Authenticate "
+                               "clicked with empty password, but "
+                               "pkexec never exited within 120s "
+                               "(empty submission dropped or "
+                               "rejected?)")
+            time.sleep(8)
+    finally:
+        vm.run(f"timeout 20 doas rm -f {_CINNAMON_POLKIT_RULE}; "
+               "echo cinnamon-polkit-restored", timeout=60)
+
+
 def test_cinnamon_extras(vm: VM) -> None:
+    ok, d = cinnamon_polkit_check(vm)
+    vm.check("cinnamon polkit agent authenticates (empty password)",
+             ok, d)
     # Round-12 root cause: cinnamon 6.6 vs muffin 6.8 symbol error.
     rc, out = vm.run(
         "grep -c 'clutter_allocation_flags_get_type' ~/.xsession-errors "
@@ -5124,12 +5277,13 @@ def main() -> int:
 
     # iso-gnome boots with a NIC + absolute pointer for the store
     # E2E checks (real repository fetches, OCR-located clicks);
-    # iso-sway boots with the pointer only, to click Authenticate
-    # in the polkit dialog; every other flavor keeps -nic none
-    # and no pointer device.
+    # iso-sway and iso-cinnamon boot with the pointer only, to
+    # click Authenticate in the polkit dialog; every other flavor
+    # keeps -nic none and no pointer device.
     vm = VM(args.iso, args.out, accel, mem, cpus,
             network=flavor == "iso-gnome",
-            tablet=flavor in ("iso-gnome", "iso-sway"))
+            tablet=flavor in ("iso-gnome", "iso-sway",
+                              "iso-cinnamon"))
     note = ""
     try:
         vm.start()
