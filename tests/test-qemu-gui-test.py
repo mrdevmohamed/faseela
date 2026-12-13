@@ -3870,6 +3870,46 @@ class QemuCmdTests(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("-qmp") + 1],
                          "unix:/tmp/out/qmp.sock,server,nowait")
 
+    def test_uefi_live_pflash_and_iso_bootindex_1(self):
+        # Install test --firmware uefi, live phase: OVMF pflash
+        # (CODE read-only, VARS writable copy), ISO as ide-cd with
+        # bootindex 1 ahead of the install disk's 2 (OVMF orders by
+        # bootindex; -cdrom carries none).
+        vm = driver.VM(Path("iso/faseela-mate-x86_64.iso"),
+                       Path("/tmp/out"), "kvm", 2048, 2,
+                       disk=Path("install-disk.qcow2"),
+                       firmware="uefi",
+                       ovmf_code=Path("/usr/share/OVMF/OVMF_CODE_4M.fd"),
+                       ovmf_vars=Path("install-disk-ovmf-vars.fd"))
+        cmd = vm._qemu_cmd()
+        self.assertIn("if=pflash,format=raw,readonly=on,"
+                      "file=/usr/share/OVMF/OVMF_CODE_4M.fd", cmd)
+        self.assertIn("if=pflash,format=raw,"
+                      "file=install-disk-ovmf-vars.fd", cmd)
+        self.assertNotIn("-cdrom", cmd)
+        self.assertIn("ide-cd,drive=install-iso,bootindex=1", cmd)
+        self.assertIn("virtio-blk-pci,drive=install-disk,bootindex=2",
+                      cmd)
+
+    def test_uefi_disk_only_boots_disk_first(self):
+        vm = driver.VM(None, Path("/tmp/out"), "kvm", 2048, 2,
+                       disk=Path("install-disk.qcow2"), boot="c",
+                       firmware="uefi",
+                       ovmf_code=Path("/usr/share/OVMF/OVMF_CODE_4M.fd"),
+                       ovmf_vars=Path("install-disk-ovmf-vars.fd"))
+        cmd = vm._qemu_cmd()
+        self.assertIn("virtio-blk-pci,drive=install-disk,bootindex=1",
+                      cmd)
+        self.assertNotIn("ide-cd,drive=install-iso,bootindex=1", cmd)
+
+    def test_uefi_requires_ovmf_paths(self):
+        with self.assertRaises(ValueError):
+            driver.VM(None, Path("/tmp/out"), "kvm", 2048, 2,
+                      firmware="uefi")
+        with self.assertRaises(ValueError):
+            driver.VM(None, Path("/tmp/out"), "kvm", 2048, 2,
+                      firmware="coreboot")
+
     def test_tcg_uses_cpu_max(self):
         vm = driver.VM(Path("iso/x.iso"), Path("/tmp/out"), "tcg",
                        2048, 2)

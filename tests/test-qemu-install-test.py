@@ -120,7 +120,7 @@ SPEC.loader.exec_module(install)
 def extract_plan_python() -> str:
     """The plan job's matrix Python, verbatim from install-test.yml."""
     m = re.search(
-        r"python3 - \"\$INPUT_FLAVORS\" \"\$PRESENT\" >> \"\$GITHUB_OUTPUT\" <<'PY'\n(.*?)\n          PY",
+        r"python3 - \"\$INPUT_FLAVORS\" \"\$PRESENT\" \"\$INPUT_FIRMWARE\" >> \"\$GITHUB_OUTPUT\" <<'PY'\n(.*?)\n          PY",
         WORKFLOW.read_text(encoding="utf-8"), re.S)
     assert m, "plan python block not found in install-test.yml"
     return "\n".join(ln[10:] if ln.startswith(" " * 10) else ln
@@ -1195,7 +1195,7 @@ class PlanMatrixTests(unittest.TestCase):
     """The matrix is built from the artifacts the ISO build run really
     holds (same Bug-1 regression shape as gui-test.yml)."""
 
-    def run_plan(self, requested, present):
+    def run_plan(self, requested, present, firmware="bios"):
         code = extract_plan_python()
         with tempfile.TemporaryDirectory() as tmp:
             summary = Path(tmp) / "summary.md"
@@ -1203,8 +1203,8 @@ class PlanMatrixTests(unittest.TestCase):
             env = {"GITHUB_STEP_SUMMARY": str(summary),
                    "PATH": "/usr/bin:/bin"}
             r = subprocess.run([sys.executable, "-c", code, requested,
-                                present], capture_output=True, text=True,
-                               env=env)
+                                present, firmware],
+                               capture_output=True, text=True, env=env)
         return r
 
     def matrix_of(self, r):
@@ -1239,6 +1239,81 @@ class PlanMatrixTests(unittest.TestCase):
         self.assertIn("unknown flavor(s): iso-xfce", r.stdout + r.stderr)
 
 
+    def firmware_of(self, r):
+        for line in r.stdout.splitlines():
+            if line.startswith("matrix="):
+                return [e["firmware"] for e in
+                        json.loads(line[len("matrix="):])["include"]]
+        return None
+
+    def test_firmware_uefi_matrix(self):
+        r = self.run_plan("iso-mate", "iso-mate", firmware="uefi")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.matrix_of(r), ["iso-mate"])
+        self.assertEqual(self.firmware_of(r), ["uefi"])
+
+    def test_firmware_both_matrix(self):
+        r = self.run_plan("iso-mate", "iso-mate", firmware="both")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.firmware_of(r), ["bios", "uefi"])
+
+    def test_firmware_default_is_bios(self):
+        r = self.run_plan("iso-mate", "iso-mate")
+        self.assertEqual(self.firmware_of(r), ["bios"])
+
+    def test_unknown_firmware_rejected(self):
+        r = self.run_plan("iso-mate", "iso-mate", firmware="coreboot")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("unknown firmware", r.stdout + r.stderr)
+
+
+class OvmfTests(unittest.TestCase):
+    """--firmware uefi OVMF lookup + VARS copy + UEFI boot check."""
+
+    def test_env_override_wins(self):
+        code, vars_ = install.resolve_ovmf(
+            {"OVMF_CODE": "/x/CODE.fd", "OVMF_VARS": "/x/VARS.fd"},
+            exists=lambda p: True)
+        self.assertEqual((str(code), str(vars_)),
+                         ("/x/CODE.fd", "/x/VARS.fd"))
+
+    def test_env_override_missing_fails_loudly(self):
+        with self.assertRaises(install.GuiTestError):
+            install.resolve_ovmf({"OVMF_CODE": "/nope.fd"},
+                                 exists=lambda p: False)
+
+    def test_candidate_fallback(self):
+        present = {"/usr/share/OVMF/OVMF_CODE.fd",
+                   "/usr/share/OVMF/OVMF_VARS.fd"}
+        code, vars_ = install.resolve_ovmf(
+            {}, exists=lambda p: str(p) in present)
+        self.assertEqual(str(code), "/usr/share/OVMF/OVMF_CODE.fd")
+        self.assertEqual(str(vars_), "/usr/share/OVMF/OVMF_VARS.fd")
+
+    def test_no_ovmf_anywhere_raises(self):
+        with self.assertRaises(install.GuiTestError):
+            install.resolve_ovmf({}, exists=lambda p: False)
+
+    def test_vars_copy_beside_disk_fresh_each_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            template = Path(tmp) / "OVMF_VARS.fd"
+            template.write_bytes(b"template")
+            disk = Path(tmp) / "install-disk.qcow2"
+            copy = install.prepare_ovmf_vars(template, disk)
+            self.assertEqual(copy.name, "install-disk-ovmf-vars.fd")
+            copy.write_bytes(b"stale nvram")
+            again = install.prepare_ovmf_vars(template, disk)
+            self.assertEqual(again.read_bytes(), b"template")
+
+    def test_uefi_booted_check(self):
+        vm = FakeVM(run_script=["efi-yes\n64"])
+        install.uefi_booted_check(vm, "live session booted via UEFI")
+        self.assertTrue(vm.checks[-1]["ok"])
+        vm = FakeVM(run_script=["efi-no"])
+        install.uefi_booted_check(vm, "live session booted via UEFI")
+        self.assertFalse(vm.checks[-1]["ok"])
+
+
 class WorkflowTests(unittest.TestCase):
     def test_workflow_triggers_and_job(self):
         text = WORKFLOW.read_text(encoding="utf-8")
@@ -1247,7 +1322,9 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("iso_run_id:", text)
         self.assertIn("timeout-minutes: 240", text)
         self.assertIn("scripts/qemu-install-test.py", text)
-        self.assertIn("install-test-${{ matrix.variant }}", text)
+        self.assertIn("install-test-${{ matrix.variant }}-${{ matrix.firmware }}", text)
+        self.assertIn("--firmware", text)
+        self.assertIn("firmware:", text)
         self.assertIn("Free disk space", text)
         self.assertIn("tesseract-ocr", text)
         self.assertIn("/dev/kvm", text)

@@ -26,6 +26,10 @@ Environment:
     QEMU_CPUS    guest vCPUs (default 2)
     INSTALL_RUN_ID  CI run id of the ISO build, recorded in the verdict
                  (default: $GITHUB_RUN_ID or "local")
+    OVMF_CODE    OVMF firmware image (--firmware uefi only; default:
+                 first existing of the usual /usr/share paths)
+    OVMF_VARS    OVMF variables TEMPLATE (--firmware uefi only; copied
+                 beside the disk, the copy is what QEMU writes)
 
 Design notes — everything here is calibrated on the manual test, not
 guessed:
@@ -122,9 +126,20 @@ guessed:
     unaligned-write rejection on the QEMU 8.2.2 IDE (`-hda`) device
     model (F7 — ext4 remounted the target read-only mid-copy);
     the CLI installed-boot test already uses virtio-blk in CI.
-  * BIOS only in v1: the manual test was BIOS-only QEMU (no OVMF);
-    EFI GRUB install is untested. The CLI installed-boot test
-    already covers EFI for the faseela-install path.
+  * Firmware: BIOS (SeaBIOS) by default, `--firmware uefi` boots
+    OVMF (pflash CODE read-only + a writable VARS copy beside the
+    disk, shared by the live and installed phases so NVRAM persists
+    across the reboot like real hardware; OVMF_CODE / OVMF_VARS env
+    overrides, else the same candidate paths as the CLI
+    installed-boot test, which already covers EFI for the
+    faseela-install path). The hybrid ISO boots under OVMF via its
+    UEFI El Torito image; Calamares' finalize step detects
+    /sys/firmware/efi and installs removable GRUB
+    (--target=x86_64-efi --removable --no-nvram) on the ESP it
+    mounts at /boot/efi, so the installed phase proves the fallback
+    EFI/BOOT/BOOTX64.EFI path with no NVRAM entry. UEFI adds three
+    checks: live session booted via UEFI, installed system booted
+    via UEFI, ESP mounted with the removable GRUB binary.
   * The installed-system keyboard layout is recorded, not gated:
     until faseela-repo PR #326 lands, the installer writes
     00-keyboard.conf (US only), which wins over the session's
@@ -193,6 +208,66 @@ _MNEMONIC_HOLD_MS = 100
 INSTALL_TIMEOUT = 2700     # 45 min: rsync copy of ~5 GB under KVM
 GLOBAL_DEADLINE = 9_000    # ~150 min from driver start
 POWER_MANAGER_WAIT = 150   # mate-power-manager must outlive ~40 s
+
+# OVMF lookup, same candidates as scripts/qemu-installed-boot-test.py
+# (the ovmf package on the CI runner ships the _4M pair; the plain
+# pair is the older layout).
+OVMF_CODE_CANDIDATES = (
+    "/usr/share/OVMF/OVMF_CODE_4M.fd",
+    "/usr/share/OVMF/OVMF_CODE.fd",
+    "/usr/share/edk2/ovmf/OVMF_CODE.fd",
+    "/usr/share/qemu/OVMF_CODE.fd",
+)
+OVMF_VARS_CANDIDATES = (
+    "/usr/share/OVMF/OVMF_VARS_4M.fd",
+    "/usr/share/OVMF/OVMF_VARS.fd",
+    "/usr/share/edk2/ovmf/OVMF_VARS.fd",
+    "/usr/share/qemu/OVMF_VARS.fd",
+)
+
+
+def resolve_ovmf(env: dict, exists=Path.is_file) -> tuple[Path, Path]:
+    """(OVMF_CODE, OVMF_VARS template) for --firmware uefi.
+
+    Env override wins and must exist (a typo must fail loudly, not
+    silently fall back to a different firmware); otherwise the first
+    existing candidate. Raises GuiTestError naming what to install."""
+    def pick(var: str, candidates: tuple) -> Path:
+        explicit = env.get(var)
+        if explicit:
+            if not exists(Path(explicit)):
+                raise GuiTestError(f"{var} does not exist: {explicit}")
+            return Path(explicit)
+        for item in candidates:
+            if exists(Path(item)):
+                return Path(item)
+        raise GuiTestError(
+            f"UEFI test needs OVMF firmware ({var}); install the ovmf "
+            f"package or set {var}")
+    return (pick("OVMF_CODE", OVMF_CODE_CANDIDATES),
+            pick("OVMF_VARS", OVMF_VARS_CANDIDATES))
+
+
+def prepare_ovmf_vars(template: Path, disk: Path) -> Path:
+    """Fresh writable VARS copy beside the disk (outside the artifact
+    dir, like the disk itself). Recreated every run so a stale NVRAM
+    from an earlier run cannot mask a broken install; the SAME copy
+    is then shared by the live and installed phases."""
+    vars_copy = disk.parent / f"{disk.stem}-ovmf-vars.fd"
+    shutil.copyfile(template, vars_copy)
+    return vars_copy
+
+
+def uefi_booted_check(vm: VM, name: str) -> None:
+    """The guest really booted via UEFI (not a SeaBIOS fallback):
+    /sys/firmware/efi only exists on an EFI boot."""
+    rc, out = vm.run(
+        "test -d /sys/firmware/efi && echo efi-yes || echo efi-no; "
+        "cat /sys/firmware/efi/fw_platform_size 2>/dev/null",
+        timeout=60)
+    vm.check(name, "efi-yes" in out,
+             out.replace("\n", " ")[:200])
+
 
 INSTALL_USER = "test"
 INSTALL_PASS = "test"
@@ -1394,7 +1469,7 @@ def disk_login(vm: VM, timeout: int) -> None:
                     password=INSTALL_PASS)
 
 
-def test_installed(vm: VM) -> None:
+def test_installed(vm: VM, firmware: str = "bios") -> None:
     """Checks on the installed system (MATE desktop as `test`)."""
     if not greeter_login_user(vm, INSTALL_USER, INSTALL_PASS):
         return
@@ -1435,6 +1510,20 @@ def test_installed(vm: VM) -> None:
         "2>&1", timeout=60)
     vm.check("installed /boot holds kernel + initramfs + grub.cfg",
              "cannot access" not in out, out.replace("\n", " ")[:200])
+    if firmware == "uefi":
+        # The disk alone booted through OVMF + the removable GRUB
+        # finalize installs (--removable --no-nvram): no NVRAM entry
+        # exists, so reaching here already proves the fallback path;
+        # these two checks pin WHY (EFI boot, ESP + BOOTX64.EFI).
+        uefi_booted_check(vm, "installed system booted via UEFI")
+        rc, out = vm.run(
+            "findmnt -no SOURCE,FSTYPE /boot/efi 2>&1; "
+            "ls -l /boot/efi/EFI/BOOT/BOOTX64.EFI 2>&1", timeout=60)
+        vm.check("ESP mounted at /boot/efi with removable GRUB "
+                 "(EFI/BOOT/BOOTX64.EFI)",
+                 "vfat" in out and "BOOTX64.EFI" in out
+                 and "cannot access" not in out,
+                 out.replace("\n", " ")[:200])
     # Keyboard layout is recorded, not gated (F8: until #326 the
     # installer writes US-only 00-keyboard.conf, which wins over the
     # session's dual-layout config).
@@ -1453,17 +1542,19 @@ def test_installed(vm: VM) -> None:
 def write_install_verdict(vm: VM, iso: Path, sha256: str, run_id: str,
                           disk: Path, started_mono: float,
                           started_wall: float, ok: bool,
-                          note: str = "") -> Path:
+                          note: str = "",
+                          firmware: str = "bios") -> Path:
     out = vm.out
     rows = "\n".join(
         f"| {'✅' if c['ok'] else '❌'} | {c['name']} | {c['detail']} |"
         for c in vm.checks)
     verdict = "PASS ✅" if ok else "FAIL ❌"
-    md = f"""# Install test verdict: {verdict} — iso-mate (Calamares)
+    md = f"""# Install test verdict: {verdict} — iso-mate (Calamares, {firmware})
 
 - ISO: `{iso.name}`
 - sha256: `{sha256}`
 - ISO build run: {run_id}
+- Firmware: {firmware}
 - Disk: `{disk.name}` (thin qcow2, 12G virtual)
 - Acceleration: {vm.accel} (QEMU_MEM={vm.mem} MiB, {vm.cpus} vCPUs)
 - Started: {time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(started_wall))}
@@ -1489,12 +1580,13 @@ def write_install_verdict(vm: VM, iso: Path, sha256: str, run_id: str,
 """
     (out / "verdict.md").write_text(md, encoding="utf-8")
     (out / "checks.json").write_text(
-        json.dumps({"flavor": "iso-mate", "iso": iso.name,
+        json.dumps({"flavor": "iso-mate", "firmware": firmware,
+                    "iso": iso.name,
                     "sha256": sha256, "run_id": run_id,
                     "accel": vm.accel,
                     "verdict": "PASS" if ok else "FAIL",
                     "checks": vm.checks}, indent=2), encoding="utf-8")
-    summary = f"## Install test — iso-mate (Calamares): {verdict}\n\n" \
+    summary = f"## Install test — iso-mate (Calamares, {firmware}): {verdict}\n\n" \
         f"| result | check | detail |\n|---|---|---|\n{rows}\n"
     (out / "summary.md").write_text(summary, encoding="utf-8")
     return out / "verdict.md"
@@ -1507,6 +1599,10 @@ def main() -> int:
     ap.add_argument("--disk", required=True, type=Path,
                     help="thin qcow2 target disk (created if missing)")
     ap.add_argument("--out", required=True, type=Path)
+    ap.add_argument("--firmware", choices=["bios", "uefi"],
+                    default="bios",
+                    help="bios = SeaBIOS (default); uefi = OVMF "
+                         "(EFI GRUB install proof)")
     args = ap.parse_args()
     started_mono = time.monotonic()
     wall_started = time.time()
@@ -1515,8 +1611,8 @@ def main() -> int:
     sha256 = subprocess.run(
         ["sha256sum", str(args.iso)], capture_output=True, text=True,
         check=True).stdout.split()[0]
-    log(f"flavor {args.flavor}, ISO {args.iso.name}, "
-        f"sha256 {sha256[:16]}…")
+    log(f"flavor {args.flavor}, firmware {args.firmware}, "
+        f"ISO {args.iso.name}, sha256 {sha256[:16]}…")
 
     accel = os.environ.get("QEMU_ACCEL", "auto")
     mem = _gui._guest_mem()
@@ -1536,14 +1632,37 @@ def main() -> int:
     else:
         log(f"reusing existing disk {args.disk}")
 
+    # Firmware for both phases. UEFI resolves OVMF before any VM
+    # starts (missing firmware is an infra failure, exit 2, not a
+    # 45-minute install that fails at the disk boot) and prepares
+    # the one writable VARS copy both phases share.
+    fw_kwargs: dict = {"firmware": args.firmware}
+    if args.firmware == "uefi":
+        try:
+            ovmf_code, ovmf_vars_template = resolve_ovmf(os.environ)
+        except GuiTestError as e:
+            print(f"qemu-install-test: {e}", file=sys.stderr)
+            return 2
+        fw_kwargs["ovmf_code"] = ovmf_code
+        fw_kwargs["ovmf_vars"] = prepare_ovmf_vars(
+            ovmf_vars_template, args.disk)
+        log(f"UEFI: OVMF_CODE={ovmf_code}, "
+            f"VARS copy={fw_kwargs['ovmf_vars']}")
+
     # ---- live phase -------------------------------------------------
     checks: list[dict] = []
-    vm = VM(args.iso, args.out, accel, mem, cpus, disk=args.disk)
+    vm = VM(args.iso, args.out, accel, mem, cpus, disk=args.disk,
+            **fw_kwargs)
     note = ""
     try:
         vm.start()
         boot_timeout = (300 if vm.accel == "kvm" else 900)
         wait_login(vm, boot_timeout)
+        if args.firmware == "uefi":
+            # Pin the premise before Calamares runs: finalize picks
+            # the EFI GRUB path from /sys/firmware/efi in the target,
+            # which only exists if the live session itself EFI-booted.
+            uefi_booted_check(vm, "live session booted via UEFI")
         if not greeter_login_x11(vm):
             raise GuiTestError("live greeter login failed")
         _gui._set_screensaver(vm, "iso-mate", False)
@@ -1565,7 +1684,8 @@ def main() -> int:
         vm.check("harness completed without infra error", False, str(e))
         checks = vm.checks
         write_install_verdict(vm, args.iso, sha256, run_id, args.disk,
-                              started_mono, wall_started, False, note)
+                              started_mono, wall_started, False, note,
+                              firmware=args.firmware)
         return 2
     except Exception as e:  # noqa: BLE001 - always write a verdict
         log(f"INFRA (unexpected): {e!r}")
@@ -1573,7 +1693,8 @@ def main() -> int:
         vm.check("harness completed without infra error", False, repr(e))
         checks = vm.checks
         write_install_verdict(vm, args.iso, sha256, run_id, args.disk,
-                              started_mono, wall_started, False, note)
+                              started_mono, wall_started, False, note,
+                              firmware=args.firmware)
         return 2
     finally:
         checks = vm.checks
@@ -1598,7 +1719,7 @@ def main() -> int:
     # are moved up with disk- prefixes before the verdict is written.
     disk_out = args.out / "disk"
     disk_vm = VM(None, disk_out, accel, mem, cpus, disk=args.disk,
-                 boot="c")
+                 boot="c", **fw_kwargs)
     disk_vm.checks = checks
     disk_note = ""
     disk_failed = False
@@ -1612,7 +1733,7 @@ def main() -> int:
         try:
             disk_vm.start()
             disk_login(disk_vm, 300 if disk_vm.accel == "kvm" else 900)
-            test_installed(disk_vm)
+            test_installed(disk_vm, firmware=args.firmware)
         except GuiTestError as e:
             log(f"INFRA (disk phase): {e}")
             disk_vm.check("harness completed without infra error",
@@ -1655,7 +1776,8 @@ def main() -> int:
     disk_vm.out = args.out
     ok = disk_vm.verdict() and not disk_failed
     write_install_verdict(disk_vm, args.iso, sha256, run_id, args.disk,
-                          started_mono, wall_started, ok, disk_note)
+                          started_mono, wall_started, ok, disk_note,
+                          firmware=args.firmware)
     log(f"verdict: {'PASS' if ok else 'FAIL'}")
     return 0 if ok else 1
 
