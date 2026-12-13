@@ -3697,13 +3697,15 @@ class SwayPolkitFakeVM(FakeVM):
             return 0, "sway-polkit-restored"
         if "pw-set" in cmd and "grep -q" in cmd:
             return 0, "pw-set" if self.pw_set else "pw-missing"
+        if "pw-set" in cmd:
+            return 0, "pw-set"
         if "rule-set" in cmd and "test -s" in cmd:
             return 0, "rule-set" if self.rule_set else "rule-missing"
         if "swaymsg exec" in cmd and "pkexec" in cmd:
             self.launched = True
             return 0, ""
         if "cat /tmp/sway-polkit-rc" in cmd:
-            if self.clicks and self.rc_after_click is not None:
+            if self.typed and self.rc_after_click is not None:
                 return 0, self.rc_after_click
             if self.rc_before_dialog is not None:
                 return 0, self.rc_before_dialog
@@ -3836,6 +3838,8 @@ class CinnamonPolkitFakeVM(FakeVM):
         if "cinnamon-polkit-restored" in cmd:
             self.restored = True
             return 0, "cinnamon-polkit-restored"
+        if "pw-set" in cmd:
+            return 0, "pw-set"
         if "rule-set" in cmd and "test -s" in cmd:
             return 0, "rule-set" if self.rule_set else "rule-missing"
         if "org.Cinnamon.Eval" in cmd:
@@ -3843,7 +3847,7 @@ class CinnamonPolkitFakeVM(FakeVM):
             return 0, "(true, '1234')" if self.launch_ok \
                 else "(false, 'error')"
         if "cat /tmp/cinnamon-polkit-rc" in cmd:
-            if self.clicks and self.rc_after_click is not None:
+            if self.typed and self.rc_after_click is not None:
                 return 0, self.rc_after_click
             if self.rc_before_dialog is not None:
                 return 0, self.rc_before_dialog
@@ -3878,10 +3882,11 @@ class CinnamonPolkitTests(unittest.TestCase):
         ok, detail = self._run_check(vm, self.AUTH_WORD)
         self.assertTrue(ok, detail)
         self.assertTrue(vm.launched)
-        # Nothing typed: the empty entry is the credential.
-        self.assertEqual(vm.typed, [])
-        self.assertEqual(vm.clicks, [(755, 430)])
-        self.assertIn("empty password", detail)
+        # Empty submitted first (rejected, dialog stayed), then
+        # the throwaway password typed and authenticated.
+        self.assertEqual(len(vm.typed), 1)
+        self.assertEqual(vm.clicks, [(755, 430), (755, 430)])
+        self.assertIn("empty submission", detail)
         self.assertIn("pkexec rc=0", detail)
         self.assertIn("cinnamon-polkit-dialog", vm.shots)
         self.assertTrue(vm.restored)
