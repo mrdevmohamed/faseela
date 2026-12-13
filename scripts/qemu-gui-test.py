@@ -19,7 +19,7 @@ artifacts.
 Environment:
     QEMU_ACCEL   auto|kvm|tcg (default auto — KVM when /dev/kvm is
                  usable, else TCG; same rule as scripts/qemu-boot-test.sh)
-    QEMU_MEM     guest RAM in MiB (default 2048, 4096 for
+    QEMU_MEM     guest RAM in MiB (default 2048, 8192 for
                  iso-gnome; floored by _guest_mem — see below)
     QEMU_CPUS    guest vCPUs (default 2)
     GUI_RUN_ID   CI run id of the ISO build, recorded in the verdict
@@ -96,9 +96,13 @@ MIN_GUEST_MEM_MIB = 1280
 # the Flathub install started, flatpak refused the runtime delta
 # for lack of space, and the tmpfs pressure OOM-killed session
 # processes until even `flatpak list` timed out (GUI
-# 49114898646). 4096 MiB doubles the overlay to 2048 MiB and
-# leaves RAM headroom for the session beside it.
-GNOME_GUEST_MEM_MIB = 4096
+# 49114898646). 4096 MiB (overlay 2048 MiB) still failed GUI
+# 49135178858: pulling org.gnome.Platform 51 hit flatpak's
+# 500 MiB min-free-space guard with only 14.4 MiB to spare --
+# the session + nawa install + caches eat most of the overlay
+# before Flathub starts. 8192 MiB gives a 4096 MiB overlay,
+# comfortably holding session writes + runtime + guard.
+GNOME_GUEST_MEM_MIB = 8192
 
 
 def _guest_mem(flavor: str | None = None) -> int:
