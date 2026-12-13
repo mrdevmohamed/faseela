@@ -1598,14 +1598,19 @@ class FaseelaStoreCheckTests(unittest.TestCase):
     def test_store_check_in_gui_flows(self):
         import inspect
         for fn in (driver.test_gnome, driver.test_x11,
-                   driver.test_kde, driver.test_cosmic):
+                   driver.test_kde, driver.test_cosmic,
+                   driver.test_sway):
             src = inspect.getsource(fn)
             self.assertIn('"faseela store opens"', src, fn.__name__)
             self.assertIn('"app-faseela-store"', src, fn.__name__)
             self.assertIn('"faseela-store"', src, fn.__name__)
-        for fn in (driver.test_sway, driver.test_nogui):
-            self.assertNotIn("faseela store opens",
-                             inspect.getsource(fn), fn.__name__)
+        # nogui is the only flavor without the store check.
+        self.assertNotIn("faseela store opens",
+                         inspect.getsource(driver.test_nogui),
+                         "test_nogui")
+        # Sway also proves its polkit agent authenticates.
+        self.assertIn('"sway polkit agent authenticates"',
+                      inspect.getsource(driver.test_sway))
 
 
 class KdeTests(unittest.TestCase):
@@ -3659,6 +3664,146 @@ class StoreE2ETests(unittest.TestCase):
         self.assertTrue(all(not c["ok"] for c in vm.checks))
         self.assertIn("network", vm.checks[0]["detail"])
         self.assertEqual(vm.clicks, [])
+
+
+class SwayPolkitFakeVM(FakeVM):
+    """Answers sway_polkit_check probes by command content: agent
+    presence, throwaway-password and AUTH_ADMIN-override setup,
+    the swaymsg pkexec launch, and the rc marker (which only
+    appears after the Authenticate click, unless scripted to
+    appear early / never)."""
+
+    def __init__(self, agent=True, rc_after_click="0",
+                 rc_before_dialog=None, pw_set=True, rule_set=True):
+        super().__init__()
+        self.agent = agent
+        self.rc_after_click = rc_after_click
+        self.rc_before_dialog = rc_before_dialog
+        self.pw_set = pw_set
+        self.rule_set = rule_set
+        self.launched = False
+        self.restored = False
+
+    def run(self, cmd, timeout=60):
+        self.commands.append(cmd)
+        if "authentication-agent-1" in cmd:
+            return 0, "agent-yes" if self.agent else "agent-no"
+        if "sway-polkit-restored" in cmd:
+            self.restored = True
+            return 0, "sway-polkit-restored"
+        if "pw-set" in cmd and "grep -q" in cmd:
+            return 0, "pw-set" if self.pw_set else "pw-missing"
+        if "rule-set" in cmd and "test -s" in cmd:
+            return 0, "rule-set" if self.rule_set else "rule-missing"
+        if "swaymsg exec" in cmd and "pkexec" in cmd:
+            self.launched = True
+            return 0, ""
+        if "cat /tmp/sway-polkit-rc" in cmd:
+            if self.clicks and self.rc_after_click is not None:
+                return 0, self.rc_after_click
+            if self.rc_before_dialog is not None:
+                return 0, self.rc_before_dialog
+            return 0, ""
+        return 0, ""
+
+
+class SwayPolkitTests(unittest.TestCase):
+    """sway_polkit_check: agent alive + throwaway password and
+    AUTH_ADMIN override set up (the shipped live session grants
+    pkexec silently, run 49053333828) + dialog paints + password
+    typed + Authenticate clicked + pkexec rc verified from its
+    marker + setup restored. OCR is stubbed; sleeps are stubbed
+    so the timeout paths run instantly (monotonic still advances
+    via the stub)."""
+
+    AUTH_WORD = [{"text": "Authenticate", "x": 700, "y": 420,
+                  "w": 110, "h": 20, "conf": 90.0}]
+
+    def _run_check(self, vm, words):
+        clock = itertools.count(0, 100)
+        with mock.patch.object(driver, "ocr_words",
+                               return_value=words), \
+                mock.patch.object(driver.time, "sleep",
+                                  lambda s: None), \
+                mock.patch.object(driver.time, "monotonic",
+                                  lambda: next(clock)):
+            return driver.sway_polkit_check(vm)
+
+    def test_authenticates_with_typed_password(self):
+        vm = SwayPolkitFakeVM()
+        ok, detail = self._run_check(vm, self.AUTH_WORD)
+        self.assertTrue(ok, detail)
+        self.assertTrue(vm.launched)
+        self.assertEqual(vm.typed, [driver._SWAY_POLKIT_PASSWORD])
+        self.assertEqual(vm.clicks, [(755, 430)])
+        self.assertIn("pkexec rc=0", detail)
+        self.assertIn("sway-polkit-dialog", vm.shots)
+        # Setup undone: override rule removed, empty passwords back.
+        self.assertTrue(vm.restored)
+        # Diagnostics captured for the serial log.
+        self.assertTrue(any("rules.d" in c for c in vm.commands))
+
+    def test_password_entry_focused_via_label(self):
+        words = self.AUTH_WORD + [
+            {"text": "Password", "x": 500, "y": 380,
+             "w": 80, "h": 20, "conf": 90.0}]
+        vm = SwayPolkitFakeVM()
+        ok, detail = self._run_check(vm, words)
+        self.assertTrue(ok, detail)
+        self.assertEqual(vm.clicks, [(700, 390), (755, 430)])
+        self.assertEqual(vm.typed, [driver._SWAY_POLKIT_PASSWORD])
+
+    def test_password_setup_failure_fails_without_launch(self):
+        vm = SwayPolkitFakeVM(pw_set=False)
+        ok, detail = self._run_check(vm, self.AUTH_WORD)
+        self.assertFalse(ok)
+        self.assertFalse(vm.launched)
+        self.assertIn("throwaway live password", detail)
+        self.assertTrue(vm.restored)
+
+    def test_rule_setup_failure_fails_without_launch(self):
+        vm = SwayPolkitFakeVM(rule_set=False)
+        ok, detail = self._run_check(vm, self.AUTH_WORD)
+        self.assertFalse(ok)
+        self.assertFalse(vm.launched)
+        self.assertIn("AUTH_ADMIN", detail)
+        self.assertTrue(vm.restored)
+
+    def test_missing_agent_fails_without_launching_pkexec(self):
+        vm = SwayPolkitFakeVM(agent=False)
+        ok, detail = self._run_check(vm, self.AUTH_WORD)
+        self.assertFalse(ok)
+        self.assertFalse(vm.launched)
+        self.assertIn("not running", detail)
+
+    def test_dialog_never_paints_fails(self):
+        vm = SwayPolkitFakeVM(rc_after_click=None)
+        ok, detail = self._run_check(vm, [])
+        self.assertFalse(ok)
+        self.assertIn("never painted", detail)
+        self.assertEqual(vm.clicks, [])
+
+    def test_pkexec_without_dialog_is_not_a_pass(self):
+        # Silent grant even with password + override: pkexec exits
+        # before any dialog — the dialog painting is part of the
+        # proof, so this fails (and setup is still restored).
+        vm = SwayPolkitFakeVM(rc_before_dialog="0")
+        ok, detail = self._run_check(vm, [])
+        self.assertFalse(ok)
+        self.assertIn("no authentication dialog", detail)
+        self.assertTrue(vm.restored)
+
+    def test_rejected_password_fails(self):
+        vm = SwayPolkitFakeVM(rc_after_click="126")
+        ok, detail = self._run_check(vm, self.AUTH_WORD)
+        self.assertFalse(ok)
+        self.assertIn("pkexec rc=126", detail)
+
+    def test_wayland_display_discovery(self):
+        vm = FakeVM(run_script=["/run/user/1000/wayland-1\n"])
+        self.assertEqual(driver.sway_wayland_display(vm), "wayland-1")
+        vm = FakeVM(run_script=[""])
+        self.assertEqual(driver.sway_wayland_display(vm), "")
 
 
 class QemuCmdTests(unittest.TestCase):

@@ -817,13 +817,14 @@ class VM:
         # disk the command is exactly the old one.
         self.disk = Path(disk) if disk is not None else None
         self.boot = boot
-        # Store E2E (iso-gnome only, set in main): the store fetches
+        # Store E2E (iso-gnome, set in main): the store fetches
         # groups/packages from the signed remote repository, so its
         # test needs a NIC (user-mode NAT) — every other flavor keeps
         # the historical `-nic none`. The tablet gives an absolute
-        # pointer so mouse_click() can aim at OCR-located labels;
-        # without it QEMU only has the relative PS/2 mouse, whose
-        # libinput acceleration makes coordinates unrepeatable.
+        # pointer so mouse_click() can aim at OCR-located labels
+        # (iso-gnome store E2E, iso-sway polkit dialog); without it
+        # QEMU only has the relative PS/2 mouse, whose libinput
+        # acceleration makes coordinates unrepeatable.
         self.network = network
         self.tablet = tablet
         self._frame_size = (1280, 800)
@@ -4741,6 +4742,195 @@ def swaymsg_answers(vm: VM) -> tuple[bool, str]:
     return "Virtual-1" in out, out.replace("\n", " ")[:200]
 
 
+_SWAY_POLKIT_PASSWORD = "faseelatest1"
+_SWAY_POLKIT_RULE = "/usr/share/polkit-1/rules.d/00-faseela-gui-test.rules"
+
+
+def sway_polkit_check(vm: VM) -> tuple[bool, str]:
+    """The Sway session's polkit agent authenticates a real pkexec.
+
+    Sway shipped with no running authentication agent, so every
+    pkexec from the GUI (store installs, Calamares) failed with no
+    dialog at all. The flavor now autostarts
+    polkit-mate-authentication-agent-1; prove the whole path a user
+    takes: agent process alive in the live session, `pkexec true`
+    launched from the graphical session via swaymsg exec, the
+    authentication dialog actually painting (screenshot + OCR),
+    the password typed and Authenticate clicked, and pkexec's
+    exit status verified from the marker it writes — a dialog
+    that paints but rejects, or an agent that never answers,
+    both fail here.
+
+    Why the setup below (run 49053333828, 16/17): with the live
+    session as shipped, pkexec exited rc=0 with NO dialog ever
+    painting — the passwordless wheel user is granted without
+    interaction (same no-dialog grant the GNOME store E2E saw),
+    so there was no dialog to prove. An installed system prompts
+    for a real password; reproduce that honestly instead of
+    accepting the silent grant as a pass:
+
+    1. Diagnostics first (id + every shipped rules.d file) so the
+       serial log records exactly which rules the ISO carries.
+    2. Give live (and root, the other possible admin identity)
+       a throwaway password via doas chpasswd — the proven
+       gnome_set_live_password pattern — so PAM has a real
+       password to verify, not the nullok empty one.
+    3. Drop a temporary rules.d override returning AUTH_ADMIN
+       for org.freedesktop.policykit.exec. Rules evaluate in
+       filename order, first non-null result wins, so 00- beats
+       the shipped 50-default.rules and any rule granting the
+       wheel group a silent YES. polkitd watches rules.d and
+       reloads on change; the file lives in /usr/share (the
+       directory that exists and is monitored from polkitd
+       start), not /etc.
+
+    Both interventions are undone in `finally` (rule removed,
+    empty passwords restored) so the foot/store/firefox checks
+    after this one see the live session as shipped."""
+    rc, out = vm.run(
+        "pgrep -u live -f '[p]olkit-mate-authentication-agent-1' "
+        ">/dev/null && echo agent-yes || echo agent-no", timeout=60)
+    if "agent-yes" not in out:
+        vm.shot("sway-polkit-dialog")
+        return False, ("polkit-mate-authentication-agent-1 not "
+                       "running in the live session")
+    # Evidence for the root cause, whatever it turns out to be:
+    # who the subject is and every rule polkitd loaded.
+    vm.run("id; ls -la /etc/polkit-1/rules.d "
+           "/usr/share/polkit-1/rules.d 2>&1; "
+           "grep -R . /etc/polkit-1/rules.d "
+           "/usr/share/polkit-1/rules.d 2>/dev/null; echo rules-end",
+           timeout=60)
+    setup_done = True  # restore runs even on partial setup
+    try:
+        # Throwaway password for both possible admin identities
+        # (wheel members; the dialog may default to either), so
+        # whichever the dialog selects, the typed password is
+        # the one PAM verifies.
+        pw = _SWAY_POLKIT_PASSWORD
+        rc, _out = vm.run(
+            f"printf 'live:%s\\nroot:%s\\n' '{pw}' '{pw}' "
+            "| timeout 20 doas chpasswd 2>&1", timeout=60)
+        if rc != 0:
+            rc, _out = vm.run(
+                f"printf 'live:%s\\nroot:%s\\n' '{pw}' '{pw}' "
+                "| timeout 20 su root -c chpasswd 2>&1", timeout=60)
+        rc, out = vm.run(
+            "timeout 20 doas grep -q '^live:\\$' /etc/shadow "
+            "&& echo pw-set || echo pw-missing", timeout=60)
+        if "pw-set" not in out:
+            return False, ("could not set throwaway live password "
+                           f"(chpasswd rc={rc}); dialog proof "
+                           "needs a real password to type")
+        # Temporary AUTH_ADMIN override (see docstring).
+        vm.run(
+            "printf '%s\\n' "
+            "'polkit.addRule(function(action, subject) {' "
+            "'  if (action.id == "
+            "\"org.freedesktop.policykit.exec\") {' "
+            "'    return polkit.Result.AUTH_ADMIN;' "
+            "'  }' "
+            "'});' "
+            f"| timeout 20 doas tee {_SWAY_POLKIT_RULE} >/dev/null; "
+            f"test -s {_SWAY_POLKIT_RULE} && echo rule-set "
+            "|| echo rule-missing", timeout=60)
+        rc, out = vm.run(
+            f"test -s {_SWAY_POLKIT_RULE} && echo rule-set "
+            "|| echo rule-missing", timeout=30)
+        if "rule-set" not in out:
+            return False, ("could not install temporary AUTH_ADMIN "
+                           "rule override; shipped rules grant "
+                           "the live user without a dialog")
+        time.sleep(3)  # polkitd rules.d reload (inotify)
+        vm.run("rm -f /tmp/sway-polkit-rc", timeout=30)
+        vm.run(
+            "export SWAYSOCK=$(ls /run/user/1000/sway-ipc.*.sock "
+            "2>/dev/null | head -n1); "
+            "swaymsg exec \"sh -c 'pkexec true; "
+            "echo \\$? > /tmp/sway-polkit-rc'\"", timeout=60)
+        # Poll for the dialog: screenshot each round (the artifact
+        # keeps the final frame) and OCR for the Authenticate
+        # button.
+        word = None
+        entry = None
+        seen = ""
+        deadline = time.monotonic() + 180
+        while True:
+            vm.shot("sway-polkit-dialog")
+            words = ocr_words(vm, "sway-polkit-dialog")
+            seen = " ".join(w["text"] for w in words)[:300]
+            word = find_word(words, "Authenticate", pick="lowest")
+            if word is not None:
+                entry = find_word(words, "Password", pick="lowest")
+                break
+            # pkexec finishing with no dialog ever seen is a
+            # failure of this check's premise (silent grant),
+            # not a pass: the dialog painting is part of what
+            # is being proven.
+            rc, out = vm.run("cat /tmp/sway-polkit-rc 2>/dev/null",
+                             timeout=30)
+            if out.strip():
+                return False, (f"pkexec exited rc={out.strip()} "
+                               "with no authentication dialog "
+                               "seen even with password + "
+                               f"AUTH_ADMIN override (ocr: {seen!r})")
+            if time.monotonic() >= deadline:
+                return False, ("authentication dialog never "
+                               "painted within 180s "
+                               f"(ocr: {seen!r})")
+            time.sleep(8)
+        # Focus the password entry if its label OCR'd (the entry
+        # sits right of the label), then type the throwaway
+        # password and click Authenticate.
+        if entry is not None:
+            vm.mouse_click(entry["x"] + entry["w"] + 120,
+                           entry["y"] + entry["h"] // 2)
+            time.sleep(1)
+        vm.type_text(_SWAY_POLKIT_PASSWORD)
+        time.sleep(1)
+        vm.shot("sway-polkit-typed")
+        cx, cy = word["x"] + word["w"] // 2, word["y"] + word["h"] // 2
+        vm.mouse_click(cx, cy)
+        time.sleep(3)
+        vm.shot("sway-polkit-after")
+        deadline = time.monotonic() + 120
+        while True:
+            rc, out = vm.run("cat /tmp/sway-polkit-rc 2>/dev/null",
+                             timeout=30)
+            if out.strip():
+                ok = out.strip() == "0"
+                return ok, (f"agent alive; dialog painted; typed "
+                            f"password and clicked Authenticate "
+                            f"at ({cx},{cy}); "
+                            f"pkexec rc={out.strip()}")
+            if time.monotonic() >= deadline:
+                vm.shot("sway-polkit-after")
+                return False, ("dialog painted, password typed "
+                               "and Authenticate clicked, but "
+                               "pkexec never exited within 120s "
+                               "(password rejected?)")
+            time.sleep(8)
+    finally:
+        if setup_done:
+            # Restore the live session as shipped: no override
+            # rule, empty passwords again.
+            vm.run(f"timeout 20 doas rm -f {_SWAY_POLKIT_RULE}; "
+                   "timeout 20 doas usermod -p '' live; "
+                   "timeout 20 doas usermod -p '' root; "
+                   "echo sway-polkit-restored", timeout=60)
+
+
+def sway_wayland_display(vm: VM) -> str:
+    """The live Sway session's Wayland socket name (wayland-1 for
+    wlroots normally), or "" when no socket exists."""
+    rc, out = vm.run(
+        "ls /run/user/1000/wayland-[0-9] 2>/dev/null | head -n1",
+        timeout=60)
+    name = out.strip().splitlines()[-1].rsplit("/", 1)[-1] \
+        if out.strip() else ""
+    return name if name.startswith("wayland-") else ""
+
+
 def test_sway(vm: VM) -> None:
     # No greeter: log in on the VGA tty1 and run start-sway there, while
     # the serial console stays free as the command shell.
@@ -4782,6 +4972,11 @@ def test_sway(vm: VM) -> None:
     ok, d = network_check(vm, "iso-sway")
     vm.check("NetworkManager active + enabled, networkd inactive", ok, d)
 
+    # Polkit: the agent must authenticate a real pkexec from the
+    # graphical session (store installs / Calamares depend on it).
+    ok, d = sway_polkit_check(vm)
+    vm.check("sway polkit agent authenticates", ok, d)
+
     # Terminal text must render as glyphs (round-12 FAIL: solid blocks).
     vm.run("export SWAYSOCK=$(ls /run/user/1000/sway-ipc.*.sock "
            "2>/dev/null | head -n1); swaymsg exec foot", timeout=60)
@@ -4810,6 +5005,18 @@ def test_sway(vm: VM) -> None:
                  True,
                  f"top-strip distinct colours={strip['distinct']} "
                  f"(round 12 empty bar: 3-5)")
+
+    # Faseela Store ships in every flavor (faseela-repo PR #406);
+    # Sway was the one desktop flavor without an opens check. egui
+    # app, exec'd bare into the session like Cosmic/KDE; process
+    # alive + shot. Closed again afterwards so its tile does not
+    # shrink the Firefox window judged below.
+    ok, d = launch_wayland_app(vm, "faseela-store", "faseela-store",
+                               "app-faseela-store",
+                               display=sway_wayland_display(vm))
+    vm.check("faseela store opens", ok, d)
+    vm.run("pkill -x faseela-store; sleep 2; echo store-closed",
+           timeout=60)
 
     # Firefox last (round 12 attempt 2 died here; attempt 3 survived).
     vm.run("export SWAYSOCK=$(ls /run/user/1000/sway-ipc.*.sock "
@@ -4917,10 +5124,12 @@ def main() -> int:
 
     # iso-gnome boots with a NIC + absolute pointer for the store
     # E2E checks (real repository fetches, OCR-located clicks);
-    # every other flavor keeps -nic none and no pointer device.
+    # iso-sway boots with the pointer only, to click Authenticate
+    # in the polkit dialog; every other flavor keeps -nic none
+    # and no pointer device.
     vm = VM(args.iso, args.out, accel, mem, cpus,
             network=flavor == "iso-gnome",
-            tablet=flavor == "iso-gnome")
+            tablet=flavor in ("iso-gnome", "iso-sway"))
     note = ""
     try:
         vm.start()
