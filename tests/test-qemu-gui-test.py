@@ -571,6 +571,15 @@ class GnomeFakeVM(FakeVM):
                        '"installed":{"version":"0.1.0","rel":3},'
                        '"available":{"version":"0.1.0","rel":4}}]}\n'
                        "NAWA_ERR_BEGIN\n")
+        if "flatpak list" in cmd:
+            # Flathub flow queue: pre-check absent, install verify
+            # present, remove verify absent.
+            queue = getattr(self, "_flatpak_queue", None)
+            if queue is None:
+                queue = self._flatpak_queue = [
+                    "", "org.gnome.Calculator\n", ""]
+            ids = queue.pop(0) if len(queue) > 1 else queue[0]
+            return 0, ids + "FLATPAK_RC=0\n"
         if "command -v make" in cmd:
             return 0, "/usr/bin/make"
         if "pkill -x faseela-store" in cmd:
@@ -741,6 +750,8 @@ def _ocr_word(text, x, y):
 STORE_OCR_WORDS = [
     _ocr_word("Home", 20, 200), _ocr_word("Categories", 20, 280),
     _ocr_word("Library", 20, 360), _ocr_word("Updates", 20, 440),
+    _ocr_word("Flathub", 20, 520), _ocr_word("apps", 300, 320),
+    _ocr_word("Calculator", 400, 400),
     _ocr_word("Search", 400, 95), _ocr_word("Internet", 300, 300),
     _ocr_word("Featured", 300, 250), _ocr_word("packages", 300, 350),
     _ocr_word("View", 300, 500), _ocr_word("make", 400, 400),
@@ -942,6 +953,11 @@ class GnomeTests(unittest.TestCase):
              "store updates page",
              "store update applies",
              "store remove completes",
+             "store flathub catalog loads",
+             "store flathub search finds app",
+             "store flathub detail opens",
+             "store flathub install completes",
+             "store flathub remove completes",
              "PAM gdm-password service exists (nullok)",
              "lock screen paints",
              "lock screen unlocks with password",
@@ -960,16 +976,18 @@ class GnomeTests(unittest.TestCase):
                                    "esc", "esc", "esc", "esc", "esc",
                                    "esc", "esc", "esc",
                                    "ctrl-a", "ctrl-a", "esc", "ctrl-a",
+                                   "ctrl-a",
                                    "shift", "ret", "ret"])
         self.assertEqual(vm.typed, ["make", "make", "faseela-store",
-                                    "make", driver._GNOME_LOCK_PASSWORD])
+                                    "make", "Calculator",
+                                    driver._GNOME_LOCK_PASSWORD])
         # Store E2E clicks: nav, group, Home+search, result, detail
         # Install, plan Install, Library, filter, Updates,
         # Home+search, result, detail Update, plan Update,
         # Home+search, result, detail Remove, plan Remove.
         # (Search goes Home first: typing on Updates does not
         # navigate to results, GUI 49030711730.)
-        self.assertEqual(len(vm.clicks), 21)
+        self.assertEqual(len(vm.clicks), 28)
         self.assertEqual(vm.shots, ["greeter", "plain-desktop",
                                     "before-app-nautilus", "app-nautilus",
                                     "before-app-kgx", "app-kgx",
@@ -1041,6 +1059,25 @@ class GnomeTests(unittest.TestCase):
                                     "store-e2e-remove-plan",
                                     "store-e2e-remove-plan-after",
                                     "store-e2e-remove-done",
+                                    "store-flathub-nav-flathub",
+                                    "store-flathub-nav-flathub-after",
+                                    "store-flathub-catalog",
+                                    "store-flathub-search-box",
+                                    "store-flathub-search-box-after",
+                                    "store-flathub-search-results",
+                                    "store-flathub-search-result",
+                                    "store-flathub-search-result-after",
+                                    "store-flathub-detail",
+                                    "store-flathub-install-button",
+                                    "store-flathub-install-button-after",
+                                    "store-flathub-install-plan",
+                                    "store-flathub-install-plan-after",
+                                    "store-flathub-install-done",
+                                    "store-flathub-remove-button",
+                                    "store-flathub-remove-button-after",
+                                    "store-flathub-remove-plan",
+                                    "store-flathub-remove-plan-after",
+                                    "store-flathub-remove-done",
                                     "before-lock", "lock-screen",
                                     "after-unlock"])
         joined = "\n".join(vm.commands)
@@ -3664,9 +3701,49 @@ class StoreE2ETests(unittest.TestCase):
                 mock.patch.object(driver.time, "monotonic", clock):
             vm = NoNetVM()
             driver.store_e2e_checks(vm, "wayland-0")
-        self.assertEqual(len(vm.checks), 9)
+        self.assertEqual(len(vm.checks), 14)
         self.assertTrue(all(not c["ok"] for c in vm.checks))
         self.assertIn("network", vm.checks[0]["detail"])
+        self.assertEqual(vm.clicks, [])
+
+    def test_flathub_catalog_error_fails_honestly(self):
+        # No catalog (offline / missing remote): the error state
+        # fails the catalog check and cascades, never skips.
+        words = [_ocr_word("Flathub", 20, 520),
+                 _ocr_word("Couldn't", 300, 300),
+                 _ocr_word("load", 400, 300),
+                 _ocr_word("Flathub", 460, 300)]
+        recorded = []
+        def record(name, ok, detail):
+            recorded.append((name, ok, detail))
+            return ok
+        with mock.patch.object(driver.time, "sleep", lambda _s: None), \
+                mock.patch.object(driver, "ocr_words",
+                                  return_value=words):
+            vm = GnomeFakeVM()
+            driver._store_flathub_checks(vm, record)
+        self.assertEqual(len(recorded), 5)
+        self.assertTrue(all(not ok for _n, ok, _d in recorded))
+        self.assertIn("catalog error state", recorded[0][2])
+        self.assertIn("store-flathub-catalog", vm.shots)
+        self.assertEqual(vm.typed, [])
+
+    def test_flathub_missing_flatpak_fails_honestly(self):
+        class NoFlatpakVM(GnomeFakeVM):
+            def run(self, cmd, timeout=60):
+                if "flatpak list" in cmd:
+                    self.commands.append(cmd)
+                    return 0, "flatpak: not found\nFLATPAK_RC=127\n"
+                return super().run(cmd, timeout)
+        recorded = []
+        def record(name, ok, detail):
+            recorded.append((name, ok, detail))
+            return ok
+        vm = NoFlatpakVM()
+        driver._store_flathub_checks(vm, record)
+        self.assertEqual(len(recorded), 5)
+        self.assertTrue(all(not ok for _n, ok, _d in recorded))
+        self.assertIn("flatpak state probe failed", recorded[0][2])
         self.assertEqual(vm.clicks, [])
 
 
