@@ -3867,10 +3867,27 @@ class CinnamonPolkitTests(unittest.TestCase):
     AUTH_WORD = [{"text": "Authenticate", "x": 700, "y": 420,
                   "w": 110, "h": 20, "conf": 90.0}]
 
-    def _run_check(self, vm, words):
+    # GUI 49079901379 verbatim OCR of the painted dialog frame:
+    # title + body read fine, but neither the white-on-blue
+    # "Authenticate" label nor the "Password" placeholder ever
+    # OCR'd, so word-only detection polled the full 180 s and
+    # reported "never painted" over a plainly painted dialog.
+    DIALOG_OCR_49079901379 = [
+        {"text": t, "x": 500 + 40 * i, "y": 260, "w": 38,
+         "h": 16, "conf": 80.0}
+        for i, t in enumerate(
+            "Authentication Required Authentication is needed "
+            "to run /usr/bin/true' as the super user".split())]
+    # Blue Authenticate button measured on that run's frame.
+    AUTH_BLOB = {"x": 646, "y": 521, "w": 150, "h": 41,
+                 "cx": 720, "cy": 541, "area": 5639}
+
+    def _run_check(self, vm, words, blob=None):
         clock = itertools.count(0, 100)
         with mock.patch.object(driver, "ocr_words",
                                return_value=words), \
+                mock.patch.object(driver, "find_primary_button",
+                                  return_value=blob), \
                 mock.patch.object(driver.time, "sleep",
                                   lambda s: None), \
                 mock.patch.object(driver.time, "monotonic",
@@ -3938,6 +3955,50 @@ class CinnamonPolkitTests(unittest.TestCase):
         ok, detail = self._run_check(vm, self.AUTH_WORD)
         self.assertFalse(ok)
         self.assertIn("pkexec rc=126", detail)
+
+    def test_dialog_detected_by_markers_and_blue_button(self):
+        # 49079901379 regression: no Authenticate/Password OCR
+        # words at all — markers + blue blob must find the
+        # dialog, click Authenticate empty, focus the entry by
+        # geometry, type, and authenticate.
+        vm = CinnamonPolkitFakeVM()
+        ok, detail = self._run_check(
+            vm, self.DIALOG_OCR_49079901379, blob=self.AUTH_BLOB)
+        self.assertTrue(ok, detail)
+        self.assertEqual(vm.clicks,
+                         [(720, 541), (640, 471), (720, 541)])
+        self.assertEqual(len(vm.typed), 1)
+        self.assertIn("pkexec rc=0", detail)
+        self.assertTrue(vm.restored)
+
+    def test_truncated_title_marker_still_detects(self):
+        words = [{"text": t, "x": 500, "y": 260, "w": 90,
+                  "h": 16, "conf": 70.0}
+                 for t in ("Authentication", "Requir")]
+        vm = CinnamonPolkitFakeVM()
+        ok, detail = self._run_check(vm, words,
+                                     blob=self.AUTH_BLOB)
+        self.assertTrue(ok, detail)
+
+    def test_markers_without_button_never_paints(self):
+        # Dialog text but no clickable Authenticate (no word,
+        # no blue blob): not a usable dialog — honest failure,
+        # no blind clicks.
+        vm = CinnamonPolkitFakeVM(rc_after_click=None)
+        ok, detail = self._run_check(
+            vm, self.DIALOG_OCR_49079901379, blob=None)
+        self.assertFalse(ok)
+        self.assertIn("never painted", detail)
+        self.assertEqual(vm.clicks, [])
+        self.assertTrue(vm.restored)
+
+    def test_blue_blob_without_dialog_text_never_paints(self):
+        # A blue blob alone (browser chrome) is not the dialog.
+        vm = CinnamonPolkitFakeVM(rc_after_click=None)
+        ok, detail = self._run_check(vm, [], blob=self.AUTH_BLOB)
+        self.assertFalse(ok)
+        self.assertIn("never painted", detail)
+        self.assertEqual(vm.clicks, [])
 
 
 class QemuCmdTests(unittest.TestCase):

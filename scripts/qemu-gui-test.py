@@ -2711,6 +2711,60 @@ def test_x11(vm: VM, flavor: str) -> None:
 _CINNAMON_POLKIT_RULE = "/etc/polkit-1/rules.d/00-faseela-gui-test.rules"
 
 
+def _cinnamon_polkit_dialog(vm: VM, shot_name: str,
+                            words: list[dict]):
+    """Locate Cinnamon's polkit dialog in one frame, or None.
+
+    Returns (authenticate_xy, entry_xy) click points. GUI
+    49079901379: the dialog painted plainly (title, Faseela
+    live, empty entry, blue Authenticate) for the full 180 s
+    poll, but detection required the OCR word "Authenticate" —
+    white text on the blue button never OCR'd (the store
+    Install button failure, GUI 49003266616), while the title
+    and body text read fine ("Authentication Required ...
+    as the super user"). So: dialog evidence is any of those
+    OCR markers (prefix-matched, OCR truncates: the failure
+    detail itself cut at "Authentication Requir"), and the
+    button is the blue colour blob (measured 150x41 at
+    (646,521) on that run) with the OCR word as fallback.
+    Markers without a clickable button, or a blue blob with
+    no dialog text (Firefox chrome has blue bits), are not
+    a painted dialog — polling continues and the check still
+    fails honestly if nothing complete ever appears. The
+    entry point is the Password label when OCR'd, else the
+    field geometry above the button (the placeholder text
+    did not OCR on 49079901379 either)."""
+    text = " ".join(_norm_word(w["text"]) for w in words)
+    markers = ("authentication requir" in text
+               or "super user" in text
+               or "faseela live" in text
+               or "authentication is needed" in text)
+    word = find_word(words, "Authenticate", pick="lowest")
+    if word is not None:
+        auth_xy = (word["x"] + word["w"] // 2,
+                   word["y"] + word["h"] // 2)
+        blob = None
+    elif markers:
+        blob = find_primary_button(vm.out / f"{shot_name}.ppm",
+                                   (0, 0, 1280, 800), pick="lowest")
+        if blob is None:
+            return None
+        auth_xy = (blob["cx"], blob["cy"])
+    else:
+        return None
+    entry = find_word(words, "Password", pick="lowest")
+    if entry is not None:
+        entry_xy = (entry["x"] + entry["w"] + 120,
+                    entry["y"] + entry["h"] // 2)
+    elif blob is not None:
+        # Entry field sits one row above the buttons, spanning
+        # the dialog width; its centre is left of the button's.
+        entry_xy = (blob["cx"] - 80, blob["y"] - 50)
+    else:
+        entry_xy = None
+    return auth_xy, entry_xy
+
+
 def cinnamon_polkit_check(vm: VM) -> tuple[bool, str]:
     """Cinnamon's shell polkit agent submits an EMPTY password
     response instead of dropping it.
@@ -2844,19 +2898,25 @@ def cinnamon_polkit_check(vm: VM) -> tuple[bool, str]:
                            f"Cinnamon session via Eval: "
                            f"{out.strip()[:200]!r}")
         # Poll for the dialog: screenshot each round (the artifact
-        # keeps the final frame) and OCR for the Authenticate
-        # button.
-        word = None
-        entry = None
+        # keeps the final frame); detection is OCR markers +
+        # blue-button blob, not the button's own label, which
+        # white-on-blue OCR never read (GUI 49079901379 — see
+        # _cinnamon_polkit_dialog).
+        auth_xy = None
+        entry_xy = None
         seen = ""
         deadline = time.monotonic() + 180
         while True:
             vm.shot("cinnamon-polkit-dialog")
             words = ocr_words(vm, "cinnamon-polkit-dialog")
-            seen = " ".join(w["text"] for w in words)[:300]
-            word = find_word(words, "Authenticate", pick="lowest")
-            if word is not None:
-                entry = find_word(words, "Password", pick="lowest")
+            # Tail, not head: the dialog text OCRs after the
+            # Firefox chrome behind it, and a head-truncated
+            # detail hid the very marker that proved painting.
+            seen = " ".join(w["text"] for w in words)[-300:]
+            found = _cinnamon_polkit_dialog(
+                vm, "cinnamon-polkit-dialog", words)
+            if found is not None:
+                auth_xy, entry_xy = found
                 break
             # pkexec finishing with no dialog ever seen is a
             # silent grant (or no agent), not a pass.
@@ -2885,7 +2945,7 @@ def cinnamon_polkit_check(vm: VM) -> tuple[bool, str]:
         # dialog also stays — so also require the retry state:
         # re-OCR and confirm Authenticate is still offered after
         # the empty attempt, then complete with the password.
-        cx, cy = word["x"] + word["w"] // 2, word["y"] + word["h"] // 2
+        cx, cy = auth_xy
         vm.mouse_click(cx, cy)
         time.sleep(5)
         vm.shot("cinnamon-polkit-empty")
@@ -2897,21 +2957,19 @@ def cinnamon_polkit_check(vm: VM) -> tuple[bool, str]:
                            "must be rejected when a real password "
                            "is set")
         words = ocr_words(vm, "cinnamon-polkit-empty")
-        word2 = find_word(words, "Authenticate", pick="lowest")
-        if word2 is not None:
-            word = word2
-            entry = find_word(words, "Password",
-                              pick="lowest") or entry
+        found = _cinnamon_polkit_dialog(
+            vm, "cinnamon-polkit-empty", words)
+        if found is not None:
+            auth_xy, entry_xy = found[0], found[1] or entry_xy
         # 2) Type the throwaway password and authenticate for
         # real; pkexec rc=0 is the end-to-end proof.
-        if entry is not None:
-            vm.mouse_click(entry["x"] + entry["w"] + 120,
-                           entry["y"] + entry["h"] // 2)
+        if entry_xy is not None:
+            vm.mouse_click(*entry_xy)
             time.sleep(1)
         vm.type_text(pw)
         time.sleep(1)
         vm.shot("cinnamon-polkit-typed")
-        cx, cy = word["x"] + word["w"] // 2, word["y"] + word["h"] // 2
+        cx, cy = auth_xy
         vm.mouse_click(cx, cy)
         time.sleep(3)
         vm.shot("cinnamon-polkit-after")
