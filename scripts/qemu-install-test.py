@@ -26,6 +26,10 @@ Environment:
     QEMU_CPUS    guest vCPUs (default 2)
     INSTALL_RUN_ID  CI run id of the ISO build, recorded in the verdict
                  (default: $GITHUB_RUN_ID or "local")
+    OVMF_CODE    OVMF firmware image (--firmware uefi only; default:
+                 first existing of the usual /usr/share paths)
+    OVMF_VARS    OVMF variables TEMPLATE (--firmware uefi only; copied
+                 beside the disk, the copy is what QEMU writes)
 
 Design notes — everything here is calibrated on the manual test, not
 guessed:
@@ -73,10 +77,15 @@ guessed:
     measured CI fractions survive only as fallbacks, used when the
     frame cannot be read, and the log says which path was taken.
   * The "After:" plan is read off the live frame, not OCR: the plan
-    bar is a long red bar in the lower content area (a red run of
-    at least half the window width on >= 10 consecutive rows), so
-    its presence IS the plan — before a mode is chosen the page
-    holds no red run at all. The old check gated on tesseract
+    bar is a long segmented bar in the lower content area (a run of
+    plan-segment pixels — red and/or orange, see _is_plan_segment —
+    of at least half the window width on >= 10 consecutive rows),
+    so its presence IS the plan — before a mode is chosen the page
+    holds no such run at all. BIOS renders one red segment; UEFI
+    renders a small red EFI segment beside a large orange root
+    segment (runs 49093621618/49095090077: red run 31 px, orange
+    722 px, contiguous 755 px — a red-only detector missed the
+    rendered plan twice). The old check gated on tesseract
     returning the literal "After:" and missed it on run 47985126246
     although the bar was rendered, the radio was clicked, and the
     log recorded the Erase choice. The "Current:" bar is not read:
@@ -122,9 +131,20 @@ guessed:
     unaligned-write rejection on the QEMU 8.2.2 IDE (`-hda`) device
     model (F7 — ext4 remounted the target read-only mid-copy);
     the CLI installed-boot test already uses virtio-blk in CI.
-  * BIOS only in v1: the manual test was BIOS-only QEMU (no OVMF);
-    EFI GRUB install is untested. The CLI installed-boot test
-    already covers EFI for the faseela-install path.
+  * Firmware: BIOS (SeaBIOS) by default, `--firmware uefi` boots
+    OVMF (pflash CODE read-only + a writable VARS copy beside the
+    disk, shared by the live and installed phases so NVRAM persists
+    across the reboot like real hardware; OVMF_CODE / OVMF_VARS env
+    overrides, else the same candidate paths as the CLI
+    installed-boot test, which already covers EFI for the
+    faseela-install path). The hybrid ISO boots under OVMF via its
+    UEFI El Torito image; Calamares' finalize step detects
+    /sys/firmware/efi and installs removable GRUB
+    (--target=x86_64-efi --removable --no-nvram) on the ESP it
+    mounts at /boot/efi, so the installed phase proves the fallback
+    EFI/BOOT/BOOTX64.EFI path with no NVRAM entry. UEFI adds three
+    checks: live session booted via UEFI, installed system booted
+    via UEFI, ESP mounted with the removable GRUB binary.
   * The installed-system keyboard layout is recorded, not gated:
     until faseela-repo PR #326 lands, the installer writes
     00-keyboard.conf (US only), which wins over the session's
@@ -194,6 +214,66 @@ INSTALL_TIMEOUT = 2700     # 45 min: rsync copy of ~5 GB under KVM
 GLOBAL_DEADLINE = 9_000    # ~150 min from driver start
 POWER_MANAGER_WAIT = 150   # mate-power-manager must outlive ~40 s
 
+# OVMF lookup, same candidates as scripts/qemu-installed-boot-test.py
+# (the ovmf package on the CI runner ships the _4M pair; the plain
+# pair is the older layout).
+OVMF_CODE_CANDIDATES = (
+    "/usr/share/OVMF/OVMF_CODE_4M.fd",
+    "/usr/share/OVMF/OVMF_CODE.fd",
+    "/usr/share/edk2/ovmf/OVMF_CODE.fd",
+    "/usr/share/qemu/OVMF_CODE.fd",
+)
+OVMF_VARS_CANDIDATES = (
+    "/usr/share/OVMF/OVMF_VARS_4M.fd",
+    "/usr/share/OVMF/OVMF_VARS.fd",
+    "/usr/share/edk2/ovmf/OVMF_VARS.fd",
+    "/usr/share/qemu/OVMF_VARS.fd",
+)
+
+
+def resolve_ovmf(env: dict, exists=Path.is_file) -> tuple[Path, Path]:
+    """(OVMF_CODE, OVMF_VARS template) for --firmware uefi.
+
+    Env override wins and must exist (a typo must fail loudly, not
+    silently fall back to a different firmware); otherwise the first
+    existing candidate. Raises GuiTestError naming what to install."""
+    def pick(var: str, candidates: tuple) -> Path:
+        explicit = env.get(var)
+        if explicit:
+            if not exists(Path(explicit)):
+                raise GuiTestError(f"{var} does not exist: {explicit}")
+            return Path(explicit)
+        for item in candidates:
+            if exists(Path(item)):
+                return Path(item)
+        raise GuiTestError(
+            f"UEFI test needs OVMF firmware ({var}); install the ovmf "
+            f"package or set {var}")
+    return (pick("OVMF_CODE", OVMF_CODE_CANDIDATES),
+            pick("OVMF_VARS", OVMF_VARS_CANDIDATES))
+
+
+def prepare_ovmf_vars(template: Path, disk: Path) -> Path:
+    """Fresh writable VARS copy beside the disk (outside the artifact
+    dir, like the disk itself). Recreated every run so a stale NVRAM
+    from an earlier run cannot mask a broken install; the SAME copy
+    is then shared by the live and installed phases."""
+    vars_copy = disk.parent / f"{disk.stem}-ovmf-vars.fd"
+    shutil.copyfile(template, vars_copy)
+    return vars_copy
+
+
+def uefi_booted_check(vm: VM, name: str) -> None:
+    """The guest really booted via UEFI (not a SeaBIOS fallback):
+    /sys/firmware/efi only exists on an EFI boot."""
+    rc, out = vm.run(
+        "test -d /sys/firmware/efi && echo efi-yes || echo efi-no; "
+        "cat /sys/firmware/efi/fw_platform_size 2>/dev/null",
+        timeout=60)
+    vm.check(name, "efi-yes" in out,
+             out.replace("\n", " ")[:200])
+
+
 INSTALL_USER = "test"
 INSTALL_PASS = "test"
 INSTALL_NAME = "Test User"
@@ -242,16 +322,20 @@ _RADIO_STRIP_Y1_FRAC = 0.75
 _ERASE_RADIO_FRAC = (0.201, 0.137)
 _USERS_NAME_FRAC = (0.296, 0.096)
 # "After:" plan bar, as fractions of the window rect: on the real
-# 1024x520 CI window (run 47985126246's erase-check.ppm) the bar
-# spans 0.247..0.987 of the window width and 0.737..0.792 of its
-# height, solid (192,57,43) with a highlight to ~(207,105,95), 30
-# rows tall. The scan starts below the radios (0.55) and requires
-# a red run of at least half the window width on >= 10 consecutive
-# rows. Before a mode is chosen the page holds no red run at all
-# (step-partitions-b.ppm: zero red runs in the content area); the
-# small red texts ("delete" in the Erase description, the "Faseela"
-# label swatch) never exceed a 19 px run, so the threshold has an
-# order of magnitude of margin on both sides.
+# 1024x520 CI window (run 47985126246's erase-check.ppm, BIOS) the
+# bar spans 0.247..0.987 of the window width and 0.737..0.792 of
+# its height, solid red (192,57,43) with a highlight to
+# ~(207,105,95), 30 rows tall. UEFI (runs 49093621618 and
+# 49095090077, same window) splits it: a 31 px red EFI segment
+# (512 MiB of 12 GiB) beside a 722 px orange (243,156,31) Faseela
+# segment, contiguous over 755 px on >= 19 rows. The scan starts
+# below the radios (0.55) and requires a plan-segment run (red or
+# orange, _is_plan_segment) of at least half the window width on
+# >= 10 consecutive rows. Before a mode is chosen the page holds
+# no such run at all (step-partitions-b.ppm: longest 1 px); the
+# small red/orange texts and label swatches never exceed a 19 px
+# run, so the threshold has an order of magnitude of margin on
+# both sides.
 _PLAN_BAR_X0_FRAC = 0.19
 _PLAN_BAR_Y0_FRAC = 0.55
 _PLAN_BAR_MIN_WIDTH_FRAC = 0.5
@@ -639,16 +723,26 @@ def _find_erase_radio(ppm: tuple[int, int, bytes] | None,
     return rings[0] if rings else None
 
 
-def _is_plan_red(px: tuple[int, int, int] | None) -> bool:
-    """A pixel of the red "After:" plan bar: Calamares renders the
-    to-be-created partition as a red gradient, solid (192,57,43)
-    with a highlight to ~(207,105,95). Red-dominant with low green
-    and blue separates it from the page (#EFEFEF), the dark-gray
-    "Current:" bar, the gold sidebar, and the yellow warning icon."""
+def _is_plan_segment(px: tuple[int, int, int] | None) -> bool:
+    """A pixel of an "After:" plan-bar segment. Calamares colours
+    each to-be-created partition separately: BIOS shows one red
+    segment, solid (192,57,43) with a highlight to ~(207,105,95);
+    UEFI shows that red for the 512 MiB EFI partition beside an
+    orange (243,156,31, gradient to ~(246,178,81)) Faseela root
+    segment (measured on runs 49093621618/49095090077). Either
+    colour counts, so the segments read as one contiguous run.
+    Both predicates separate from the page (#EFEFEF), the dark-gray
+    "Current:" bar, and the gold sidebar highlight (#EBC156:
+    g=193 and b=86 fail the orange g<190 / r-g>50 bounds); the
+    scan band also starts right of the sidebar and below the
+    yellow warning icon."""
     if px is None:
         return False
     r, g, b = px
-    return r > 120 and g < 110 and b < 110 and r - g > 60 and r - b > 60
+    red = r > 120 and g < 110 and b < 110 and r - g > 60 and r - b > 60
+    orange = r > 200 and 90 < g < 190 and b < 90 and r - g > 50 \
+        and g - b > 50
+    return red or orange
 
 
 def _is_title_dark(px: tuple[int, int, int] | None) -> bool:
@@ -678,15 +772,15 @@ def _dark_pixel_span(ppm: tuple[int, int, bytes], y: int,
     return first, last, count
 
 
-def _longest_red_run(ppm: tuple[int, int, bytes], y: int,
+def _longest_plan_run(ppm: tuple[int, int, bytes], y: int,
                      x0: int, x1: int) -> tuple[int, int]:
-    """The longest run of plan-red pixels on row y between x0 and
-    x1, as (start, length) — (0, 0) when the row holds no red."""
+    """The longest run of plan-segment pixels on row y between x0
+    and x1, as (start, length) — (0, 0) when the row holds none."""
     best_start = best_len = 0
     cur_start: int | None = None
     cur_len = 0
     for x in range(x0, x1 + 1):
-        if _is_plan_red(_ppm_pixel(ppm, x, y)):
+        if _is_plan_segment(_ppm_pixel(ppm, x, y)):
             if cur_start is None:
                 cur_start, cur_len = x, 1
             else:
@@ -702,10 +796,10 @@ def _longest_red_run(ppm: tuple[int, int, bytes], y: int,
 
 def _after_plan_bar(ppm: tuple[int, int, bytes] | None,
                     win: dict) -> tuple[int, int, int, int] | None:
-    """The red "After:" plan bar on the Partitions page as
+    """The segmented "After:" plan bar on the Partitions page as
     (x0, x1, y0, y1), or None when no plan is shown. The bar
-    appears only once a partitioning mode is chosen, so a long red
-    bar in the lower content area IS the plan — no OCR label
+    appears only once a partitioning mode is chosen, so a long
+    plan-segment bar in the lower content area IS the plan — no OCR label
     matching: tesseract never returned the literal "After:" for the
     rendered frame on run 47985126246 although the bar was visible,
     the radio was clicked, and the log recorded the Erase choice.
@@ -719,11 +813,12 @@ def _after_plan_bar(ppm: tuple[int, int, bytes] | None,
     y0 = win["y"] + int(_PLAN_BAR_Y0_FRAC * win["h"])
     y1 = win["y"] + win["h"] - 1
     min_len = int(_PLAN_BAR_MIN_WIDTH_FRAC * win["w"])
-    # Longest run of consecutive rows that each hold a long red run.
+    # Longest run of consecutive rows that each hold a long
+    # plan-segment run.
     band: list[int] | None = None
     cur: list[int] | None = None
     for y in range(y0, y1 + 1):
-        start, length = _longest_red_run(ppm, y, x0, x1)
+        start, length = _longest_plan_run(ppm, y, x0, x1)
         if length >= min_len:
             if cur is None:
                 cur = [y, y, start, start + length - 1]
@@ -1183,7 +1278,7 @@ def walk_wizard(vm: VM) -> bool:
     report = xtest_click(vm, x, y)
     log(f"erase-disk click: {report} ({how})")
     # The "After:" plan bar appears only once a mode is chosen: read
-    # it off the live frame (a long red bar in the lower content
+    # it off the live frame (a long segmented bar in the lower
     # area), not from OCR — the old substring check gated on
     # tesseract returning the literal "After:" and missed it on run
     # 47985126246 although the bar was rendered, the radio was
@@ -1198,7 +1293,7 @@ def walk_wizard(vm: VM) -> bool:
         time.sleep(10)
     vm.check("Erase disk selected (After: plan appears)", chosen,
              report if chosen
-             else f"no red After: plan bar after the click at {x},{y} ({how})")
+             else f"no After: plan bar after the click at {x},{y} ({how})")
     if not chosen:
         return False
     if not _advance(vm, "alt-n", "Users"):
@@ -1394,15 +1489,23 @@ def disk_login(vm: VM, timeout: int) -> None:
                     password=INSTALL_PASS)
 
 
-def test_installed(vm: VM) -> None:
+def test_installed(vm: VM, firmware: str = "bios") -> None:
     """Checks on the installed system (MATE desktop as `test`)."""
     if not greeter_login_user(vm, INSTALL_USER, INSTALL_PASS):
         return
     env = _installed_env(vm)
     _gui._set_screensaver(vm, "iso-mate", False, env)
     desktop_paints(vm, "installed-desktop")
+    # session_procs_alive defaults to user="live" (the GUI test's
+    # session); the installed system has no live user (#338), so the
+    # probes must target the installed user — run 49097372957 failed
+    # this check 33/34 with all four procs "missing" on a healthy
+    # installed desktop for exactly this reason. The BIOS path shares
+    # test_installed, so it carried the same bug since the user
+    # filter landed (f8bc784, after the 31/31 BIOS proof).
     ok, d = session_procs_alive(
-        vm, ["mate-session", "marco", "mate-panel", "caja"])
+        vm, ["mate-session", "marco", "mate-panel", "caja"],
+        user=INSTALL_USER)
     vm.check("installed session processes alive", ok, d)
     ok, d = audio_check(vm, env)
     vm.check("installed audio stack answers (pactl/wpctl)", ok, d)
@@ -1435,6 +1538,20 @@ def test_installed(vm: VM) -> None:
         "2>&1", timeout=60)
     vm.check("installed /boot holds kernel + initramfs + grub.cfg",
              "cannot access" not in out, out.replace("\n", " ")[:200])
+    if firmware == "uefi":
+        # The disk alone booted through OVMF + the removable GRUB
+        # finalize installs (--removable --no-nvram): no NVRAM entry
+        # exists, so reaching here already proves the fallback path;
+        # these two checks pin WHY (EFI boot, ESP + BOOTX64.EFI).
+        uefi_booted_check(vm, "installed system booted via UEFI")
+        rc, out = vm.run(
+            "findmnt -no SOURCE,FSTYPE /boot/efi 2>&1; "
+            "ls -l /boot/efi/EFI/BOOT/BOOTX64.EFI 2>&1", timeout=60)
+        vm.check("ESP mounted at /boot/efi with removable GRUB "
+                 "(EFI/BOOT/BOOTX64.EFI)",
+                 "vfat" in out and "BOOTX64.EFI" in out
+                 and "cannot access" not in out,
+                 out.replace("\n", " ")[:200])
     # Keyboard layout is recorded, not gated (F8: until #326 the
     # installer writes US-only 00-keyboard.conf, which wins over the
     # session's dual-layout config).
@@ -1453,17 +1570,19 @@ def test_installed(vm: VM) -> None:
 def write_install_verdict(vm: VM, iso: Path, sha256: str, run_id: str,
                           disk: Path, started_mono: float,
                           started_wall: float, ok: bool,
-                          note: str = "") -> Path:
+                          note: str = "",
+                          firmware: str = "bios") -> Path:
     out = vm.out
     rows = "\n".join(
         f"| {'✅' if c['ok'] else '❌'} | {c['name']} | {c['detail']} |"
         for c in vm.checks)
     verdict = "PASS ✅" if ok else "FAIL ❌"
-    md = f"""# Install test verdict: {verdict} — iso-mate (Calamares)
+    md = f"""# Install test verdict: {verdict} — iso-mate (Calamares, {firmware})
 
 - ISO: `{iso.name}`
 - sha256: `{sha256}`
 - ISO build run: {run_id}
+- Firmware: {firmware}
 - Disk: `{disk.name}` (thin qcow2, 12G virtual)
 - Acceleration: {vm.accel} (QEMU_MEM={vm.mem} MiB, {vm.cpus} vCPUs)
 - Started: {time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(started_wall))}
@@ -1489,12 +1608,13 @@ def write_install_verdict(vm: VM, iso: Path, sha256: str, run_id: str,
 """
     (out / "verdict.md").write_text(md, encoding="utf-8")
     (out / "checks.json").write_text(
-        json.dumps({"flavor": "iso-mate", "iso": iso.name,
+        json.dumps({"flavor": "iso-mate", "firmware": firmware,
+                    "iso": iso.name,
                     "sha256": sha256, "run_id": run_id,
                     "accel": vm.accel,
                     "verdict": "PASS" if ok else "FAIL",
                     "checks": vm.checks}, indent=2), encoding="utf-8")
-    summary = f"## Install test — iso-mate (Calamares): {verdict}\n\n" \
+    summary = f"## Install test — iso-mate (Calamares, {firmware}): {verdict}\n\n" \
         f"| result | check | detail |\n|---|---|---|\n{rows}\n"
     (out / "summary.md").write_text(summary, encoding="utf-8")
     return out / "verdict.md"
@@ -1507,6 +1627,10 @@ def main() -> int:
     ap.add_argument("--disk", required=True, type=Path,
                     help="thin qcow2 target disk (created if missing)")
     ap.add_argument("--out", required=True, type=Path)
+    ap.add_argument("--firmware", choices=["bios", "uefi"],
+                    default="bios",
+                    help="bios = SeaBIOS (default); uefi = OVMF "
+                         "(EFI GRUB install proof)")
     args = ap.parse_args()
     started_mono = time.monotonic()
     wall_started = time.time()
@@ -1515,8 +1639,8 @@ def main() -> int:
     sha256 = subprocess.run(
         ["sha256sum", str(args.iso)], capture_output=True, text=True,
         check=True).stdout.split()[0]
-    log(f"flavor {args.flavor}, ISO {args.iso.name}, "
-        f"sha256 {sha256[:16]}…")
+    log(f"flavor {args.flavor}, firmware {args.firmware}, "
+        f"ISO {args.iso.name}, sha256 {sha256[:16]}…")
 
     accel = os.environ.get("QEMU_ACCEL", "auto")
     mem = _gui._guest_mem()
@@ -1536,14 +1660,37 @@ def main() -> int:
     else:
         log(f"reusing existing disk {args.disk}")
 
+    # Firmware for both phases. UEFI resolves OVMF before any VM
+    # starts (missing firmware is an infra failure, exit 2, not a
+    # 45-minute install that fails at the disk boot) and prepares
+    # the one writable VARS copy both phases share.
+    fw_kwargs: dict = {"firmware": args.firmware}
+    if args.firmware == "uefi":
+        try:
+            ovmf_code, ovmf_vars_template = resolve_ovmf(os.environ)
+        except GuiTestError as e:
+            print(f"qemu-install-test: {e}", file=sys.stderr)
+            return 2
+        fw_kwargs["ovmf_code"] = ovmf_code
+        fw_kwargs["ovmf_vars"] = prepare_ovmf_vars(
+            ovmf_vars_template, args.disk)
+        log(f"UEFI: OVMF_CODE={ovmf_code}, "
+            f"VARS copy={fw_kwargs['ovmf_vars']}")
+
     # ---- live phase -------------------------------------------------
     checks: list[dict] = []
-    vm = VM(args.iso, args.out, accel, mem, cpus, disk=args.disk)
+    vm = VM(args.iso, args.out, accel, mem, cpus, disk=args.disk,
+            **fw_kwargs)
     note = ""
     try:
         vm.start()
         boot_timeout = (300 if vm.accel == "kvm" else 900)
         wait_login(vm, boot_timeout)
+        if args.firmware == "uefi":
+            # Pin the premise before Calamares runs: finalize picks
+            # the EFI GRUB path from /sys/firmware/efi in the target,
+            # which only exists if the live session itself EFI-booted.
+            uefi_booted_check(vm, "live session booted via UEFI")
         if not greeter_login_x11(vm):
             raise GuiTestError("live greeter login failed")
         _gui._set_screensaver(vm, "iso-mate", False)
@@ -1565,7 +1712,8 @@ def main() -> int:
         vm.check("harness completed without infra error", False, str(e))
         checks = vm.checks
         write_install_verdict(vm, args.iso, sha256, run_id, args.disk,
-                              started_mono, wall_started, False, note)
+                              started_mono, wall_started, False, note,
+                              firmware=args.firmware)
         return 2
     except Exception as e:  # noqa: BLE001 - always write a verdict
         log(f"INFRA (unexpected): {e!r}")
@@ -1573,7 +1721,8 @@ def main() -> int:
         vm.check("harness completed without infra error", False, repr(e))
         checks = vm.checks
         write_install_verdict(vm, args.iso, sha256, run_id, args.disk,
-                              started_mono, wall_started, False, note)
+                              started_mono, wall_started, False, note,
+                              firmware=args.firmware)
         return 2
     finally:
         checks = vm.checks
@@ -1598,7 +1747,7 @@ def main() -> int:
     # are moved up with disk- prefixes before the verdict is written.
     disk_out = args.out / "disk"
     disk_vm = VM(None, disk_out, accel, mem, cpus, disk=args.disk,
-                 boot="c")
+                 boot="c", **fw_kwargs)
     disk_vm.checks = checks
     disk_note = ""
     disk_failed = False
@@ -1612,7 +1761,7 @@ def main() -> int:
         try:
             disk_vm.start()
             disk_login(disk_vm, 300 if disk_vm.accel == "kvm" else 900)
-            test_installed(disk_vm)
+            test_installed(disk_vm, firmware=args.firmware)
         except GuiTestError as e:
             log(f"INFRA (disk phase): {e}")
             disk_vm.check("harness completed without infra error",
@@ -1655,7 +1804,8 @@ def main() -> int:
     disk_vm.out = args.out
     ok = disk_vm.verdict() and not disk_failed
     write_install_verdict(disk_vm, args.iso, sha256, run_id, args.disk,
-                          started_mono, wall_started, ok, disk_note)
+                          started_mono, wall_started, ok, disk_note,
+                          firmware=args.firmware)
     log(f"verdict: {'PASS' if ok else 'FAIL'}")
     return 0 if ok else 1
 

@@ -11,7 +11,10 @@ name: Install test (Calamares, QEMU)
 #   * dispatch: Actions > Install test (Calamares, QEMU) > Run
 #     workflow. Give the Build ISO (CD) run id to test, or leave it
 #     empty for the latest successful run on master. `flavors`
-#     currently accepts only iso-mate (v1 scope).
+#     currently accepts only iso-mate (v1 scope). `firmware` is
+#     bios (default), uefi (OVMF — the EFI GRUB install proof), or
+#     both; automatic runs stay BIOS-only so a release build does
+#     not double this job's ~75 min.
 #   * automatic: runs when Build ISO (CD) finishes successfully on
 #     master, testing the ISO it just built. Report-only: it never
 #     gates a release (like gui-test).
@@ -46,6 +49,11 @@ on:
         description: "Flavors to test, space-separated (v1: only 'iso-mate')"
         type: string
         default: "iso-mate"
+      firmware:
+        description: "Firmware to install under: bios, uefi, or both"
+        type: choice
+        options: [bios, uefi, both]
+        default: bios
   workflow_run:
     workflows: ["Build ISO (CD)"]
     types: [completed]
@@ -75,6 +83,7 @@ jobs:
           EVENT_RUN_ID: ${{ github.event.workflow_run.id }}
           INPUT_RUN_ID: ${{ inputs.iso_run_id }}
           INPUT_FLAVORS: ${{ inputs.flavors }}
+          INPUT_FIRMWARE: ${{ inputs.firmware }}
         run: |
           set -euo pipefail
           if [[ "$EVENT_NAME" == workflow_run ]]; then
@@ -103,7 +112,7 @@ jobs:
             exit 0
           fi
           echo "ISO artifacts in run $RUN_ID: $PRESENT"
-          python3 - "$INPUT_FLAVORS" "$PRESENT" >> "$GITHUB_OUTPUT" <<'PY'
+          python3 - "$INPUT_FLAVORS" "$PRESENT" "$INPUT_FIRMWARE" >> "$GITHUB_OUTPUT" <<'PY'
           import json, os, sys
           flavors = {
               "iso-mate": "faseela-mate-x86_64.iso",
@@ -130,13 +139,22 @@ jobs:
               print(f"::notice::{note}", file=sys.stderr)
               with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as s:
                   s.write(f"### Skipped flavors\n\n{note}\n\n")
-          matrix = {"include": [{"variant": n, "iso": flavors[n]} for n in testable]}
+          firmware_arg = sys.argv[3] if len(sys.argv) > 3 else "bios"
+          firmwares = {"bios": ["bios"], "uefi": ["uefi"],
+                       "both": ["bios", "uefi"]}.get(firmware_arg)
+          if firmwares is None:
+              print(f"::error::unknown firmware: {firmware_arg}; "
+                    "known: bios, uefi, both", file=sys.stderr)
+              sys.exit(1)
+          matrix = {"include": [{"variant": n, "iso": flavors[n],
+                                 "firmware": fw}
+                                for n in testable for fw in firmwares]}
           print("has_iso=" + ("true" if testable else "false"))
           print("matrix=" + json.dumps(matrix, separators=(",", ":")))
           PY
 
   install-test:
-    name: install ${{ matrix.variant }}
+    name: install ${{ matrix.variant }} (${{ matrix.firmware }})
     needs: [plan]
     if: ${{ needs.plan.outputs.has_iso == 'true' }}
     runs-on: ubuntu-24.04
@@ -190,6 +208,7 @@ jobs:
           # never uploaded as an artifact (the driver creates it thin).
           python3 scripts/qemu-install-test.py \
             --flavor "${{ matrix.variant }}" \
+            --firmware "${{ matrix.firmware }}" \
             --iso "iso/${{ matrix.iso }}" \
             --disk install-disk.qcow2 --out install-test
       - name: Verdict in the job summary
@@ -204,7 +223,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: install-test-${{ matrix.variant }}
+          name: install-test-${{ matrix.variant }}-${{ matrix.firmware }}
           path: install-test
           retention-days: 14
 
@@ -245,7 +264,7 @@ jobs:
                   continue
               data = json.loads(cj.read_text(encoding="utf-8"))
               failed = [c["name"] for c in data["checks"] if not c["ok"]]
-              rows.append((data["flavor"], data["verdict"],
+              rows.append((f"{data['flavor']} ({data.get('firmware', 'bios')})", data["verdict"],
                            "; ".join(failed) if failed else
                            f"{len(data['checks'])} checks pass"))
           print("## Install test round — all flavors")

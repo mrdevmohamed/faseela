@@ -802,7 +802,9 @@ class VM:
     def __init__(self, iso: Path | None, out: Path, accel: str, mem: int,
                  cpus: int, disk: Path | None = None,
                  boot: str = "d", network: bool = False,
-                 tablet: bool = False) -> None:
+                 tablet: bool = False, firmware: str = "bios",
+                 ovmf_code: Path | None = None,
+                 ovmf_vars: Path | None = None) -> None:
         self.iso = Path(iso) if iso is not None else None
         self.out = Path(out)
         self.accel = accel
@@ -827,6 +829,23 @@ class VM:
         # acceleration makes coordinates unrepeatable.
         self.network = network
         self.tablet = tablet
+        # Firmware (install test, scripts/qemu-install-test.py
+        # --firmware uefi): "bios" is the historical SeaBIOS default
+        # and changes nothing; "uefi" boots OVMF from pflash — CODE
+        # read-only, VARS a writable copy the caller owns (the same
+        # copy must be passed to the live and installed phases so
+        # NVRAM state persists across the reboot, like real
+        # hardware). The CLI installed-boot test
+        # (scripts/qemu-installed-boot-test.py) already proves this
+        # pflash shape for the faseela-install path.
+        if firmware not in ("bios", "uefi"):
+            raise ValueError(f"firmware must be bios|uefi, got {firmware!r}")
+        if firmware == "uefi" and (ovmf_code is None or ovmf_vars is None):
+            raise ValueError("uefi firmware needs ovmf_code and a "
+                             "writable ovmf_vars copy")
+        self.firmware = firmware
+        self.ovmf_code = Path(ovmf_code) if ovmf_code is not None else None
+        self.ovmf_vars = Path(ovmf_vars) if ovmf_vars is not None else None
         self._frame_size = (1280, 800)
         self.checks: list[dict] = []
         self._proc: subprocess.Popen | None = None
@@ -860,6 +879,12 @@ class VM:
             "-accel", self.accel, "-cpu", cpu,
             "-m", str(self.mem), "-smp", str(self.cpus),
         ]
+        if self.firmware == "uefi":
+            cmd += [
+                "-drive", "if=pflash,format=raw,readonly=on,"
+                f"file={self.ovmf_code}",
+                "-drive", f"if=pflash,format=raw,file={self.ovmf_vars}",
+            ]
         if self.disk is not None:
             # Boot index 2 when the ISO is also present (live session),
             # 1 when the disk boots alone (installed system).
@@ -871,7 +896,20 @@ class VM:
                 f"bootindex={bootindex}",
             ]
         if self.iso is not None:
-            cmd += ["-cdrom", str(self.iso)]
+            if self.firmware == "uefi":
+                # OVMF orders boot devices by bootindex, and -cdrom
+                # carries none: give the ISO an explicit ide-cd with
+                # bootindex 1 (ahead of the install disk's 2), the
+                # same shape as scripts/qemu-installed-boot-test.py.
+                # The hybrid ISO (grub-mkrescue) carries the UEFI
+                # El Torito image OVMF boots from.
+                cmd += [
+                    "-drive", f"file={self.iso},media=cdrom,if=none,"
+                    "id=install-iso",
+                    "-device", "ide-cd,drive=install-iso,bootindex=1",
+                ]
+            else:
+                cmd += ["-cdrom", str(self.iso)]
         if self.tablet:
             cmd += ["-device", "qemu-xhci,id=xhci",
                     "-device", "usb-tablet,bus=xhci.0",

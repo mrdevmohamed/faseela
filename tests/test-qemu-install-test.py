@@ -45,7 +45,8 @@ in a real run:
   screenshot): the fixed target lands ON the radio / inside the
   field, the old target does NOT, and the measured CI fractions
   survive only as fallbacks.
-* Plan detection: the "After:" plan bar is a long red bar, not an
+* Plan detection: the "After:" plan bar is a long segmented bar
+  (red on BIOS; small red EFI + large orange root on UEFI), not an
   OCR substring — run 47985126246 clicked the detected radio and
   the bar rendered, but tesseract never returned "After:" and the
   run failed at exactly that check. AfterPlanTests pins the pixel
@@ -120,7 +121,7 @@ SPEC.loader.exec_module(install)
 def extract_plan_python() -> str:
     """The plan job's matrix Python, verbatim from install-test.yml."""
     m = re.search(
-        r"python3 - \"\$INPUT_FLAVORS\" \"\$PRESENT\" >> \"\$GITHUB_OUTPUT\" <<'PY'\n(.*?)\n          PY",
+        r"python3 - \"\$INPUT_FLAVORS\" \"\$PRESENT\" \"\$INPUT_FIRMWARE\" >> \"\$GITHUB_OUTPUT\" <<'PY'\n(.*?)\n          PY",
         WORKFLOW.read_text(encoding="utf-8"), re.S)
     assert m, "plan python block not found in install-test.yml"
     return "\n".join(ln[10:] if ln.startswith(" " * 10) else ln
@@ -539,6 +540,13 @@ class AfterPlanTests(unittest.TestCase):
     real client rect (129,167,1024,520)."""
 
     PLAN_FIXTURE = REPO / "tests" / "fixtures" / "partitions-after-plan.ppm.gz"
+    # UEFI variant: strip of erase-check.ppm from run 49095090077
+    # (ISO 49089391320), same crop/coords. The plan bar there is a
+    # 31 px red EFI segment + 722 px orange Faseela segment; the
+    # red-only detector reported no plan on runs 49093621618 and
+    # 49095090077 although Erase was selected and Next enabled.
+    UEFI_PLAN_FIXTURE = (REPO / "tests" / "fixtures"
+                         / "partitions-after-plan-uefi.ppm.gz")
     NO_PLAN_FIXTURE = REPO / "tests" / "fixtures" / "partitions-no-plan.ppm.gz"
     STRIP_X, STRIP_Y = 320, 420
     REAL_WIN = {"xid": "400001", "w": 1024, "h": 520, "x": 129, "y": 167,
@@ -556,6 +564,30 @@ class AfterPlanTests(unittest.TestCase):
         self.assertEqual(install._after_plan_bar(ppm, self.REAL_WIN),
                          (381, 1143, 550, 579))
 
+    def test_uefi_frame_reports_plan_bar(self):
+        ppm = self._parsed_canvas(self.UEFI_PLAN_FIXTURE)
+        assert ppm is not None
+        # Bottom clipped by the strip (ends y=600; the live bar
+        # runs to y=610).
+        self.assertEqual(install._after_plan_bar(ppm, self.REAL_WIN),
+                         (388, 1142, 581, 600))
+
+    def test_uefi_segments_read_as_one_run(self):
+        # The mechanism, pinned: on the UEFI frame the red EFI
+        # segment alone is 31 px (why the red-only detector
+        # missed), but red+orange read as one 755 px run; the
+        # gold sidebar highlight is not a plan segment.
+        ppm = self._parsed_canvas(self.UEFI_PLAN_FIXTURE)
+        assert ppm is not None
+        x0 = self.REAL_WIN["x"] + int(0.19 * self.REAL_WIN["w"])
+        x1 = self.REAL_WIN["x"] + self.REAL_WIN["w"] - 1
+        self.assertGreaterEqual(
+            install._longest_plan_run(ppm, 590, x0, x1)[1],
+            int(0.5 * self.REAL_WIN["w"]))
+        self.assertTrue(install._is_plan_segment((192, 57, 43)))
+        self.assertTrue(install._is_plan_segment((243, 156, 31)))
+        self.assertFalse(install._is_plan_segment((235, 193, 86)))
+
     def test_pre_click_frame_reports_no_plan(self):
         ppm = self._parsed_canvas(self.NO_PLAN_FIXTURE)
         assert ppm is not None
@@ -564,10 +596,10 @@ class AfterPlanTests(unittest.TestCase):
     def test_no_frame_is_none(self):
         self.assertIsNone(install._after_plan_bar(None, self.REAL_WIN))
 
-    def test_red_runs_separate_plan_from_noise(self):
+    def test_plan_runs_separate_plan_from_noise(self):
         # The regression's mechanism, pinned: the plan bar's rows
-        # each hold a red run of ~760 px (>= half the window width),
-        # while the no-plan strip holds no red run longer than 1 px
+        # each hold a plan run of ~760 px (>= half the window width),
+        # while the no-plan strip holds no plan run longer than 1 px
         # (the red "delete" in the Erase description sits outside
         # the strip; the "Current:" bar is dark gray, not red).
         ppm = self._parsed_canvas(self.PLAN_FIXTURE)
@@ -575,11 +607,11 @@ class AfterPlanTests(unittest.TestCase):
         x0 = self.REAL_WIN["x"] + int(0.19 * self.REAL_WIN["w"])
         x1 = self.REAL_WIN["x"] + self.REAL_WIN["w"] - 1
         self.assertGreaterEqual(
-            install._longest_red_run(ppm, 552, x0, x1)[1],
+            install._longest_plan_run(ppm, 552, x0, x1)[1],
             int(0.5 * self.REAL_WIN["w"]))
         ppm = self._parsed_canvas(self.NO_PLAN_FIXTURE)
         assert ppm is not None
-        longest = max(install._longest_red_run(ppm, y, x0, x1)[1]
+        longest = max(install._longest_plan_run(ppm, y, x0, x1)[1]
                       for y in range(self.REAL_WIN["y"],
                                      self.REAL_WIN["y"] + self.REAL_WIN["h"]))
         self.assertLess(longest, 50)
@@ -1142,6 +1174,14 @@ class TestInstalledTests(unittest.TestCase):
         probes = [c for c in vm.commands if "ate-power-manager" in c]
         self.assertEqual(len(probes), 1)
         self.assertIn("pgrep -f '[m]ate-power-manager'", probes[0])
+        # Session-process probes must target the installed user:
+        # session_procs_alive defaults to "live", which does not
+        # exist on the installed system (run 49097372957, 33/34).
+        proc_probes = [c for c in vm.commands if "pgrep -u" in c]
+        self.assertEqual(len(proc_probes), 4)
+        for cmd in proc_probes:
+            self.assertIn("pgrep -u test -x", cmd, cmd)
+            self.assertNotIn("pgrep -u live", cmd, cmd)
 
 
 class WaitInstallTests(unittest.TestCase):
@@ -1195,7 +1235,7 @@ class PlanMatrixTests(unittest.TestCase):
     """The matrix is built from the artifacts the ISO build run really
     holds (same Bug-1 regression shape as gui-test.yml)."""
 
-    def run_plan(self, requested, present):
+    def run_plan(self, requested, present, firmware="bios"):
         code = extract_plan_python()
         with tempfile.TemporaryDirectory() as tmp:
             summary = Path(tmp) / "summary.md"
@@ -1203,8 +1243,8 @@ class PlanMatrixTests(unittest.TestCase):
             env = {"GITHUB_STEP_SUMMARY": str(summary),
                    "PATH": "/usr/bin:/bin"}
             r = subprocess.run([sys.executable, "-c", code, requested,
-                                present], capture_output=True, text=True,
-                               env=env)
+                                present, firmware],
+                               capture_output=True, text=True, env=env)
         return r
 
     def matrix_of(self, r):
@@ -1239,6 +1279,81 @@ class PlanMatrixTests(unittest.TestCase):
         self.assertIn("unknown flavor(s): iso-xfce", r.stdout + r.stderr)
 
 
+    def firmware_of(self, r):
+        for line in r.stdout.splitlines():
+            if line.startswith("matrix="):
+                return [e["firmware"] for e in
+                        json.loads(line[len("matrix="):])["include"]]
+        return None
+
+    def test_firmware_uefi_matrix(self):
+        r = self.run_plan("iso-mate", "iso-mate", firmware="uefi")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.matrix_of(r), ["iso-mate"])
+        self.assertEqual(self.firmware_of(r), ["uefi"])
+
+    def test_firmware_both_matrix(self):
+        r = self.run_plan("iso-mate", "iso-mate", firmware="both")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.firmware_of(r), ["bios", "uefi"])
+
+    def test_firmware_default_is_bios(self):
+        r = self.run_plan("iso-mate", "iso-mate")
+        self.assertEqual(self.firmware_of(r), ["bios"])
+
+    def test_unknown_firmware_rejected(self):
+        r = self.run_plan("iso-mate", "iso-mate", firmware="coreboot")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("unknown firmware", r.stdout + r.stderr)
+
+
+class OvmfTests(unittest.TestCase):
+    """--firmware uefi OVMF lookup + VARS copy + UEFI boot check."""
+
+    def test_env_override_wins(self):
+        code, vars_ = install.resolve_ovmf(
+            {"OVMF_CODE": "/x/CODE.fd", "OVMF_VARS": "/x/VARS.fd"},
+            exists=lambda p: True)
+        self.assertEqual((str(code), str(vars_)),
+                         ("/x/CODE.fd", "/x/VARS.fd"))
+
+    def test_env_override_missing_fails_loudly(self):
+        with self.assertRaises(install.GuiTestError):
+            install.resolve_ovmf({"OVMF_CODE": "/nope.fd"},
+                                 exists=lambda p: False)
+
+    def test_candidate_fallback(self):
+        present = {"/usr/share/OVMF/OVMF_CODE.fd",
+                   "/usr/share/OVMF/OVMF_VARS.fd"}
+        code, vars_ = install.resolve_ovmf(
+            {}, exists=lambda p: str(p) in present)
+        self.assertEqual(str(code), "/usr/share/OVMF/OVMF_CODE.fd")
+        self.assertEqual(str(vars_), "/usr/share/OVMF/OVMF_VARS.fd")
+
+    def test_no_ovmf_anywhere_raises(self):
+        with self.assertRaises(install.GuiTestError):
+            install.resolve_ovmf({}, exists=lambda p: False)
+
+    def test_vars_copy_beside_disk_fresh_each_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            template = Path(tmp) / "OVMF_VARS.fd"
+            template.write_bytes(b"template")
+            disk = Path(tmp) / "install-disk.qcow2"
+            copy = install.prepare_ovmf_vars(template, disk)
+            self.assertEqual(copy.name, "install-disk-ovmf-vars.fd")
+            copy.write_bytes(b"stale nvram")
+            again = install.prepare_ovmf_vars(template, disk)
+            self.assertEqual(again.read_bytes(), b"template")
+
+    def test_uefi_booted_check(self):
+        vm = FakeVM(run_script=["efi-yes\n64"])
+        install.uefi_booted_check(vm, "live session booted via UEFI")
+        self.assertTrue(vm.checks[-1]["ok"])
+        vm = FakeVM(run_script=["efi-no"])
+        install.uefi_booted_check(vm, "live session booted via UEFI")
+        self.assertFalse(vm.checks[-1]["ok"])
+
+
 class WorkflowTests(unittest.TestCase):
     def test_workflow_triggers_and_job(self):
         text = WORKFLOW.read_text(encoding="utf-8")
@@ -1247,7 +1362,9 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("iso_run_id:", text)
         self.assertIn("timeout-minutes: 240", text)
         self.assertIn("scripts/qemu-install-test.py", text)
-        self.assertIn("install-test-${{ matrix.variant }}", text)
+        self.assertIn("install-test-${{ matrix.variant }}-${{ matrix.firmware }}", text)
+        self.assertIn("--firmware", text)
+        self.assertIn("firmware:", text)
         self.assertIn("Free disk space", text)
         self.assertIn("tesseract-ocr", text)
         self.assertIn("/dev/kvm", text)
