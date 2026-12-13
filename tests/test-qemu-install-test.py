@@ -1174,6 +1174,14 @@ class TestInstalledTests(unittest.TestCase):
         probes = [c for c in vm.commands if "ate-power-manager" in c]
         self.assertEqual(len(probes), 1)
         self.assertIn("pgrep -f '[m]ate-power-manager'", probes[0])
+        # Session-process probes must target the installed user:
+        # session_procs_alive defaults to "live", which does not
+        # exist on the installed system (run 49097372957, 33/34).
+        proc_probes = [c for c in vm.commands if "pgrep -u" in c]
+        self.assertEqual(len(proc_probes), 4)
+        for cmd in proc_probes:
+            self.assertIn("pgrep -u test -x", cmd, cmd)
+            self.assertNotIn("pgrep -u live", cmd, cmd)
 
 
 class WaitInstallTests(unittest.TestCase):
