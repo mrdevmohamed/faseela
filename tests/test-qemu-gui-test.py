@@ -4032,14 +4032,19 @@ class HyprlandTests(unittest.TestCase):
         self.assertIn('"iso-hyprland"', src)
         self.assertIn("tablet=flavor in", src)
 
-    def test_check_list_is_18_and_matches_flow(self):
+    def test_check_list_is_19_and_matches_flow(self):
         import inspect
-        self.assertEqual(len(driver.HYPRLAND_CHECK_NAMES), 18)
+        self.assertEqual(len(driver.HYPRLAND_CHECK_NAMES), 19)
         src = inspect.getsource(driver.test_hyprland)
         for name in driver.HYPRLAND_CHECK_NAMES:
             if name == "desktop paints":
                 # Recorded by desktop_paints(), not a literal here.
                 self.assertIn("desktop_paints(vm)", src)
+                continue
+            if name == driver.EMOJI_CHECK_NAME:
+                # Recorded via the shared constant (iso-sway too).
+                self.assertIn("EMOJI_CHECK_NAME", src)
+                self.assertIn("color_emoji_check(vm", src)
                 continue
             # The tooling/theme names wrap across source lines;
             # compare on whitespace-normalized source.
@@ -4122,6 +4127,105 @@ class HyprlandTests(unittest.TestCase):
                       driver.wayland_display)
         vm = FakeVM(run_script=["/run/user/1000/wayland-1\n"])
         self.assertEqual(driver.wayland_display(vm), "wayland-1")
+
+
+def _write_ppm(path, w, h, pixel):
+    """Solid-colour P6 PPM; pixel(x, y) -> (r, g, b)."""
+    body = bytearray()
+    for y in range(h):
+        for x in range(w):
+            body += bytes(pixel(x, y))
+    path.write_bytes(f"P6\n{w} {h}\n255\n".encode() + bytes(body))
+
+
+class EmojiFakeVM(FakeVM):
+    """shot('emoji') materialises the scripted after-frame."""
+
+    def __init__(self, run_script, after_pixel):
+        super().__init__(run_script=run_script)
+        self.after_pixel = after_pixel
+
+    def shot(self, name):
+        self.shots.append(name)
+        _write_ppm(self.out / f"{name}.ppm", 64, 64,
+                   self.after_pixel)
+        return {"distinct": 42, "black_pct": 12}
+
+
+class ColorEmojiTests(unittest.TestCase):
+    """Colour-emoji proof (faseela-repo PR #430): fc-match must
+    resolve `emoji` to Noto Color Emoji AND glyphs painted in
+    foot must be coloured. Monochrome glyphs (the bug Jana saw)
+    and a monochrome fc-match resolution both fail; no skip."""
+
+    DARK = (20, 20, 24)
+    YELLOW = (250, 200, 40)   # saturated, like 😀
+    GREY = (210, 210, 210)    # monochrome glyph
+
+    def _vm(self, family, glyph):
+        vm = EmojiFakeVM(
+            [family + "\n"],
+            lambda x, y: glyph if x < 32 else self.DARK)
+        _write_ppm(vm.out / "foot-text.ppm", 64, 64,
+                   lambda x, y: self.DARK)
+        return vm
+
+    def test_color_emoji_passes(self):
+        vm = self._vm("Noto Color Emoji", self.YELLOW)
+        with mock.patch.object(driver.time, "sleep",
+                               lambda s: None):
+            ok, detail = driver.color_emoji_check(vm, "foot-text")
+        self.assertTrue(ok, detail)
+        self.assertIn("fc-match", vm.commands[0])
+        self.assertIn("emoji", vm.commands[0])
+        self.assertIn("emoji", vm.shots)
+        # The typed command is pure ASCII octal escapes (the VGA
+        # keymap cannot type emoji) and decodes to real emoji.
+        typed = vm.typed[0]
+        typed.encode("ascii")
+        self.assertIn("\\360\\237\\230\\200", typed)
+
+    def test_monochrome_glyphs_fail(self):
+        # fc-match fixed but foot still paints B&W: fail.
+        vm = self._vm("Noto Color Emoji", self.GREY)
+        with mock.patch.object(driver.time, "sleep",
+                               lambda s: None):
+            ok, detail = driver.color_emoji_check(vm, "foot-text")
+        self.assertFalse(ok)
+        self.assertIn("monochrome", detail)
+
+    def test_monochrome_fc_match_fails(self):
+        # Coloured paint from another font while the generic
+        # family still resolves monochrome: fail.
+        vm = self._vm("DejaVu Sans", self.YELLOW)
+        with mock.patch.object(driver.time, "sleep",
+                               lambda s: None):
+            ok, detail = driver.color_emoji_check(vm, "foot-text")
+        self.assertFalse(ok)
+        self.assertIn("DejaVu Sans", detail)
+
+    def test_saturated_diff_ignores_static_wallpaper(self):
+        # Saturated pixels present in BOTH frames (lapis/gold
+        # wallpaper) must not count.
+        with tempfile.TemporaryDirectory() as td:
+            before, after = Path(td) / "a.ppm", Path(td) / "b.ppm"
+            for p in (before, after):
+                _write_ppm(p, 32, 32, lambda x, y: (15, 25, 108))
+            count, _ = driver.emoji_saturated_diff(before, after)
+            self.assertEqual(count, 0)
+            count, why = driver.emoji_saturated_diff(
+                before, Path(td) / "missing.ppm")
+            self.assertEqual(count, 0)
+            self.assertIn("unreadable", why)
+
+    def test_wired_into_sway_and_hyprland(self):
+        import inspect
+        for fn in (driver.test_sway, driver.test_hyprland):
+            src = inspect.getsource(fn)
+            self.assertIn("color_emoji_check(vm", src)
+            self.assertIn("EMOJI_CHECK_NAME", src)
+        self.assertIn(driver.EMOJI_CHECK_NAME,
+                      driver.HYPRLAND_CHECK_NAMES)
 
 
 class HyprlandPolkitTests(unittest.TestCase):
