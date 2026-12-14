@@ -5352,15 +5352,23 @@ _SWAY_POLKIT_PASSWORD = "faseelatest1"
 _SWAY_POLKIT_RULE = "/usr/share/polkit-1/rules.d/00-faseela-gui-test.rules"
 
 
-def sway_polkit_check(vm: VM) -> tuple[bool, str]:
-    """The Sway session's polkit agent authenticates a real pkexec.
+def _wlroots_polkit_check(vm: VM, slug: str,
+                          launch_cmd: str) -> tuple[bool, str]:
+    """The session's polkit agent authenticates a real pkexec.
+
+    Shared by iso-sway and iso-hyprland (the two console-login
+    wlroots flavors): `slug` names the screenshots / rc marker,
+    `launch_cmd` starts `pkexec true` inside the graphical
+    session (swaymsg exec / hyprctl Lua dispatcher) and writes
+    its exit status to /tmp/<slug>-polkit-rc.
 
     Sway shipped with no running authentication agent, so every
     pkexec from the GUI (store installs, Calamares) failed with no
-    dialog at all. The flavor now autostarts
-    polkit-mate-authentication-agent-1; prove the whole path a user
+    dialog at all. The flavors now autostart a polkit agent
+    (polkit-mate-authentication-agent-1 on Sway; the probe also
+    accepts hyprpolkitagent); prove the whole path a user
     takes: agent process alive in the live session, `pkexec true`
-    launched from the graphical session via swaymsg exec, the
+    launched from the graphical session, the
     authentication dialog actually painting (screenshot + OCR),
     the password typed and Authenticate clicked, and pkexec's
     exit status verified from the marker it writes — a dialog
@@ -5394,12 +5402,14 @@ def sway_polkit_check(vm: VM) -> tuple[bool, str]:
     empty passwords restored) so the foot/store/firefox checks
     after this one see the live session as shipped."""
     rc, out = vm.run(
-        "pgrep -u live -f '[p]olkit-mate-authentication-agent-1' "
+        "pgrep -u live -f '[p]olkit-mate-authentication-agent-1"
+        "|[h]yprpolkitagent' "
         ">/dev/null && echo agent-yes || echo agent-no", timeout=60)
     if "agent-yes" not in out:
-        vm.shot("sway-polkit-dialog")
-        return False, ("polkit-mate-authentication-agent-1 not "
-                       "running in the live session")
+        vm.shot(f"{slug}-polkit-dialog")
+        return False, ("no polkit authentication agent "
+                       "(polkit-mate-authentication-agent-1 / "
+                       "hyprpolkitagent) not running in the live session")
     # Evidence for the root cause, whatever it turns out to be:
     # who the subject is and every rule polkitd loaded.
     vm.run("id; ls -la /etc/polkit-1/rules.d "
@@ -5448,12 +5458,8 @@ def sway_polkit_check(vm: VM) -> tuple[bool, str]:
                            "rule override; shipped rules grant "
                            "the live user without a dialog")
         time.sleep(3)  # polkitd rules.d reload (inotify)
-        vm.run("rm -f /tmp/sway-polkit-rc", timeout=30)
-        vm.run(
-            "export SWAYSOCK=$(ls /run/user/1000/sway-ipc.*.sock "
-            "2>/dev/null | head -n1); "
-            "swaymsg exec \"sh -c 'pkexec true; "
-            "echo \\$? > /tmp/sway-polkit-rc'\"", timeout=60)
+        vm.run(f"rm -f /tmp/{slug}-polkit-rc", timeout=30)
+        vm.run(launch_cmd, timeout=60)
         # Poll for the dialog: screenshot each round (the artifact
         # keeps the final frame) and OCR for the Authenticate
         # button.
@@ -5462,8 +5468,8 @@ def sway_polkit_check(vm: VM) -> tuple[bool, str]:
         seen = ""
         deadline = time.monotonic() + 180
         while True:
-            vm.shot("sway-polkit-dialog")
-            words = ocr_words(vm, "sway-polkit-dialog")
+            vm.shot(f"{slug}-polkit-dialog")
+            words = ocr_words(vm, f"{slug}-polkit-dialog")
             seen = " ".join(w["text"] for w in words)[:300]
             word = find_word(words, "Authenticate", pick="lowest")
             if word is not None:
@@ -5473,7 +5479,7 @@ def sway_polkit_check(vm: VM) -> tuple[bool, str]:
             # failure of this check's premise (silent grant),
             # not a pass: the dialog painting is part of what
             # is being proven.
-            rc, out = vm.run("cat /tmp/sway-polkit-rc 2>/dev/null",
+            rc, out = vm.run(f"cat /tmp/{slug}-polkit-rc 2>/dev/null",
                              timeout=30)
             if out.strip():
                 return False, (f"pkexec exited rc={out.strip()} "
@@ -5494,14 +5500,14 @@ def sway_polkit_check(vm: VM) -> tuple[bool, str]:
             time.sleep(1)
         vm.type_text(_SWAY_POLKIT_PASSWORD)
         time.sleep(1)
-        vm.shot("sway-polkit-typed")
+        vm.shot(f"{slug}-polkit-typed")
         cx, cy = word["x"] + word["w"] // 2, word["y"] + word["h"] // 2
         vm.mouse_click(cx, cy)
         time.sleep(3)
-        vm.shot("sway-polkit-after")
+        vm.shot(f"{slug}-polkit-after")
         deadline = time.monotonic() + 120
         while True:
-            rc, out = vm.run("cat /tmp/sway-polkit-rc 2>/dev/null",
+            rc, out = vm.run(f"cat /tmp/{slug}-polkit-rc 2>/dev/null",
                              timeout=30)
             if out.strip():
                 ok = out.strip() == "0"
@@ -5510,7 +5516,7 @@ def sway_polkit_check(vm: VM) -> tuple[bool, str]:
                             f"at ({cx},{cy}); "
                             f"pkexec rc={out.strip()}")
             if time.monotonic() >= deadline:
-                vm.shot("sway-polkit-after")
+                vm.shot(f"{slug}-polkit-after")
                 return False, ("dialog painted, password typed "
                                "and Authenticate clicked, but "
                                "pkexec never exited within 120s "
@@ -5523,18 +5529,43 @@ def sway_polkit_check(vm: VM) -> tuple[bool, str]:
             vm.run(f"timeout 20 doas rm -f {_SWAY_POLKIT_RULE}; "
                    "timeout 20 doas usermod -p '' live; "
                    "timeout 20 doas usermod -p '' root; "
-                   "echo sway-polkit-restored", timeout=60)
+                   f"echo {slug}-polkit-restored", timeout=60)
 
 
-def sway_wayland_display(vm: VM) -> str:
-    """The live Sway session's Wayland socket name (wayland-1 for
-    wlroots normally), or "" when no socket exists."""
+def sway_polkit_check(vm: VM) -> tuple[bool, str]:
+    """iso-sway: pkexec launched into the session via swaymsg exec."""
+    return _wlroots_polkit_check(
+        vm, "sway",
+        "export SWAYSOCK=$(ls /run/user/1000/sway-ipc.*.sock "
+        "2>/dev/null | head -n1); "
+        "swaymsg exec \"sh -c 'pkexec true; "
+        "echo \\$? > /tmp/sway-polkit-rc'\"")
+
+
+def hyprland_polkit_check(vm: VM) -> tuple[bool, str]:
+    """iso-hyprland: pkexec launched into the session via
+    hyprctl's Lua dispatcher (the analogue of swaymsg exec),
+    so the agent sees the request from the graphical session."""
+    return _wlroots_polkit_check(
+        vm, "hyprland",
+        _hyprctl_exec(
+            "sh -c 'pkexec true; "
+            "echo $? > /tmp/hyprland-polkit-rc'"))
+
+
+def wayland_display(vm: VM) -> str:
+    """The live session's Wayland socket name (wayland-1 for
+    wlroots/Hyprland normally), or "" when no socket exists."""
     rc, out = vm.run(
         "ls /run/user/1000/wayland-[0-9] 2>/dev/null | head -n1",
         timeout=60)
     name = out.strip().splitlines()[-1].rsplit("/", 1)[-1] \
         if out.strip() else ""
     return name if name.startswith("wayland-") else ""
+
+
+# Historical name (iso-sway callers/tests).
+sway_wayland_display = wayland_display
 
 
 def test_sway(vm: VM) -> None:
@@ -5649,11 +5680,260 @@ def test_sway(vm: VM) -> None:
              "yes" in out, "sway alive" if "yes" in out else "sway died")
 
 
+def _hyprctl_cmd(args: str) -> str:
+    """Shell command running hyprctl against the live session.
+
+    hyprctl finds the compositor through
+    $XDG_RUNTIME_DIR/hypr/<instance-signature>/.socket.sock and
+    needs HYPRLAND_INSTANCE_SIGNATURE in its environment; the
+    serial console shell has neither, so discover the signature
+    directory the running compositor created."""
+    return ("export XDG_RUNTIME_DIR=/run/user/1000 "
+            "HYPRLAND_INSTANCE_SIGNATURE="
+            "$(ls /run/user/1000/hypr 2>/dev/null | head -n1); "
+            f"hyprctl {args}")
+
+
+def _hyprctl_exec(cmd: str) -> str:
+    """Shell command launching cmd in the Hyprland session.
+
+    The Lua-config Hyprland evaluates `hyprctl dispatch <arg>` as
+    `hl.dispatch(<arg>)`, so the legacy `dispatch exec foot`
+    is a Lua syntax error (GUI 49184636022: polkit dialog never
+    painted and foot never opened, agent alive throughout).
+    The dispatcher expression is hl.dsp.exec_cmd("<cmd>"), the
+    same call the shipped hyprland.lua binds use."""
+    lua = (cmd.replace("\\", "\\\\").replace('"', '\\"')
+           .replace("$", "\\$").replace("`", "\\`"))
+    return _hyprctl_cmd(f'dispatch "hl.dsp.exec_cmd(\\"{lua}\\")"')
+
+
+def hyprland_tooling_check(vm: VM) -> tuple[bool, str]:
+    """start-hyprland, Hyprland, hyprctl, grim, waybar and foot are
+    in PATH; xdg-desktop-portal-wlr is NOT — like portal-wlr
+    on iso-sway it lives in /usr/libexec, so assert that path
+    explicitly instead of trusting `command -v` (the run-47731732557
+    lesson)."""
+    rc, out = vm.run(
+        "command -v start-hyprland Hyprland hyprctl grim waybar foot; "
+        "test -x /usr/libexec/xdg-desktop-portal-wlr && "
+        "echo /usr/libexec/xdg-desktop-portal-wlr", timeout=60)
+    ok = all(name in out for name in
+             ("start-hyprland", "/Hyprland", "hyprctl", "grim",
+              "waybar", "foot",
+              "/usr/libexec/xdg-desktop-portal-wlr"))
+    return ok, out.replace("\n", " ")
+
+
+def portal_wlr_hyprland_check(vm: VM) -> tuple[bool, str]:
+    """Portal-hyprland registration (the iso-hyprland analogue of
+    portal_wlr_check): the libexec binary exists AND the portal
+    definition xdg-desktop-portal routes to is installed, so
+    screencast/screenshot requests have a backend to land on."""
+    rc, out = vm.run(
+        "test -x /usr/libexec/xdg-desktop-portal-wlr && "
+        "test -f /usr/share/xdg-desktop-portal/portals/wlr.portal "
+        "&& echo portal-wlr-ok || echo portal-wlr-missing",
+        timeout=60)
+    return "portal-wlr-ok" in out, out.replace("\n", " ")
+
+
+def hyprctl_answers(vm: VM) -> tuple[bool, str]:
+    """`hyprctl monitors` lists the QEMU output. The connector name
+    is not asserted (Virtual-1 on the std VGA today, but that is a
+    device-model detail, unlike swaymsg's recorded output): any
+    `Monitor <name>` block proves the IPC socket answers."""
+    rc, out = vm.run(_hyprctl_cmd("monitors"), timeout=60)
+    return "Monitor " in out, out.replace("\n", " ")[:200]
+
+
+def installer_entry_check(vm: VM) -> tuple[bool, str]:
+    """The installer is reachable from the live desktop: the
+    faseela-install binary is executable AND a desktop entry
+    referencing Calamares / faseela-install is installed (system
+    applications dir, the live user's, or ~/Desktop — flavors have
+    used all three). Entry presence only; installing is the
+    install test's job, not this driver's."""
+    rc, out = vm.run(
+        "test -x /usr/sbin/faseela-install && echo installer-bin-ok; "
+        "grep -rilE 'calamares|faseela-install' "
+        "/usr/share/applications /home/live/.local/share/applications "
+        "/home/live/Desktop 2>/dev/null | head -n1", timeout=60)
+    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    entry = next((ln for ln in lines if ln.endswith(".desktop")), "")
+    ok = "installer-bin-ok" in out and bool(entry)
+    return ok, (f"faseela-install + entry {entry}" if ok
+                else f"installer entry not found: {out.replace(chr(10), ' ')}")
+
+
+# The full iso-hyprland check list, in run order: 18 checks when
+# the session starts and foot opens (the foot-OCR check is skipped
+# when foot never opens, exactly as on iso-sway; a session that
+# never starts returns after check 4). test_hyprland records these
+# names verbatim; tests/test-qemu-gui-test.py pins the list.
+HYPRLAND_CHECK_NAMES = (
+    "hyprland tooling present (start-hyprland, Hyprland, hyprctl, "
+    "grim, waybar, foot, portal-wlr)",
+    "portal-wlr binary + portal definition present",
+    "audio stack answers pre-hyprland (pactl/wpctl)",
+    "hyprland starts from tty1",
+    "desktop paints",
+    "hyprctl answers",
+    "waybar running",
+    "audio stack answers post-hyprland (pactl/wpctl)",
+    "theme Faseela-Dark / Faseela (post-hyprland)",
+    "systemd: 0 failed units",
+    "NetworkManager active + enabled, networkd inactive",
+    "hyprland polkit agent authenticates",
+    "foot terminal opens",
+    "foot text renders as glyphs (OCR)",
+    "faseela store opens",
+    "installer entry present",
+    "firefox opens a window",
+    "session survives firefox launch",
+)
+
+
+def test_hyprland(vm: VM) -> None:
+    # Mirrors test_sway (17 checks) plus the installer-entry check:
+    # no greeter, log in on the VGA tty1 and run start-hyprland
+    # there, while the serial console stays free as the command
+    # shell. The driver types the bare start-hyprland a user would
+    # type — any software-rendering environment the std VGA /
+    # llvmpipe path needs is the flavor wrapper's job to set, and
+    # this check would catch it if it does not.
+    ok, d = hyprland_tooling_check(vm)
+    vm.check("hyprland tooling present (start-hyprland, Hyprland, "
+             "hyprctl, grim, waybar, foot, portal-wlr)", ok, d)
+    ok, d = portal_wlr_hyprland_check(vm)
+    vm.check("portal-wlr binary + portal definition present",
+             ok, d)
+    # Audio before hyprland (round-12 baseline, as on iso-sway).
+    ok, d = audio_check(vm)
+    vm.check("audio stack answers pre-hyprland (pactl/wpctl)", ok, d)
+    # Start hyprland on tty1 via slow VGA typing.
+    vm.type_text("live\n")
+    time.sleep(5)
+    vm.type_text("start-hyprland\n")
+    deadline = time.monotonic() + 600
+    alive = False
+    while time.monotonic() < deadline:
+        rc, out = vm.run(
+            "pgrep -x Hyprland >/dev/null && echo yes || echo no",
+            timeout=30)
+        if "yes" in out:
+            alive = True
+            break
+        time.sleep(15)
+    vm.check("hyprland starts from tty1", alive,
+             "Hyprland alive" if alive else "Hyprland never appeared")
+    if not alive:
+        return
+    # Hyprland animates window/workspace transitions; give the
+    # first frame time to settle before judging paint (iso-sway
+    # waits the same 30 s), and desktop_paints polls from there.
+    time.sleep(30)
+    desktop_paints(vm)
+    ok, d = hyprctl_answers(vm)
+    vm.check("hyprctl answers", ok, d)
+    # Waybar: gated on the process, with the desktop frame (wallpaper
+    # + bar) kept as evidence. The top-strip colour count is
+    # reported, not gated — no passing value is calibrated yet
+    # (same stance as iso-sway's info-only strip).
+    vm.shot("desktop-waybar")
+    rc, out = vm.run("pgrep -x waybar >/dev/null && echo yes || echo no",
+                     timeout=30)
+    strip = crop_ppm_top_strip(vm.out / "desktop-waybar.ppm")
+    vm.check("waybar running", "yes" in out,
+             f"waybar {'alive' if 'yes' in out else 'not running'}; "
+             f"top-strip distinct colours={strip['distinct']} "
+             f"(shot desktop-waybar)")
+    ok, d = audio_check(vm)
+    vm.check("audio stack answers post-hyprland (pactl/wpctl)", ok, d)
+    ok, d = theme_check(vm)
+    vm.check("theme Faseela-Dark / Faseela (post-hyprland)", ok, d)
+    ok, d = failed_units(vm)
+    vm.check("systemd: 0 failed units", ok, d)
+    ok, d = network_check(vm, "iso-hyprland")
+    vm.check("NetworkManager active + enabled, networkd inactive", ok, d)
+
+    # Polkit: the agent must authenticate a real pkexec from the
+    # graphical session (store installs / Calamares depend on it),
+    # proven exactly as on iso-sway.
+    ok, d = hyprland_polkit_check(vm)
+    vm.check("hyprland polkit agent authenticates", ok, d)
+
+    # Terminal text must render as glyphs (the round-12 Sway FAIL:
+    # solid blocks). Launched through hyprctl's Lua dispatcher so
+    # it inherits the session environment; window presence is
+    # read from `hyprctl clients`, the get_tree analogue.
+    vm.run(_hyprctl_exec("foot"), timeout=60)
+    time.sleep(20)
+    rc, out = vm.run(
+        _hyprctl_cmd("clients") + " | grep -c 'class: foot'",
+        timeout=60)
+    foot_open = (out.strip().splitlines() or [""])[-1] \
+        not in ("0", "")
+    vm.check("foot terminal opens", foot_open,
+             "foot in hyprctl clients" if foot_open
+             else "no foot window")
+    if foot_open:
+        vm.type_text("echo HELLO-QEMU-TEST\n")
+        time.sleep(5)
+        stats = vm.shot("foot-text")
+        vm.check("foot text renders as glyphs (OCR)",
+                 *ocr_terminal_text(vm, "foot-text"))
+
+    # Faseela Store ships in every flavor (faseela-repo PR #406);
+    # egui app, exec'd bare into the session like Sway/Cosmic/KDE.
+    # Closed again afterwards so its tile does not shrink the
+    # Firefox window judged below.
+    ok, d = launch_wayland_app(vm, "faseela-store", "faseela-store",
+                               "app-faseela-store",
+                               display=wayland_display(vm))
+    vm.check("faseela store opens", ok, d)
+    vm.run("pkill -x faseela-store; sleep 2; echo store-closed",
+           timeout=60)
+
+    # Installer entry present on the live desktop (binary + a
+    # desktop entry pointing at it).
+    ok, d = installer_entry_check(vm)
+    vm.check("installer entry present", ok, d)
+
+    # Firefox last (as on iso-sway).
+    vm.run(_hyprctl_exec("MOZ_ENABLE_WAYLAND=1 firefox about:blank"),
+           timeout=60)
+    deadline = time.monotonic() + APP_WAIT
+    ff = False
+    while time.monotonic() < deadline:
+        rc, out = vm.run(
+            _hyprctl_cmd("clients") + " | grep -ci 'class: firefox'",
+            timeout=60)
+        # Empty output (serial timeout) must not IndexError the
+        # harness (GUI 49184636022 died here, losing the last
+        # two checks); it just means no window yet.
+        if (out.strip().splitlines() or [""])[-1] not in ("0", ""):
+            ff = True
+            break
+        time.sleep(30)
+    vm.shot("firefox")
+    vm.check("firefox opens a window", ff,
+             "firefox in hyprctl clients" if ff
+             else "no window in 10 min")
+    rc, out = vm.run(
+        "pgrep -x Hyprland >/dev/null && echo yes || echo no",
+        timeout=30)
+    vm.check("session survives firefox launch",
+             "yes" in out,
+             "Hyprland alive" if "yes" in out else "Hyprland died")
+
+
 # --------------------------------------------------------------------------
 # Verdict output + main.
 # --------------------------------------------------------------------------
 FLAVORS = {
     "iso-sway": ("sway", test_sway),
+    "iso-hyprland": ("hyprland", test_hyprland),
     "iso-xfce": ("xfce", None),
     "iso-mate": ("mate", None),
     "iso-cinnamon": ("cinnamon", None),
@@ -5730,13 +6010,14 @@ def main() -> int:
 
     # iso-gnome boots with a NIC + absolute pointer for the store
     # E2E checks (real repository fetches, OCR-located clicks);
-    # iso-sway and iso-cinnamon boot with the pointer only, to
-    # click Authenticate in the polkit dialog; every other flavor
+    # iso-sway, iso-hyprland and iso-cinnamon boot with the
+    # pointer only, to click Authenticate in the polkit dialog;
+    # every other flavor
     # keeps -nic none and no pointer device.
     vm = VM(args.iso, args.out, accel, mem, cpus,
             network=flavor == "iso-gnome",
             tablet=flavor in ("iso-gnome", "iso-sway",
-                              "iso-cinnamon"))
+                              "iso-hyprland", "iso-cinnamon"))
     note = ""
     try:
         vm.start()

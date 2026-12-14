@@ -1660,7 +1660,7 @@ class FaseelaStoreCheckTests(unittest.TestCase):
         import inspect
         for fn in (driver.test_gnome, driver.test_x11,
                    driver.test_kde, driver.test_cosmic,
-                   driver.test_sway):
+                   driver.test_sway, driver.test_hyprland):
             src = inspect.getsource(fn)
             self.assertIn('"faseela store opens"', src, fn.__name__)
             self.assertIn('"app-faseela-store"', src, fn.__name__)
@@ -1672,6 +1672,9 @@ class FaseelaStoreCheckTests(unittest.TestCase):
         # Sway also proves its polkit agent authenticates.
         self.assertIn('"sway polkit agent authenticates"',
                       inspect.getsource(driver.test_sway))
+        # Hyprland proves the same via hyprctl Lua dispatcher.
+        self.assertIn('"hyprland polkit agent authenticates"',
+                      inspect.getsource(driver.test_hyprland))
         # Cinnamon proves its shell agent accepts an empty password.
         self.assertIn('"cinnamon polkit agent authenticates '
                       '(empty password)"',
@@ -3656,6 +3659,20 @@ class PlanMatrixTests(unittest.TestCase):
         self.assertEqual(self.matrix_of(r), ["iso-kde"])
 
 
+    def test_hyprland_in_known_flavors(self):
+        # The iso-hyprland map entry: a run holding only
+        # out-iso-hyprland tests exactly iso-hyprland, against
+        # faseela-hyprland-x86_64.iso.
+        r = self.run_plan("", "iso-hyprland")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.matrix_of(r), ["iso-hyprland"])
+        self.assertIn("has_iso=true", r.stdout)
+        self.assertIn("faseela-hyprland-x86_64.iso", r.stdout)
+        r = self.run_plan("iso-hyprland", "iso-hyprland")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.matrix_of(r), ["iso-hyprland"])
+
+
 class GuestMemFloorTests(unittest.TestCase):
     """Bug 6 (retest-13-firefox): at 768 MiB Firefox thrashes on
     squashfs page faults and its startup never completes; at 1280 MiB
@@ -3850,8 +3867,10 @@ class SwayPolkitFakeVM(FakeVM):
     appear early / never)."""
 
     def __init__(self, agent=True, rc_after_click="0",
-                 rc_before_dialog=None, pw_set=True, rule_set=True):
+                 rc_before_dialog=None, pw_set=True, rule_set=True,
+                 slug="sway"):
         super().__init__()
+        self.slug = slug
         self.agent = agent
         self.rc_after_click = rc_after_click
         self.rc_before_dialog = rc_before_dialog
@@ -3864,19 +3883,20 @@ class SwayPolkitFakeVM(FakeVM):
         self.commands.append(cmd)
         if "authentication-agent-1" in cmd:
             return 0, "agent-yes" if self.agent else "agent-no"
-        if "sway-polkit-restored" in cmd:
+        if f"{self.slug}-polkit-restored" in cmd:
             self.restored = True
-            return 0, "sway-polkit-restored"
+            return 0, f"{self.slug}-polkit-restored"
         if "pw-set" in cmd and "grep -q" in cmd:
             return 0, "pw-set" if self.pw_set else "pw-missing"
         if "pw-set" in cmd:
             return 0, "pw-set"
         if "rule-set" in cmd and "test -s" in cmd:
             return 0, "rule-set" if self.rule_set else "rule-missing"
-        if "swaymsg exec" in cmd and "pkexec" in cmd:
+        if ("swaymsg exec" in cmd or "hl.dsp.exec_cmd" in cmd) \
+                and "pkexec" in cmd:
             self.launched = True
             return 0, ""
-        if "cat /tmp/sway-polkit-rc" in cmd:
+        if f"cat /tmp/{self.slug}-polkit-rc" in cmd:
             if self.typed and self.rc_after_click is not None:
                 return 0, self.rc_after_click
             if self.rc_before_dialog is not None:
@@ -3982,6 +4002,152 @@ class SwayPolkitTests(unittest.TestCase):
         self.assertEqual(driver.sway_wayland_display(vm), "wayland-1")
         vm = FakeVM(run_script=[""])
         self.assertEqual(driver.sway_wayland_display(vm), "")
+
+
+class HyprlandTests(unittest.TestCase):
+    """iso-hyprland driver support, modelled on test_sway (console
+    login + wlroots), not test_x11/test_gnome. No QEMU, no network:
+    the helpers are exercised against canned guest output and the
+    flow wiring is asserted on the source, as with iso-sway (which
+    has no full-flow harness either)."""
+
+    TOOLING = ("/usr/bin/start-hyprland\n/usr/bin/Hyprland\n"
+               "/usr/bin/hyprctl\n/usr/bin/grim\n/usr/bin/waybar\n"
+               "/usr/bin/foot\n"
+               "/usr/libexec/xdg-desktop-portal-wlr")
+
+    def test_flavors_entry(self):
+        self.assertEqual(driver.FLAVORS["iso-hyprland"],
+                         ("hyprland", driver.test_hyprland))
+        self.assertIn("iso-hyprland", sorted(driver.FLAVORS))
+        # Modelled on test_sway, not aliased to it (and not X11).
+        self.assertIsNot(driver.test_hyprland, driver.test_sway)
+        self.assertIsNot(driver.test_hyprland, driver.test_x11)
+
+    def test_tablet_for_polkit_clicks(self):
+        # The polkit Authenticate click needs the absolute pointer,
+        # exactly as on iso-sway/iso-cinnamon.
+        import inspect
+        src = inspect.getsource(driver.main)
+        self.assertIn('"iso-hyprland"', src)
+        self.assertIn("tablet=flavor in", src)
+
+    def test_check_list_is_18_and_matches_flow(self):
+        import inspect
+        self.assertEqual(len(driver.HYPRLAND_CHECK_NAMES), 18)
+        src = inspect.getsource(driver.test_hyprland)
+        for name in driver.HYPRLAND_CHECK_NAMES:
+            if name == "desktop paints":
+                # Recorded by desktop_paints(), not a literal here.
+                self.assertIn("desktop_paints(vm)", src)
+                continue
+            # The tooling/theme names wrap across source lines;
+            # compare on whitespace-normalized source.
+            flat = " ".join(src.split())
+            self.assertIn(" ".join(name.split())[:40], flat, name)
+
+    def test_tooling_check_passes_with_portal(self):
+        vm = FakeVM(run_script=[self.TOOLING])
+        ok, _ = driver.hyprland_tooling_check(vm)
+        self.assertTrue(ok)
+        self.assertIn("/usr/libexec/xdg-desktop-portal-wlr",
+                      vm.commands[0])
+
+    def test_tooling_check_fails_without_portal(self):
+        # Portal-hyprland absent from the libexec probe: PATH tools
+        # alone must not pass (the iso-sway portal-wlr lesson).
+        vm = FakeVM(run_script=[self.TOOLING.rsplit("\n", 1)[0]])
+        ok, _ = driver.hyprland_tooling_check(vm)
+        self.assertFalse(ok)
+
+    def test_tooling_check_fails_without_waybar(self):
+        vm = FakeVM(run_script=[self.TOOLING.replace(
+            "/usr/bin/waybar\n", "")])
+        ok, _ = driver.hyprland_tooling_check(vm)
+        self.assertFalse(ok)
+
+    def test_portal_wlr_hyprland_check(self):
+        vm = FakeVM(run_script=["portal-wlr-ok"])
+        ok, _ = driver.portal_wlr_hyprland_check(vm)
+        self.assertTrue(ok)
+        self.assertIn("wlr.portal", vm.commands[0])
+        vm = FakeVM(run_script=["portal-wlr-missing"])
+        ok, _ = driver.portal_wlr_hyprland_check(vm)
+        self.assertFalse(ok)
+
+    def test_hyprctl_answers(self):
+        vm = FakeVM(run_script=[
+            "Monitor Virtual-1 (ID 0):\n\t1280x800@74.99400 at 0x0\n"])
+        ok, _ = driver.hyprctl_answers(vm)
+        self.assertTrue(ok)
+        # The serial shell must discover the instance signature.
+        self.assertIn("HYPRLAND_INSTANCE_SIGNATURE", vm.commands[0])
+        self.assertIn("hyprctl monitors", vm.commands[0])
+        vm = FakeVM(run_script=["Couldn't connect to socket. (4)"])
+        ok, _ = driver.hyprctl_answers(vm)
+        self.assertFalse(ok)
+
+    def test_installer_entry_check(self):
+        vm = FakeVM(run_script=[
+            "installer-bin-ok\n"
+            "/usr/share/applications/calamares.desktop\n"])
+        ok, detail = driver.installer_entry_check(vm)
+        self.assertTrue(ok, detail)
+        self.assertIn("calamares.desktop", detail)
+        # Binary without a desktop entry is not an entry.
+        vm = FakeVM(run_script=["installer-bin-ok\n"])
+        ok, _ = driver.installer_entry_check(vm)
+        self.assertFalse(ok)
+        # Entry without the binary is not installable either.
+        vm = FakeVM(run_script=[
+            "/home/live/Desktop/install.desktop\n"])
+        ok, _ = driver.installer_entry_check(vm)
+        self.assertFalse(ok)
+
+    def test_hyprctl_exec_uses_lua_dispatcher(self):
+        # GUI 49184636022: legacy `dispatch exec foot` is a Lua
+        # syntax error under the Lua config; the dispatcher
+        # expression must be hl.dsp.exec_cmd("...") with shell
+        # expansions escaped so $? survives to the session.
+        cmd = driver._hyprctl_exec(
+            "sh -c 'pkexec true; echo $? > /tmp/rc'")
+        self.assertIn(
+            'hyprctl dispatch "hl.dsp.exec_cmd('
+            '\\"sh -c \'pkexec true; echo \\$? > /tmp/rc\'\\")"',
+            cmd)
+        self.assertNotIn("dispatch exec", cmd)
+
+    def test_wayland_display_alias(self):
+        self.assertIs(driver.sway_wayland_display,
+                      driver.wayland_display)
+        vm = FakeVM(run_script=["/run/user/1000/wayland-1\n"])
+        self.assertEqual(driver.wayland_display(vm), "wayland-1")
+
+
+class HyprlandPolkitTests(unittest.TestCase):
+    """hyprland_polkit_check shares _wlroots_polkit_check with
+    iso-sway; only the launch (hyprctl Lua dispatcher) and the
+    slug-named marker/shots differ. OCR/sleeps stubbed as in
+    SwayPolkitTests."""
+
+    def test_authenticates_with_typed_password(self):
+        vm = SwayPolkitFakeVM(slug="hyprland")
+        clock = itertools.count(0, 100)
+        with mock.patch.object(
+                driver, "ocr_words",
+                return_value=SwayPolkitTests.AUTH_WORD), \
+                mock.patch.object(driver.time, "sleep",
+                                  lambda s: None), \
+                mock.patch.object(driver.time, "monotonic",
+                                  lambda: next(clock)):
+            ok, detail = driver.hyprland_polkit_check(vm)
+        self.assertTrue(ok, detail)
+        self.assertTrue(vm.launched)
+        self.assertTrue(any("hl.dsp.exec_cmd" in c
+                            and "pkexec" in c for c in vm.commands))
+        self.assertEqual(vm.typed, [driver._SWAY_POLKIT_PASSWORD])
+        self.assertIn("hyprland-polkit-dialog", vm.shots)
+        self.assertTrue(vm.restored)
 
 
 class CinnamonPolkitFakeVM(FakeVM):
