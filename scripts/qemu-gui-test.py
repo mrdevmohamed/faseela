@@ -5568,6 +5568,87 @@ def wayland_display(vm: VM) -> str:
 sway_wayland_display = wayland_display
 
 
+# Colour emoji proof (Jana, 2026-12-14: emoji rendered black-and-
+# white in the Hyprland waybar). The colour font shipped on most
+# flavors but nothing told fontconfig to prefer it, so the generic
+# `emoji` family resolved to monochrome DejaVu glyphs (faseela-repo
+# PR #430). Prove both halves honestly, no skip: fontconfig must
+# resolve `emoji` to Noto Color Emoji, and emoji actually painted
+# in foot must be coloured — judged by saturated pixels that
+# appeared versus the pre-emoji frame, so the lapis wallpaper /
+# gold palm (saturated, but static) cannot fake a pass and
+# monochrome glyphs (near-zero saturation) cannot either.
+EMOJI_CHECK_NAME = ("color emoji renders "
+                    "(fc-match emoji = Noto Color Emoji)")
+# 😀🍎🔥🌴 as UTF-8 octal escapes: the VGA keymap cannot type
+# emoji, but it can type the printf that emits them. %.0s makes
+# printf reuse the format once per argument (6 groups per line,
+# 6 lines = 144 glyphs — thousands of saturated pixels when
+# coloured, ~none when monochrome).
+_EMOJI_PRINTF_CMD = (
+    "for i in 1 2 3 4 5 6; do printf '"
+    "\\360\\237\\230\\200\\360\\237\\215\\216"
+    "\\360\\237\\224\\245\\360\\237\\214\\264 %.0s' "
+    "1 2 3 4 5 6; echo; done\n")
+_EMOJI_SATURATION = 80   # max-min channel spread of a colour glyph
+_EMOJI_MIN_PIXELS = 400  # changed saturated pixels required
+
+
+def emoji_saturated_diff(before: Path, after: Path) -> tuple[int, str]:
+    """Pixels that changed between two screendumps AND are strongly
+    saturated in the after frame. Colour emoji glyphs contribute
+    thousands; monochrome glyphs, white text and the waybar clock
+    contribute ~none. Returns (0, reason) on unreadable frames —
+    never raises, so a missing screendump fails the check instead
+    of the harness."""
+    a = _read_ppm(before)
+    b = _read_ppm(after)
+    if a is None or b is None:
+        return 0, "screendump unreadable"
+    (w1, h1, px1), (w2, h2, px2) = a, b
+    if (w1, h1) != (w2, h2):
+        return 0, "screendump size changed"
+    count = 0
+    for off in range(0, w1 * h1 * 3, 3):
+        r, g, bl = px2[off], px2[off + 1], px2[off + 2]
+        if max(r, g, bl) - min(r, g, bl) < _EMOJI_SATURATION:
+            continue
+        if (abs(px1[off] - r) > 40 or abs(px1[off + 1] - g) > 40
+                or abs(px1[off + 2] - bl) > 40):
+            count += 1
+    return count, f"{count} changed saturated pixels"
+
+
+def color_emoji_check(vm: VM, before_shot: str) -> tuple[bool, str]:
+    """Colour emoji end to end. Assumes foot is open and focused
+    (the foot-text check just ran): type the emoji printf into it,
+    screenshot `emoji`, and require both `fc-match emoji` =
+    Noto Color Emoji over serial and coloured glyphs on screen.
+    Either half failing fails the check — a fontconfig preference
+    that never paints, or colour from some other font while the
+    generic family still resolves monochrome, are both the bug
+    Jana saw."""
+    rc, out = vm.run("fc-match -f '%{family}\\n' emoji",
+                     timeout=60)
+    family = out.strip().splitlines()[-1].strip() \
+        if out.strip() else ""
+    fc_ok = family == "Noto Color Emoji"
+    vm.type_text(_EMOJI_PRINTF_CMD)
+    time.sleep(5)
+    vm.shot("emoji")
+    pixels, why = emoji_saturated_diff(vm.out / f"{before_shot}.ppm",
+                                       vm.out / "emoji.ppm")
+    paint_ok = pixels >= _EMOJI_MIN_PIXELS
+    ok = fc_ok and paint_ok
+    detail = (f"fc-match emoji={family or out.strip()[:80]!r}; "
+              f"{why} (need >={_EMOJI_MIN_PIXELS}); shot emoji")
+    if not fc_ok:
+        detail += "; generic emoji family is not the colour font"
+    if not paint_ok:
+        detail += "; emoji painted monochrome (or not at all)"
+    return ok, detail
+
+
 def test_sway(vm: VM) -> None:
     # No greeter: log in on the VGA tty1 and run start-sway there, while
     # the serial console stays free as the command shell.
@@ -5634,6 +5715,10 @@ def test_sway(vm: VM) -> None:
         # solid run (~100 px) or no dark runs at all.
         vm.check("foot text renders as glyphs (OCR)",
                  *ocr_terminal_text(vm, "foot-text"))
+        # Colour emoji in the same foot window (faseela-repo
+        # PR #430): fc-match + saturated-pixel proof, gated.
+        ok, d = color_emoji_check(vm, "foot-text")
+        vm.check(EMOJI_CHECK_NAME, ok, d)
         # Waybar modules: recorded, not gated — it was an empty dark
         # strip in every round-12 attempt, so no passing value is
         # calibrated yet. The top-strip colour count is the signal.
@@ -5766,9 +5851,10 @@ def installer_entry_check(vm: VM) -> tuple[bool, str]:
                 else f"installer entry not found: {out.replace(chr(10), ' ')}")
 
 
-# The full iso-hyprland check list, in run order: 18 checks when
-# the session starts and foot opens (the foot-OCR check is skipped
-# when foot never opens, exactly as on iso-sway; a session that
+# The full iso-hyprland check list, in run order: 19 checks when
+# the session starts and foot opens (the foot-OCR and emoji
+# checks are skipped when foot never opens, exactly as on
+# iso-sway; a session that
 # never starts returns after check 4). test_hyprland records these
 # names verbatim; tests/test-qemu-gui-test.py pins the list.
 HYPRLAND_CHECK_NAMES = (
@@ -5787,6 +5873,7 @@ HYPRLAND_CHECK_NAMES = (
     "hyprland polkit agent authenticates",
     "foot terminal opens",
     "foot text renders as glyphs (OCR)",
+    EMOJI_CHECK_NAME,
     "faseela store opens",
     "installer entry present",
     "firefox opens a window",
@@ -5883,6 +5970,10 @@ def test_hyprland(vm: VM) -> None:
         stats = vm.shot("foot-text")
         vm.check("foot text renders as glyphs (OCR)",
                  *ocr_terminal_text(vm, "foot-text"))
+        # Colour emoji in the same foot window (faseela-repo
+        # PR #430): fc-match + saturated-pixel proof, gated.
+        ok, d = color_emoji_check(vm, "foot-text")
+        vm.check(EMOJI_CHECK_NAME, ok, d)
 
     # Faseela Store ships in every flavor (faseela-repo PR #406);
     # egui app, exec'd bare into the session like Sway/Cosmic/KDE.
