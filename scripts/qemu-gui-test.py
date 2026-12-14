@@ -6161,11 +6161,13 @@ def _wlroots_polkit_check(vm: VM, slug: str,
                                              "hyprpolkitagent / "
                                              "budgie-polkit-dialog"),
                           dialog_word: str = "Authenticate",
-                          submit: str = "click") -> tuple[bool, str]:
+                          submit: str = "click",
+                          launch_fn=None) -> tuple[bool, str]:
     """The session's polkit agent authenticates a real pkexec.
 
     Shared by iso-sway and iso-hyprland (the two console-login
-    wlroots flavors), iso-budgie and iso-enlightenment: `slug` names the
+    wlroots flavors), iso-budgie, iso-enlightenment and iso-suckless:
+    `slug` names the
     screenshots / rc marker, `launch_cmd` starts `pkexec true`
     inside the graphical session (swaymsg exec / hyprctl Lua
     dispatcher / X11 session env) and writes its exit status to
@@ -6176,6 +6178,8 @@ def _wlroots_polkit_check(vm: VM, slug: str,
     mate-polkit, "password" in E's "Please enter password" dialog);
     `submit="enter"` presses Enter in the focused entry instead of
     clicking the button (E's dialog: OK/Cancel, entry focused).
+    `launch_fn`, when given, replaces `launch_cmd` (iso-suckless
+    types pkexec into st; dwm has no IPC exec).
 
     Sway shipped with no running authentication agent, so every
     pkexec from the GUI (store installs, Calamares) failed with no
@@ -6274,7 +6278,10 @@ def _wlroots_polkit_check(vm: VM, slug: str,
                            "the live user without a dialog")
         time.sleep(3)  # polkitd rules.d reload (inotify)
         vm.run(f"rm -f /tmp/{slug}-polkit-rc", timeout=30)
-        vm.run(launch_cmd, timeout=60)
+        if launch_fn is not None:
+            launch_fn(vm)
+        else:
+            vm.run(launch_cmd, timeout=60)
         # Poll for the dialog: screenshot each round (the artifact
         # keeps the final frame) and OCR for the dialog word.
         word = None
@@ -6966,6 +6973,162 @@ def test_budgie(vm: VM) -> None:
 
 
 # --------------------------------------------------------------------------
+# iso-suckless: LightDM + dwm (X11). Greeter login like the other X11
+# flavors, then dwm-specific honest checks: the slstatus bar text on
+# the root window (with its status2d colour codes), the us/ara
+# Alt+Shift keymap, the first-boot keybinds help, Super+Return
+# opening st, and the polkit dialog proven by typing pkexec into
+# that st (dwm has no IPC exec; a serial-launched pkexec belongs to
+# a different logind session and would find no agent).
+# --------------------------------------------------------------------------
+SUCKLESS_CHECK_NAMES = (
+    "greeter paints",
+    "greeter login starts a session",
+    "desktop paints",
+    "session processes alive (dwm, slstatus, dunst)",
+    "status bar text present (slstatus, coloured)",
+    "keyboard us,ara with Alt+Shift toggle",
+    "first-boot keybinds help opens (EN/AR)",
+    "audio stack answers (pactl/wpctl)",
+    "theme Faseela-Dark / Faseela",
+    "systemd: 0 failed units",
+    "NetworkManager active + enabled, networkd inactive",
+    "Super+Return opens st",
+    "suckless polkit agent authenticates",
+    "file manager opens (pcmanfm)",
+    "faseela store opens",
+    "installer entry present (live)",
+    "firefox opens a window",
+    "session survives firefox launch",
+)
+
+
+def suckless_status_check(vm: VM) -> tuple[bool, str]:
+    """slstatus writes the bar text to the root window name; dwm
+    draws it (parsing the ^c#RRGGBB^ colour codes). Both halves
+    must be present: the segments and the colour codes."""
+    rc, out = vm.run(
+        GUEST_ENV + "xprop -root WM_NAME 2>/dev/null", timeout=60)
+    ok = "kbd" in out and "cpu" in out and "^c#" in out
+    return ok, (out.strip()[:200] if ok
+                else f"root WM_NAME lacks slstatus segments: "
+                     f"{out.strip()[:200]!r}")
+
+
+def suckless_keyboard_check(vm: VM) -> tuple[bool, str]:
+    """us,ara layouts with the Alt+Shift group toggle, as set by
+    the Xorg drop-in and re-asserted by the session script."""
+    rc, out = vm.run(
+        GUEST_ENV + "setxkbmap -query 2>/dev/null", timeout=60)
+    ok = "us,ara" in out and "grp:alt_shift_toggle" in out
+    return ok, out.replace("\n", " ")[:200]
+
+
+def suckless_help_check(vm: VM) -> tuple[bool, str]:
+    """First boot opens the keybinds help in mousepad (st cannot
+    shape Arabic); the shipped text carries both languages."""
+    rc, out = vm.run(
+        "pgrep -x mousepad >/dev/null && echo help-open || echo help-closed; "
+        "grep -c 'Super + Enter' /usr/share/faseela/suckless-keys.txt; "
+        "grep -c 'Alt + Shift' /usr/share/faseela/suckless-keys.txt",
+        timeout=60)
+    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    ok = "help-open" in out and lines.count("2") >= 1
+    vm.shot("suckless-help")
+    return ok, out.replace("\n", " ")[:200]
+
+
+def suckless_installer_check(vm: VM) -> tuple[bool, str]:
+    """Live-only installer entry: install-faseela (Super+Shift+i /
+    dmenu) plus the live desktop file it keys off. Entry presence
+    only; installing is the install test's job."""
+    rc, out = vm.run(
+        "test -x /usr/bin/install-faseela && echo launcher-ok; "
+        "test -f /usr/share/applications/faseela-install.desktop "
+        "&& echo entry-ok", timeout=60)
+    ok = "launcher-ok" in out and "entry-ok" in out
+    return ok, out.replace("\n", " ")[:200]
+
+
+def _suckless_polkit_launch(vm: VM) -> None:
+    """Type pkexec into the st that Super+Return opened, so the
+    request comes from the graphical session (see section header)."""
+    vm.type_text("pkexec true; echo $? > /tmp/suckless-polkit-rc\n")
+    time.sleep(2)
+
+
+def suckless_polkit_check(vm: VM) -> tuple[bool, str]:
+    return _wlroots_polkit_check(
+        vm, "suckless", "", launch_fn=_suckless_polkit_launch)
+
+
+def test_suckless(vm: VM) -> None:
+    """iso-suckless: LightDM greeter (Faseela wallpaper) into dwm."""
+    if not greeter_login_x11(vm):
+        return  # further checks are meaningless without a session
+    desktop_paints(vm)
+    ok, d = session_procs_alive(vm, ["dwm", "slstatus", "dunst"])
+    vm.check("session processes alive (dwm, slstatus, dunst)", ok, d)
+    ok, d = suckless_status_check(vm)
+    vm.check("status bar text present (slstatus, coloured)", ok, d)
+    ok, d = suckless_keyboard_check(vm)
+    vm.check("keyboard us,ara with Alt+Shift toggle", ok, d)
+    ok, d = suckless_help_check(vm)
+    vm.check("first-boot keybinds help opens (EN/AR)", ok, d)
+    # Close the help so later windows get the full tile area.
+    vm.run("pkill -x mousepad; sleep 2; echo help-closed", timeout=60)
+    ok, d = audio_check(vm)
+    vm.check("audio stack answers (pactl/wpctl)", ok, d)
+    ok, d = theme_check(vm)
+    vm.check("theme Faseela-Dark / Faseela", ok, d)
+    ok, d = failed_units(vm)
+    vm.check("systemd: 0 failed units", ok, d)
+    ok, d = network_check(vm, "iso-suckless")
+    vm.check("NetworkManager active + enabled, networkd inactive", ok, d)
+
+    # Super+Return is the terminal keybind a user presses first;
+    # prove it with a real key event, then reuse that st for the
+    # polkit proof (pkexec typed in-session).
+    vm.sendkey("meta_l-ret", 500)
+    deadline = time.monotonic() + 120
+    st_open = False
+    while time.monotonic() < deadline:
+        rc, out = vm.run(
+            "pgrep -x st >/dev/null && echo yes || echo no",
+            timeout=30)
+        if "yes" in out:
+            st_open = True
+            break
+        time.sleep(10)
+    vm.shot("suckless-st")
+    vm.check("Super+Return opens st", st_open,
+             "st process alive" if st_open else "no st after Super+Return")
+    if st_open:
+        time.sleep(5)  # shell prompt ready before typing pkexec
+        ok, d = suckless_polkit_check(vm)
+        vm.check("suckless polkit agent authenticates", ok, d)
+    else:
+        vm.check("suckless polkit agent authenticates", False,
+                 "no st window to launch pkexec from")
+
+    ok, d = launch_x11_app(vm, "pcmanfm", "pcmanfm", "app-pcmanfm")
+    vm.check("file manager opens (pcmanfm)", ok, d)
+    ok, d = launch_x11_app(vm, "faseela-store", "faseela-store",
+                           "app-faseela-store")
+    vm.check("faseela store opens", ok, d)
+    vm.run("pkill -x faseela-store; sleep 2; echo store-closed",
+           timeout=60)
+    ok, d = suckless_installer_check(vm)
+    vm.check("installer entry present (live)", ok, d)
+    ok, d = launch_x11_app(vm, "firefox", "firefox", "app-firefox")
+    vm.check("firefox opens a window", ok, d)
+    rc, out = vm.run(
+        "pgrep -x dwm >/dev/null && echo yes || echo no", timeout=30)
+    vm.check("session survives firefox launch", "yes" in out,
+             "dwm alive" if "yes" in out else "dwm died")
+
+
+# --------------------------------------------------------------------------
 # Verdict output + main.
 # --------------------------------------------------------------------------
 FLAVORS = {
@@ -6981,6 +7144,7 @@ FLAVORS = {
     "iso-cosmic": ("cosmic", test_cosmic),
     "iso-gnome": ("gnome", test_gnome),
     "iso-kde": ("kde", test_kde),
+    "iso-suckless": ("suckless", test_suckless),
     "iso-budgie": ("budgie", test_budgie),
     "iso-lxqt": ("lxqt", None),
     "iso-awesome": ("awesome", None),
@@ -7055,7 +7219,8 @@ def main() -> int:
     # iso-gnome boots with a NIC + absolute pointer for the store
     # E2E checks (real repository fetches, OCR-located clicks);
     # iso-sway, iso-hyprland, iso-cinnamon, iso-budgie, iso-lxqt,
-    # iso-enlightenment and iso-icewm boot with the pointer only,
+    # iso-enlightenment, iso-icewm and iso-suckless boot with the
+    # pointer only,
     # to click Authenticate in the polkit dialog; every other
     # flavor keeps -nic none and no pointer device.
     vm = VM(args.iso, args.out, accel, mem, cpus,
@@ -7063,7 +7228,8 @@ def main() -> int:
             tablet=flavor in ("iso-gnome", "iso-sway",
                               "iso-hyprland", "iso-cinnamon",
                               "iso-budgie", "iso-lxqt",
-                              "iso-enlightenment", "iso-icewm"))
+                              "iso-enlightenment", "iso-icewm",
+                              "iso-suckless"))
     note = ""
     try:
         vm.start()
