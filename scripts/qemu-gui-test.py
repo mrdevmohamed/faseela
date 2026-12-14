@@ -1566,7 +1566,10 @@ def _self_match_proof(pattern: str) -> str:
 # long-running manager (live proof on the proving ISO).
 SESSION_BINARIES = ("lightdm-session", "cinnamon-session", "xfce4-session",
                     "mate-session", "gnome-session-service",
-                    "budgie-panel", "labwc", "lxqt-session")
+                    "budgie-panel", "labwc", "lxqt-session",
+                    # Enlightenment's session binary is the window
+                    # manager itself (enlightenment_start execs it).
+                    "enlightenment")
 
 # Plasma session binaries for greeter_login_sddm's fallback (same
 # role as SESSION_BINARIES for X11/GNOME): startplasma-wayland
@@ -2384,6 +2387,19 @@ def _set_screensaver(vm: VM, flavor: str, enable: bool,
     only an explicit deactivate clears it (see
     _deactivate_screensaver). Best effort and never fatal: a missing
     schema must not fail a run."""
+    if flavor == "iso-enlightenment":
+        # Enlightenment drives the X screensaver/DPMS from its own
+        # config (600 s in the Faseela profile, no autolock); there
+        # is no gsettings/xfconf key. xset after session start holds
+        # until E reapplies its config, and the session only idles
+        # minutes before Firefox under TCG — disable at session
+        # start and restore the profile timeouts afterwards.
+        cmd = ("xset s 600 5 +dpms; xset dpms 600 600 600" if enable
+               else "xset s off -dpms")
+        vm.run((env or GUEST_ENV) +
+               "command -v xset >/dev/null 2>&1 && "
+               f"({cmd}) || true", timeout=60)
+        return
     entry = _SCREENSAVER.get(flavor)
     if not entry:
         return
@@ -2412,6 +2428,11 @@ def _deactivate_screensaver(vm: VM, flavor: str) -> None:
 
     Runs the flavor's `<saver>-command -d` when the command exists.
     Best effort and never fatal."""
+    if flavor == "iso-enlightenment":
+        vm.run(GUEST_ENV + "command -v xset >/dev/null 2>&1 && "
+               "xset s off -dpms || true", timeout=60)
+        vm.sendkey("shift", 500)  # wake a blanked DPMS display
+        return
     entry = _SCREENSAVER.get(flavor)
     if not entry:
         return
@@ -2696,7 +2717,7 @@ def desktop_paints(vm: VM, label: str = "desktop") -> bool:
 
 
 def test_x11(vm: VM, flavor: str) -> None:
-    """xfce / mate / cinnamon / lxqt (LightDM + X11)."""
+    """xfce / mate / cinnamon / lxqt / enlightenment (LightDM + X11)."""
     session_procs = {
         "iso-xfce": (["xfwm4", "xfce4-panel", "xfdesktop"],
                      "thunar", "xfce4-terminal"),
@@ -2712,6 +2733,12 @@ def test_x11(vm: VM, flavor: str) -> None:
         "iso-lxqt": (["lxqt-session", "openbox", "lxqt-panel",
                       "pcmanfm-qt"],
                      "pcmanfm-qt", "qterminal"),
+        # Enlightenment is one process: window manager, shelf/panel,
+        # desktop icons and gadgets all live in `enlightenment`.
+        # The flavor's file manager is PCManFM and its terminal is
+        # Terminology (the EFL terminal), not the Xfce pair.
+        "iso-enlightenment": (["enlightenment"],
+                              "pcmanfm", "terminology"),
     }
     procs, fm, term = session_procs[flavor]
     if not greeter_login_x11(vm):
@@ -2774,6 +2801,8 @@ def test_x11(vm: VM, flavor: str) -> None:
         test_mate_extras(vm)
     elif flavor == "iso-lxqt":
         test_lxqt_extras(vm)
+    elif flavor == "iso-enlightenment":
+        test_enlightenment_extras(vm)
 
 
 _CINNAMON_POLKIT_RULE = "/etc/polkit-1/rules.d/00-faseela-gui-test.rules"
@@ -3376,6 +3405,147 @@ def test_mate_extras(vm: VM, env: str | None = None) -> None:
         (env or GUEST_ENV) + "gsettings get org.mate.Marco.general theme", timeout=60)
     vm.check("Marco theme setting is Faseela-Dark",
              "'Faseela-Dark'" in out, out.strip())
+
+
+def test_enlightenment_extras(vm: VM) -> None:
+    """Enlightenment-specific gates: the Faseela defaults a first
+    boot must already have, with no config editing and no skips.
+    Every check here is a real gate — a missing keyboard layout,
+    wallpaper, installer icon, polkit agent, Bluetooth or printing
+    stack fails the flavor, exactly as a dead session would."""
+    # Keyboard: US + Arabic, Alt+Shift toggles. Enlightenment manages
+    # XKB itself, so this reads the live X server state (setxkbmap
+    # -query), not the config file that was supposed to set it: an
+    # E profile that resets the layout to us-only fails here.
+    rc, out = vm.run(GUEST_ENV + "setxkbmap -query 2>&1", timeout=60)
+    layout = re.search(r"^layout:\s*(\S+)", out, re.M)
+    options = re.search(r"^options:\s*(\S+)", out, re.M)
+    ok = bool(layout and layout.group(1) == "us,ara"
+              and options and "grp:alt_shift_toggle" in options.group(1))
+    vm.check("keyboard layout us,ara with Alt+Shift toggle", ok,
+             out.replace("\n", " ")[:300] or "setxkbmap gave no output")
+
+    # Arabic + English: the ar_EG locale is compiled, an Arabic font
+    # answers fontconfig, and the English locale is present too.
+    rc, out = vm.run(
+        "locale -a 2>/dev/null | grep -iE '^ar_EG\\.utf-?8$' | head -n1; "
+        "locale -a 2>/dev/null | grep -iE '^en_US\\.utf-?8$' | head -n1; "
+        + GUEST_ENV + "fc-match ':lang=ar' 2>/dev/null | head -n1",
+        timeout=60)
+    low = out.lower()
+    ok = ("ar_eg.utf" in low and "en_us.utf" in low
+          and "noto" in low)
+    vm.check("Arabic and English locales + Arabic font", ok,
+             out.replace("\n", " ")[:300] or "no locale/font output")
+
+    # Wallpaper + icon theme: the shipped Faseela background and the
+    # Faseela icon theme must be what the session config names, not
+    # upstream defaults. e.cfg is a binary eet file; its strings
+    # carry the background/theme names the profile seeded.
+    rc, out = vm.run(
+        "ls ~/.e/e/config/*/e.cfg 2>/dev/null | head -n1; "
+        "for f in ~/.e/e/config/*/e.cfg; do strings \"$f\" 2>/dev/null; done "
+        "| grep -iE 'faseela' | sort -u | head -n5; "
+        "test -f /usr/share/backgrounds/faseela/default.png "
+        "&& echo wallpaper-file-ok",
+        timeout=60)
+    ok = "wallpaper-file-ok" in out and "faseela" in out.lower()
+    vm.check("Faseela wallpaper seeded in Enlightenment config", ok,
+             out.replace("\n", " ")[:300] or "no e.cfg / wallpaper found")
+    vm.shot("desktop-enlightenment")
+
+    # Installer icon on the live desktop (live-only: Calamares
+    # finalize removes it from the installed system). The skel copy
+    # must have reached ~/Desktop and stay executable/trusted.
+    rc, out = vm.run(
+        "test -x /home/live/Desktop/faseela-install.desktop "
+        "&& echo installer-icon-ok; "
+        "test -x /usr/sbin/faseela-install && echo installer-bin-ok",
+        timeout=60)
+    vm.check("installer icon on live desktop",
+             "installer-icon-ok" in out and "installer-bin-ok" in out,
+             out.replace("\n", " ")[:200] or "installer icon missing")
+
+    # Polkit agent: without one, pkexec (Faseela Store, Calamares)
+    # fails with no password dialog at all. Enlightenment's own
+    # polkit module is the agent (enabled in the standard profile;
+    # the session autostarts no second agent). It lives inside the
+    # enlightenment process, so probe the loaded-module list via
+    # enlightenment_remote (msgbus module) instead of pgrep.
+    rc, out = vm.run(
+        GUEST_ENV + "enlightenment_remote -module-list 2>/dev/null "
+        "| grep -iE '^polkit[[:space:]]+1|polkit.*enabled' "
+        ">/dev/null && echo polkit-agent-ok || echo polkit-agent-missing",
+        timeout=60)
+    vm.check("polkit agent running", "polkit-agent-ok" in out,
+             out.strip()[:200])
+
+    # Bluetooth: bluez service up and the blueman tray applet alive
+    # in the shelf systray, manager installed for pairing.
+    rc, out = vm.run(
+        "systemctl is-active bluetooth; "
+        "pgrep -u live -x blueman-applet >/dev/null "
+        "&& echo blueman-applet-ok || echo blueman-applet-missing; "
+        "command -v blueman-manager || echo blueman-manager-missing",
+        timeout=60)
+    ok = ("active" in out and "blueman-applet-ok" in out
+          and "blueman-manager-missing" not in out)
+    vm.check("bluetooth service + blueman applet", ok,
+             out.replace("\n", " ")[:300])
+
+    # Network tray applet in the shelf systray (NetworkManager
+    # itself is gated by network_check in test_x11).
+    rc, out = vm.run(
+        "pgrep -u live -x nm-applet >/dev/null "
+        "&& echo nm-applet-ok || echo nm-applet-missing",
+        timeout=60)
+    vm.check("network tray applet running", "nm-applet-ok" in out,
+             out.strip()[:200])
+
+    # Printing: CUPS up, the GTK printer tool installed.
+    rc, out = vm.run(
+        "systemctl is-active cups; "
+        "command -v system-config-printer lpstat "
+        "|| echo printing-tools-missing",
+        timeout=60)
+    ok = "active" in out and "printing-tools-missing" not in out
+    vm.check("printing stack (cups + system-config-printer)", ok,
+             out.replace("\n", " ")[:300])
+
+    # Keybinds help ships with the session and names the Super-key
+    # bindings the profile sets, so a first-boot user can discover
+    # them without editing config.
+    rc, out = vm.run(
+        "test -s /usr/share/faseela/enlightenment-keybinds.txt "
+        "&& grep -c 'Super' /usr/share/faseela/enlightenment-keybinds.txt "
+        "|| echo keybinds-help-missing",
+        timeout=60)
+    n = out.strip().splitlines()[-1] if out.strip() else "?"
+    vm.check("keybinds help installed",
+             n.isdigit() and int(n) >= 3,
+             f"{n} Super bindings documented"
+             if n.isdigit() else out.strip()[:200])
+
+    # Full polkit path, not just a loaded module: pkexec launched
+    # into the graphical session must paint Enlightenment's own
+    # polkit dialog ("Please enter password", OK/Cancel — the entry
+    # is focused, Enter submits), accept the typed password and
+    # exit 0 — the same proof iso-sway/iso-hyprland run, with the
+    # E agent probe and dialog shape. Runs last: it sets and
+    # restores throwaway passwords.
+    ok, d = _wlroots_polkit_check(
+        vm, "enlightenment",
+        GUEST_ENV + "(sh -c 'pkexec true; "
+        "echo $? > /tmp/enlightenment-polkit-rc' "
+        ">/tmp/enlightenment-polkit.log 2>&1 &); echo launched",
+        agent_probe=(GUEST_ENV +
+                     "enlightenment_remote -module-list 2>/dev/null "
+                     "| grep -qiE '^polkit[[:space:]]+1' "
+                     "&& echo agent-yes || echo agent-no"),
+        agent_name="enlightenment polkit module",
+        dialog_word="password",
+        submit="enter")
+    vm.check("polkit agent authenticates", ok, d)
 
 
 def _set_gnome_idle_delay(vm: VM, delay: int) -> None:
@@ -5595,20 +5765,34 @@ _SWAY_POLKIT_RULE = "/usr/share/polkit-1/rules.d/00-faseela-gui-test.rules"
 
 
 def _wlroots_polkit_check(vm: VM, slug: str,
-                          launch_cmd: str) -> tuple[bool, str]:
+                          launch_cmd: str,
+                          agent_probe: str | None = None,
+                          agent_name: str = ("polkit-mate-"
+                                             "authentication-agent-1 / "
+                                             "hyprpolkitagent / "
+                                             "budgie-polkit-dialog"),
+                          dialog_word: str = "Authenticate",
+                          submit: str = "click") -> tuple[bool, str]:
     """The session's polkit agent authenticates a real pkexec.
 
     Shared by iso-sway and iso-hyprland (the two console-login
-    wlroots flavors): `slug` names the screenshots / rc marker,
-    `launch_cmd` starts `pkexec true` inside the graphical
-    session (swaymsg exec / hyprctl Lua dispatcher) and writes
-    its exit status to /tmp/<slug>-polkit-rc.
+    wlroots flavors), iso-budgie and iso-enlightenment: `slug` names the
+    screenshots / rc marker, `launch_cmd` starts `pkexec true`
+    inside the graphical session (swaymsg exec / hyprctl Lua
+    dispatcher / X11 session env) and writes its exit status to
+    /tmp/<slug>-polkit-rc. `agent_probe` overrides the agent-alive
+    probe (Enlightenment's agent is a module inside the WM, probed
+    via enlightenment_remote -module-list); `dialog_word` is the
+    OCR word proving the dialog painted ("Authenticate" button on
+    mate-polkit, "password" in E's "Please enter password" dialog);
+    `submit="enter"` presses Enter in the focused entry instead of
+    clicking the button (E's dialog: OK/Cancel, entry focused).
 
     Sway shipped with no running authentication agent, so every
     pkexec from the GUI (store installs, Calamares) failed with no
     dialog at all. The flavors now autostart a polkit agent
     (polkit-mate-authentication-agent-1 on Sway; the probe also
-    accepts hyprpolkitagent); prove the whole path a user
+    accepts hyprpolkitagent and budgie-polkit-dialog); prove the whole path a user
     takes: agent process alive in the live session, `pkexec true`
     launched from the graphical session, the
     authentication dialog actually painting (screenshot + OCR),
@@ -5644,14 +5828,13 @@ def _wlroots_polkit_check(vm: VM, slug: str,
     empty passwords restored) so the foot/store/firefox checks
     after this one see the live session as shipped."""
     rc, out = vm.run(
-        "pgrep -u live -f '[p]olkit-mate-authentication-agent-1"
-        "|[h]yprpolkitagent|[b]udgie-polkit-dialog' "
-        ">/dev/null && echo agent-yes || echo agent-no", timeout=60)
+        agent_probe or
+        ("pgrep -u live -f '[p]olkit-mate-authentication-agent-1"
+         "|[h]yprpolkitagent|[b]udgie-polkit-dialog' "
+         ">/dev/null && echo agent-yes || echo agent-no"), timeout=60)
     if "agent-yes" not in out:
         vm.shot(f"{slug}-polkit-dialog")
-        return False, ("no polkit authentication agent "
-                       "(polkit-mate-authentication-agent-1 / "
-                       "hyprpolkitagent / budgie-polkit-dialog) "
+        return False, (f"no polkit authentication agent ({agent_name}) "
                        "not running in the live session")
     # Evidence for the root cause, whatever it turns out to be:
     # who the subject is and every rule polkitd loaded.
@@ -5704,8 +5887,7 @@ def _wlroots_polkit_check(vm: VM, slug: str,
         vm.run(f"rm -f /tmp/{slug}-polkit-rc", timeout=30)
         vm.run(launch_cmd, timeout=60)
         # Poll for the dialog: screenshot each round (the artifact
-        # keeps the final frame) and OCR for the Authenticate
-        # button.
+        # keeps the final frame) and OCR for the dialog word.
         word = None
         entry = None
         seen = ""
@@ -5714,7 +5896,7 @@ def _wlroots_polkit_check(vm: VM, slug: str,
             vm.shot(f"{slug}-polkit-dialog")
             words = ocr_words(vm, f"{slug}-polkit-dialog")
             seen = " ".join(w["text"] for w in words)[:300]
-            word = find_word(words, "Authenticate", pick="lowest")
+            word = find_word(words, dialog_word, pick="lowest")
             if word is not None:
                 entry = find_word(words, "Password", pick="lowest")
                 break
@@ -5736,8 +5918,9 @@ def _wlroots_polkit_check(vm: VM, slug: str,
             time.sleep(8)
         # Focus the password entry if its label OCR'd (the entry
         # sits right of the label), then type the throwaway
-        # password and click Authenticate.
-        if entry is not None:
+        # password and submit (click Authenticate, or Enter in
+        # Enlightenment's focused entry).
+        if entry is not None and submit == "click":
             vm.mouse_click(entry["x"] + entry["w"] + 120,
                            entry["y"] + entry["h"] // 2)
             time.sleep(1)
@@ -5745,7 +5928,10 @@ def _wlroots_polkit_check(vm: VM, slug: str,
         time.sleep(1)
         vm.shot(f"{slug}-polkit-typed")
         cx, cy = word["x"] + word["w"] // 2, word["y"] + word["h"] // 2
-        vm.mouse_click(cx, cy)
+        if submit == "enter":
+            vm.sendkey("ret", 500)
+        else:
+            vm.mouse_click(cx, cy)
         time.sleep(3)
         vm.shot(f"{slug}-polkit-after")
         deadline = time.monotonic() + 120
@@ -5754,14 +5940,15 @@ def _wlroots_polkit_check(vm: VM, slug: str,
                              timeout=30)
             if out.strip():
                 ok = out.strip() == "0"
+                how = ("pressed Enter" if submit == "enter"
+                       else f"clicked Authenticate at ({cx},{cy})")
                 return ok, (f"agent alive; dialog painted; typed "
-                            f"password and clicked Authenticate "
-                            f"at ({cx},{cy}); "
+                            f"password and {how}; "
                             f"pkexec rc={out.strip()}")
             if time.monotonic() >= deadline:
                 vm.shot(f"{slug}-polkit-after")
                 return False, ("dialog painted, password typed "
-                               "and Authenticate clicked, but "
+                               "and submitted, but "
                                "pkexec never exited within 120s "
                                "(password rejected?)")
             time.sleep(8)
@@ -6398,6 +6585,7 @@ FLAVORS = {
     "iso-xfce": ("xfce", None),
     "iso-mate": ("mate", None),
     "iso-cinnamon": ("cinnamon", None),
+    "iso-enlightenment": ("enlightenment", None),
     "iso-cosmic": ("cosmic", test_cosmic),
     "iso-gnome": ("gnome", test_gnome),
     "iso-kde": ("kde", test_kde),
@@ -6473,15 +6661,16 @@ def main() -> int:
 
     # iso-gnome boots with a NIC + absolute pointer for the store
     # E2E checks (real repository fetches, OCR-located clicks);
-    # iso-sway, iso-hyprland and iso-cinnamon boot with the
-    # pointer only, to click Authenticate in the polkit dialog;
-    # every other flavor
+    # iso-sway, iso-hyprland, iso-cinnamon, iso-budgie, iso-lxqt
+    # and iso-enlightenment boot with the pointer only, to click
+    # Authenticate in the polkit dialog; every other flavor
     # keeps -nic none and no pointer device.
     vm = VM(args.iso, args.out, accel, mem, cpus,
             network=flavor == "iso-gnome",
             tablet=flavor in ("iso-gnome", "iso-sway",
                               "iso-hyprland", "iso-cinnamon",
-                              "iso-budgie", "iso-lxqt"))
+                              "iso-budgie", "iso-lxqt",
+                              "iso-enlightenment"))
     note = ""
     try:
         vm.start()
@@ -6490,7 +6679,7 @@ def main() -> int:
         if flavor == "iso-nogui":
             test_nogui(vm)
         elif flavor in ("iso-xfce", "iso-mate", "iso-cinnamon",
-                        "iso-lxqt"):
+                        "iso-lxqt", "iso-enlightenment"):
             test_x11(vm, flavor)
         elif fn is not None:
             fn(vm)

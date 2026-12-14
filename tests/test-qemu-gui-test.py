@@ -3408,6 +3408,104 @@ class XfceExtrasTests(unittest.TestCase):
         self.assertEqual(vm.keys, ["spc"])
 
 
+class EnlightenmentExtrasTests(unittest.TestCase):
+    """iso-enlightenment extras are real gates, no skips: keyboard
+    us,ara/Alt+Shift, Arabic+English, Faseela wallpaper config,
+    installer icon, polkit agent + authentication, Bluetooth,
+    network applet, printing and keybinds help. The polkit dialog
+    proof itself is _wlroots_polkit_check (tested via sway/hyprland
+    fakes); here it is mocked to pin that extras run it and record
+    its verdict."""
+
+    GOOD = [
+        "rules:      evdev\nlayout:     us,ara\n"
+        "options:    grp:alt_shift_toggle\n",
+        "ar_EG.utf8\nen_US.utf8\n"
+        "NotoSansArabic-Regular.ttf: \"Noto Sans Arabic\" \"Regular\"\n",
+        "/home/live/.e/e/config/default/e.cfg\nFaseela\n"
+        "wallpaper-file-ok\n",
+        "installer-icon-ok\ninstaller-bin-ok\n",
+        "polkit-agent-ok\n",
+        "active\nblueman-applet-ok\n/usr/bin/blueman-manager\n",
+        "nm-applet-ok\n",
+        "active\n/usr/bin/system-config-printer\n/usr/bin/lpstat\n",
+        "6\n",
+    ]
+
+    def _run(self, outputs):
+        vm = FakeVM(run_script=list(outputs))
+        with mock.patch.object(
+                driver, "_wlroots_polkit_check",
+                return_value=(True, "agent alive; pkexec rc=0")) as polkit:
+            driver.test_enlightenment_extras(vm)
+        return vm, polkit
+
+    def test_all_extras_pass_on_a_good_session(self):
+        vm, polkit = self._run(self.GOOD)
+        self.assertEqual(
+            [c["name"] for c in vm.checks],
+            ["keyboard layout us,ara with Alt+Shift toggle",
+             "Arabic and English locales + Arabic font",
+             "Faseela wallpaper seeded in Enlightenment config",
+             "installer icon on live desktop",
+             "polkit agent running",
+             "bluetooth service + blueman applet",
+             "network tray applet running",
+             "printing stack (cups + system-config-printer)",
+             "keybinds help installed",
+             "polkit agent authenticates"])
+        self.assertTrue(all(c["ok"] for c in vm.checks), vm.checks)
+        self.assertIn("desktop-enlightenment", vm.shots)
+        # The dialog proof is launched into the X11 session env,
+        # with E's native-agent probe and Enter-submit dialog shape.
+        slug, launch = polkit.call_args[0][1], polkit.call_args[0][2]
+        self.assertEqual(slug, "enlightenment")
+        self.assertIn("DISPLAY=:0", launch)
+        self.assertIn("pkexec true", launch)
+        kwargs = polkit.call_args[1]
+        self.assertIn("enlightenment_remote -module-list",
+                      kwargs["agent_probe"])
+        self.assertEqual(kwargs["dialog_word"], "password")
+        self.assertEqual(kwargs["submit"], "enter")
+
+    def test_us_only_keyboard_fails(self):
+        outputs = ["layout:     us\n"] + self.GOOD[1:]
+        vm, _polkit = self._run(outputs)
+        kbd = vm.checks[0]
+        self.assertFalse(kbd["ok"])
+        self.assertIn("layout:", kbd["detail"])
+
+    def test_missing_installer_icon_fails(self):
+        outputs = list(self.GOOD)
+        outputs[3] = "installer-bin-ok\n"
+        vm, _polkit = self._run(outputs)
+        icon = next(c for c in vm.checks
+                    if c["name"] == "installer icon on live desktop")
+        self.assertFalse(icon["ok"])
+
+    def test_flavor_registered(self):
+        self.assertEqual(driver.FLAVORS["iso-enlightenment"],
+                         ("enlightenment", None))
+        self.assertIn("enlightenment", driver.SESSION_BINARIES)
+
+    def test_screensaver_xset(self):
+        # E drives the X screensaver/DPMS from its config; the
+        # driver disables via xset at session start and restores
+        # the profile timeouts afterwards.
+        vm = FakeVM()
+        driver._set_screensaver(vm, "iso-enlightenment", False)
+        self.assertTrue(any("xset s off -dpms" in c
+                            for c in vm.commands), vm.commands)
+        vm2 = FakeVM()
+        driver._set_screensaver(vm2, "iso-enlightenment", True)
+        self.assertTrue(any("xset s 600 5 +dpms" in c
+                            for c in vm2.commands), vm2.commands)
+        vm3 = FakeVM()
+        driver._deactivate_screensaver(vm3, "iso-enlightenment")
+        self.assertTrue(any("xset s off -dpms" in c
+                            for c in vm3.commands), vm3.commands)
+
+
 class XprobeRecursiveWalkTests(unittest.TestCase):
     """Bug 5a (run 47751828821 + retest-13 live runs): xprobe.py listed
     ROOT children only, so a mapped Firefox window reparented into a
@@ -3730,6 +3828,19 @@ class PlanMatrixTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.matrix_of(r), ["iso-kde"])
 
+
+    def test_enlightenment_in_known_flavors(self):
+        # The iso-enlightenment map entry: a run holding only
+        # out-iso-enlightenment tests exactly iso-enlightenment,
+        # against faseela-enlightenment-x86_64.iso.
+        r = self.run_plan("", "iso-enlightenment")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.matrix_of(r), ["iso-enlightenment"])
+        self.assertIn("has_iso=true", r.stdout)
+        self.assertIn("faseela-enlightenment-x86_64.iso", r.stdout)
+        r = self.run_plan("iso-enlightenment", "iso-enlightenment")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.matrix_of(r), ["iso-enlightenment"])
 
     def test_hyprland_in_known_flavors(self):
         # The iso-hyprland map entry: a run holding only
