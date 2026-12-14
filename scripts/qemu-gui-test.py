@@ -2387,6 +2387,19 @@ def _set_screensaver(vm: VM, flavor: str, enable: bool,
     only an explicit deactivate clears it (see
     _deactivate_screensaver). Best effort and never fatal: a missing
     schema must not fail a run."""
+    if flavor == "iso-enlightenment":
+        # Enlightenment drives the X screensaver/DPMS from its own
+        # config (600 s in the Faseela profile, no autolock); there
+        # is no gsettings/xfconf key. xset after session start holds
+        # until E reapplies its config, and the session only idles
+        # minutes before Firefox under TCG — disable at session
+        # start and restore the profile timeouts afterwards.
+        cmd = ("xset s 600 5 +dpms; xset dpms 600 600 600" if enable
+               else "xset s off -dpms")
+        vm.run((env or GUEST_ENV) +
+               "command -v xset >/dev/null 2>&1 && "
+               f"({cmd}) || true", timeout=60)
+        return
     entry = _SCREENSAVER.get(flavor)
     if not entry:
         return
@@ -2415,6 +2428,11 @@ def _deactivate_screensaver(vm: VM, flavor: str) -> None:
 
     Runs the flavor's `<saver>-command -d` when the command exists.
     Best effort and never fatal."""
+    if flavor == "iso-enlightenment":
+        vm.run(GUEST_ENV + "command -v xset >/dev/null 2>&1 && "
+               "xset s off -dpms || true", timeout=60)
+        vm.sendkey("shift", 500)  # wake a blanked DPMS display
+        return
     entry = _SCREENSAVER.get(flavor)
     if not entry:
         return
@@ -3449,10 +3467,14 @@ def test_enlightenment_extras(vm: VM) -> None:
              out.replace("\n", " ")[:200] or "installer icon missing")
 
     # Polkit agent: without one, pkexec (Faseela Store, Calamares)
-    # fails with no password dialog at all. Enlightenment ships no
-    # agent of its own, so the session autostarts mate-polkit.
+    # fails with no password dialog at all. Enlightenment's own
+    # polkit module is the agent (enabled in the standard profile;
+    # the session autostarts no second agent). It lives inside the
+    # enlightenment process, so probe the loaded-module list via
+    # enlightenment_remote (msgbus module) instead of pgrep.
     rc, out = vm.run(
-        "pgrep -u live -f '[p]olkit-mate-authentication-agent-1' "
+        GUEST_ENV + "enlightenment_remote -module-list 2>/dev/null "
+        "| grep -iE '^polkit[[:space:]]+1|polkit.*enabled' "
         ">/dev/null && echo polkit-agent-ok || echo polkit-agent-missing",
         timeout=60)
     vm.check("polkit agent running", "polkit-agent-ok" in out,
@@ -3504,17 +3526,25 @@ def test_enlightenment_extras(vm: VM) -> None:
              f"{n} Super bindings documented"
              if n.isdigit() else out.strip()[:200])
 
-    # Full polkit path, not just an alive agent: pkexec launched
-    # into the graphical session must paint the mate-polkit dialog,
-    # accept the typed password and exit 0 — the same proof
-    # iso-sway/iso-hyprland run (_wlroots_polkit_check; the launch
-    # differs, X11 session env instead of swaymsg/hyprctl). Runs
-    # last: it sets and restores throwaway passwords.
+    # Full polkit path, not just a loaded module: pkexec launched
+    # into the graphical session must paint Enlightenment's own
+    # polkit dialog ("Please enter password", OK/Cancel — the entry
+    # is focused, Enter submits), accept the typed password and
+    # exit 0 — the same proof iso-sway/iso-hyprland run, with the
+    # E agent probe and dialog shape. Runs last: it sets and
+    # restores throwaway passwords.
     ok, d = _wlroots_polkit_check(
         vm, "enlightenment",
         GUEST_ENV + "(sh -c 'pkexec true; "
         "echo $? > /tmp/enlightenment-polkit-rc' "
-        ">/tmp/enlightenment-polkit.log 2>&1 &); echo launched")
+        ">/tmp/enlightenment-polkit.log 2>&1 &); echo launched",
+        agent_probe=(GUEST_ENV +
+                     "enlightenment_remote -module-list 2>/dev/null "
+                     "| grep -qiE '^polkit[[:space:]]+1' "
+                     "&& echo agent-yes || echo agent-no"),
+        agent_name="enlightenment polkit module",
+        dialog_word="password",
+        submit="enter")
     vm.check("polkit agent authenticates", ok, d)
 
 
@@ -5735,20 +5765,34 @@ _SWAY_POLKIT_RULE = "/usr/share/polkit-1/rules.d/00-faseela-gui-test.rules"
 
 
 def _wlroots_polkit_check(vm: VM, slug: str,
-                          launch_cmd: str) -> tuple[bool, str]:
+                          launch_cmd: str,
+                          agent_probe: str | None = None,
+                          agent_name: str = ("polkit-mate-"
+                                             "authentication-agent-1 / "
+                                             "hyprpolkitagent / "
+                                             "budgie-polkit-dialog"),
+                          dialog_word: str = "Authenticate",
+                          submit: str = "click") -> tuple[bool, str]:
     """The session's polkit agent authenticates a real pkexec.
 
     Shared by iso-sway and iso-hyprland (the two console-login
-    wlroots flavors): `slug` names the screenshots / rc marker,
-    `launch_cmd` starts `pkexec true` inside the graphical
-    session (swaymsg exec / hyprctl Lua dispatcher) and writes
-    its exit status to /tmp/<slug>-polkit-rc.
+    wlroots flavors), iso-budgie and iso-enlightenment: `slug` names the
+    screenshots / rc marker, `launch_cmd` starts `pkexec true`
+    inside the graphical session (swaymsg exec / hyprctl Lua
+    dispatcher / X11 session env) and writes its exit status to
+    /tmp/<slug>-polkit-rc. `agent_probe` overrides the agent-alive
+    probe (Enlightenment's agent is a module inside the WM, probed
+    via enlightenment_remote -module-list); `dialog_word` is the
+    OCR word proving the dialog painted ("Authenticate" button on
+    mate-polkit, "password" in E's "Please enter password" dialog);
+    `submit="enter"` presses Enter in the focused entry instead of
+    clicking the button (E's dialog: OK/Cancel, entry focused).
 
     Sway shipped with no running authentication agent, so every
     pkexec from the GUI (store installs, Calamares) failed with no
     dialog at all. The flavors now autostart a polkit agent
     (polkit-mate-authentication-agent-1 on Sway; the probe also
-    accepts hyprpolkitagent); prove the whole path a user
+    accepts hyprpolkitagent and budgie-polkit-dialog); prove the whole path a user
     takes: agent process alive in the live session, `pkexec true`
     launched from the graphical session, the
     authentication dialog actually painting (screenshot + OCR),
@@ -5784,14 +5828,13 @@ def _wlroots_polkit_check(vm: VM, slug: str,
     empty passwords restored) so the foot/store/firefox checks
     after this one see the live session as shipped."""
     rc, out = vm.run(
-        "pgrep -u live -f '[p]olkit-mate-authentication-agent-1"
-        "|[h]yprpolkitagent|[b]udgie-polkit-dialog' "
-        ">/dev/null && echo agent-yes || echo agent-no", timeout=60)
+        agent_probe or
+        ("pgrep -u live -f '[p]olkit-mate-authentication-agent-1"
+         "|[h]yprpolkitagent|[b]udgie-polkit-dialog' "
+         ">/dev/null && echo agent-yes || echo agent-no"), timeout=60)
     if "agent-yes" not in out:
         vm.shot(f"{slug}-polkit-dialog")
-        return False, ("no polkit authentication agent "
-                       "(polkit-mate-authentication-agent-1 / "
-                       "hyprpolkitagent / budgie-polkit-dialog) "
+        return False, (f"no polkit authentication agent ({agent_name}) "
                        "not running in the live session")
     # Evidence for the root cause, whatever it turns out to be:
     # who the subject is and every rule polkitd loaded.
@@ -5844,8 +5887,7 @@ def _wlroots_polkit_check(vm: VM, slug: str,
         vm.run(f"rm -f /tmp/{slug}-polkit-rc", timeout=30)
         vm.run(launch_cmd, timeout=60)
         # Poll for the dialog: screenshot each round (the artifact
-        # keeps the final frame) and OCR for the Authenticate
-        # button.
+        # keeps the final frame) and OCR for the dialog word.
         word = None
         entry = None
         seen = ""
@@ -5854,7 +5896,7 @@ def _wlroots_polkit_check(vm: VM, slug: str,
             vm.shot(f"{slug}-polkit-dialog")
             words = ocr_words(vm, f"{slug}-polkit-dialog")
             seen = " ".join(w["text"] for w in words)[:300]
-            word = find_word(words, "Authenticate", pick="lowest")
+            word = find_word(words, dialog_word, pick="lowest")
             if word is not None:
                 entry = find_word(words, "Password", pick="lowest")
                 break
@@ -5876,8 +5918,9 @@ def _wlroots_polkit_check(vm: VM, slug: str,
             time.sleep(8)
         # Focus the password entry if its label OCR'd (the entry
         # sits right of the label), then type the throwaway
-        # password and click Authenticate.
-        if entry is not None:
+        # password and submit (click Authenticate, or Enter in
+        # Enlightenment's focused entry).
+        if entry is not None and submit == "click":
             vm.mouse_click(entry["x"] + entry["w"] + 120,
                            entry["y"] + entry["h"] // 2)
             time.sleep(1)
@@ -5885,7 +5928,10 @@ def _wlroots_polkit_check(vm: VM, slug: str,
         time.sleep(1)
         vm.shot(f"{slug}-polkit-typed")
         cx, cy = word["x"] + word["w"] // 2, word["y"] + word["h"] // 2
-        vm.mouse_click(cx, cy)
+        if submit == "enter":
+            vm.sendkey("ret", 500)
+        else:
+            vm.mouse_click(cx, cy)
         time.sleep(3)
         vm.shot(f"{slug}-polkit-after")
         deadline = time.monotonic() + 120
@@ -5894,14 +5940,15 @@ def _wlroots_polkit_check(vm: VM, slug: str,
                              timeout=30)
             if out.strip():
                 ok = out.strip() == "0"
+                how = ("pressed Enter" if submit == "enter"
+                       else f"clicked Authenticate at ({cx},{cy})")
                 return ok, (f"agent alive; dialog painted; typed "
-                            f"password and clicked Authenticate "
-                            f"at ({cx},{cy}); "
+                            f"password and {how}; "
                             f"pkexec rc={out.strip()}")
             if time.monotonic() >= deadline:
                 vm.shot(f"{slug}-polkit-after")
                 return False, ("dialog painted, password typed "
-                               "and Authenticate clicked, but "
+                               "and submitted, but "
                                "pkexec never exited within 120s "
                                "(password rejected?)")
             time.sleep(8)

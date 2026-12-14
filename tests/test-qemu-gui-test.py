@@ -3456,11 +3456,17 @@ class EnlightenmentExtrasTests(unittest.TestCase):
              "polkit agent authenticates"])
         self.assertTrue(all(c["ok"] for c in vm.checks), vm.checks)
         self.assertIn("desktop-enlightenment", vm.shots)
-        # The dialog proof is launched into the X11 session env.
+        # The dialog proof is launched into the X11 session env,
+        # with E's native-agent probe and Enter-submit dialog shape.
         slug, launch = polkit.call_args[0][1], polkit.call_args[0][2]
         self.assertEqual(slug, "enlightenment")
         self.assertIn("DISPLAY=:0", launch)
         self.assertIn("pkexec true", launch)
+        kwargs = polkit.call_args[1]
+        self.assertIn("enlightenment_remote -module-list",
+                      kwargs["agent_probe"])
+        self.assertEqual(kwargs["dialog_word"], "password")
+        self.assertEqual(kwargs["submit"], "enter")
 
     def test_us_only_keyboard_fails(self):
         outputs = ["layout:     us\n"] + self.GOOD[1:]
@@ -3481,6 +3487,23 @@ class EnlightenmentExtrasTests(unittest.TestCase):
         self.assertEqual(driver.FLAVORS["iso-enlightenment"],
                          ("enlightenment", None))
         self.assertIn("enlightenment", driver.SESSION_BINARIES)
+
+    def test_screensaver_xset(self):
+        # E drives the X screensaver/DPMS from its config; the
+        # driver disables via xset at session start and restores
+        # the profile timeouts afterwards.
+        vm = FakeVM()
+        driver._set_screensaver(vm, "iso-enlightenment", False)
+        self.assertTrue(any("xset s off -dpms" in c
+                            for c in vm.commands), vm.commands)
+        vm2 = FakeVM()
+        driver._set_screensaver(vm2, "iso-enlightenment", True)
+        self.assertTrue(any("xset s 600 5 +dpms" in c
+                            for c in vm2.commands), vm2.commands)
+        vm3 = FakeVM()
+        driver._deactivate_screensaver(vm3, "iso-enlightenment")
+        self.assertTrue(any("xset s off -dpms" in c
+                            for c in vm3.commands), vm3.commands)
 
 
 class XprobeRecursiveWalkTests(unittest.TestCase):
