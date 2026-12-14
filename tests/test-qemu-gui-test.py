@@ -5017,7 +5017,7 @@ class OpenboxTests(unittest.TestCase):
     def test_flavors_entry(self):
         self.assertEqual(driver.FLAVORS["iso-openbox"], ("openbox", None))
         self.assertIn("iso-openbox", sorted(driver.FLAVORS))
-        self.assertEqual(len(driver.FLAVORS), 16)
+        self.assertEqual(len(driver.FLAVORS), 17)
 
     def test_x11_flow_wiring(self):
         import inspect
@@ -5085,6 +5085,69 @@ class I3Tests(unittest.TestCase):
         driver.test_i3_extras(vm, agent_wait=0)
         self.assertEqual(len(vm.checks), 8)
         self.assertFalse(any(c["ok"] for c in vm.checks), vm.checks)
+
+
+class SucklessTests(unittest.TestCase):
+    """iso-suckless driver support: LightDM + dwm. Helpers exercised
+    against canned guest output; flow wiring asserted on the source,
+    as with iso-hyprland."""
+
+    def test_flavors_entry(self):
+        self.assertEqual(driver.FLAVORS["iso-suckless"],
+                         ("suckless", driver.test_suckless))
+        self.assertIn("iso-suckless", sorted(driver.FLAVORS))
+        self.assertIsNot(driver.test_suckless, driver.test_x11)
+
+    def test_tablet_for_polkit_clicks(self):
+        import inspect
+        src = inspect.getsource(driver.main)
+        self.assertIn('"iso-suckless"', src)
+        self.assertIn("tablet=flavor in", src)
+
+    def test_check_list_matches_flow(self):
+        import inspect
+        self.assertEqual(len(driver.SUCKLESS_CHECK_NAMES), 18)
+        src = inspect.getsource(driver.test_suckless)
+        flat = " ".join(src.split())
+        for name in driver.SUCKLESS_CHECK_NAMES:
+            if name in ("greeter paints",
+                        "greeter login starts a session"):
+                # Recorded by greeter_login_x11(), not a literal here.
+                self.assertIn("greeter_login_x11(vm)", src)
+                continue
+            if name == "desktop paints":
+                self.assertIn("desktop_paints(vm)", src)
+                continue
+            self.assertIn(" ".join(name.split())[:40], flat, name)
+
+    def test_status_check_requires_colour_codes(self):
+        vm = FakeVM(run_script=[
+            'WM_NAME(STRING) = "^c#2DD4BF^kbd us^d^  cpu 3%"\n'])
+        ok, _ = driver.suckless_status_check(vm)
+        self.assertTrue(ok)
+        # Segments without colour codes = status2d/slstatus config
+        # mismatch; must not pass as "coloured".
+        vm = FakeVM(run_script=['WM_NAME(STRING) = "kbd us  cpu 3%"\n'])
+        ok, _ = driver.suckless_status_check(vm)
+        self.assertFalse(ok)
+
+    def test_keyboard_check(self):
+        vm = FakeVM(run_script=[
+            "rules:      evdev\nlayout:     us,ara\n"
+            "options:    grp:alt_shift_toggle\n"])
+        ok, _ = driver.suckless_keyboard_check(vm)
+        self.assertTrue(ok)
+        vm = FakeVM(run_script=["layout:     us\n"])
+        ok, _ = driver.suckless_keyboard_check(vm)
+        self.assertFalse(ok)
+
+    def test_installer_check(self):
+        vm = FakeVM(run_script=["launcher-ok\nentry-ok\n"])
+        ok, _ = driver.suckless_installer_check(vm)
+        self.assertTrue(ok)
+        vm = FakeVM(run_script=["launcher-ok\n"])
+        ok, _ = driver.suckless_installer_check(vm)
+        self.assertFalse(ok)
 
 
 if __name__ == "__main__":
