@@ -1566,7 +1566,7 @@ def _self_match_proof(pattern: str) -> str:
 # long-running manager (live proof on the proving ISO).
 SESSION_BINARIES = ("lightdm-session", "cinnamon-session", "xfce4-session",
                     "mate-session", "gnome-session-service",
-                    "budgie-panel", "labwc")
+                    "budgie-panel", "labwc", "lxqt-session")
 
 # Plasma session binaries for greeter_login_sddm's fallback (same
 # role as SESSION_BINARIES for X11/GNOME): startplasma-wayland
@@ -2625,7 +2625,7 @@ def dump_login_diagnostics(vm: VM) -> None:
         ("sessions", "loginctl list-sessions --no-legend 2>&1"),
         ("processes",
          "ps -eo pid,etimes,user,args | grep -E "
-         "'lightdm|cinnamon|muffin|xfce|mate-session|marco|Xorg|greeter' "
+         "'lightdm|cinnamon|muffin|xfce|mate-session|marco|lxqt|openbox|Xorg|greeter' "
          "| grep -v grep | cut -c1-160"),
         ("lightdm.service", "journalctl -u lightdm -b --no-pager 2>&1 | tail -25"),
         ("/var/log/lightdm", "ls -l /var/log/lightdm 2>&1"),
@@ -2696,7 +2696,7 @@ def desktop_paints(vm: VM, label: str = "desktop") -> bool:
 
 
 def test_x11(vm: VM, flavor: str) -> None:
-    """xfce / mate / cinnamon (LightDM + X11)."""
+    """xfce / mate / cinnamon / lxqt (LightDM + X11)."""
     session_procs = {
         "iso-xfce": (["xfwm4", "xfce4-panel", "xfdesktop"],
                      "thunar", "xfce4-terminal"),
@@ -2706,6 +2706,12 @@ def test_x11(vm: VM, flavor: str) -> None:
         "iso-cinnamon": (["~cinnamon-session-binary", "cinnamon",
                           "nemo-desktop"],
                          "nemo", "xfce4-terminal"),
+        # pcmanfm-qt --desktop draws wallpaper + desktop icons;
+        # lxqt-panel is the bottom bar. Both must be alive, not just
+        # the session manager, or the desktop is a bare Openbox.
+        "iso-lxqt": (["lxqt-session", "openbox", "lxqt-panel",
+                      "pcmanfm-qt"],
+                     "pcmanfm-qt", "qterminal"),
     }
     procs, fm, term = session_procs[flavor]
     if not greeter_login_x11(vm):
@@ -2766,6 +2772,8 @@ def test_x11(vm: VM, flavor: str) -> None:
         test_xfce_extras(vm)
     elif flavor == "iso-mate":
         test_mate_extras(vm)
+    elif flavor == "iso-lxqt":
+        test_lxqt_extras(vm)
 
 
 _CINNAMON_POLKIT_RULE = "/etc/polkit-1/rules.d/00-faseela-gui-test.rules"
@@ -3120,6 +3128,239 @@ def test_xfce_extras(vm: VM) -> None:
     vm.check("screensaver blank recovers on keypress",
              not is_solid_black(stats),
              f"frame after key: black={stats.get('black_pct')}%")
+
+
+
+def lxqt_polkit_check(vm: VM) -> tuple[bool, str]:
+    """lxqt-policykit-agent authenticates a real pkexec dialog.
+
+    Same honest setup as cinnamon_polkit_check (throwaway password +
+    AUTH_ADMIN override, because the shipped live session grants
+    silently via pam_unix nullok), but the in-session launch is the
+    user's own keybind: Ctrl+Alt+T (lxqt-globalkeys) opens QTerminal
+    inside the graphical session, and the pkexec command is typed
+    there — so this also proves the globalkeys daemon works. A serial
+    launch would be a different logind session and polkitd would find
+    no agent. Dialog detection reuses _cinnamon_polkit_dialog (OCR
+    markers + blue-button blob; the LXQt agent's dialog carries the
+    same "Authentication is needed" text). Unlike Cinnamon there is
+    no empty-password regression to prove: type the password,
+    Authenticate, pkexec rc=0 is the end-to-end proof. Rule and
+    empty passwords are restored in `finally`."""
+    rc, out = vm.run(
+        "pgrep -u live -f '[l]xqt-policykit-agent' >/dev/null "
+        "&& echo agent-yes || echo agent-no", timeout=60)
+    if "agent-yes" not in out:
+        vm.shot("lxqt-polkit-dialog")
+        return False, "lxqt-policykit-agent not running in the live session"
+    try:
+        pw = _SWAY_POLKIT_PASSWORD
+        rc, _out = vm.run(
+            f"printf 'live:%s\\nroot:%s\\n' '{pw}' '{pw}' "
+            "| timeout 20 doas chpasswd 2>&1", timeout=60)
+        if rc != 0:
+            rc, _out = vm.run(
+                f"printf 'live:%s\\nroot:%s\\n' '{pw}' '{pw}' "
+                "| timeout 20 su root -c chpasswd 2>&1", timeout=60)
+        rc, out = vm.run(
+            "timeout 20 doas grep -q '^live:\\$' /etc/shadow "
+            "&& echo pw-set || echo pw-missing", timeout=60)
+        if "pw-set" not in out:
+            return False, ("could not set throwaway live password "
+                           f"(chpasswd rc={rc}); dialog proof "
+                           "needs a real password to prompt for")
+        vm.run(
+            "timeout 20 doas mkdir -p /etc/polkit-1/rules.d; "
+            "printf '%s\\n' "
+            "'polkit.addRule(function(action, subject) {' "
+            "'  if (action.id == "
+            "\"org.freedesktop.policykit.exec\") {' "
+            "'    return polkit.Result.AUTH_ADMIN;' "
+            "'  }' "
+            "'});' "
+            f"| timeout 20 doas tee {_CINNAMON_POLKIT_RULE} "
+            ">/dev/null; "
+            f"timeout 20 doas test -s {_CINNAMON_POLKIT_RULE} "
+            "&& echo rule-set || echo rule-missing", timeout=60)
+        rc, out = vm.run(
+            f"timeout 20 doas test -s {_CINNAMON_POLKIT_RULE} "
+            "&& echo rule-set || echo rule-missing", timeout=30)
+        if "rule-set" not in out:
+            return False, ("could not install temporary AUTH_ADMIN "
+                           "rule override; shipped session grants "
+                           "the live user without a dialog")
+        time.sleep(3)  # polkitd rules.d reload (inotify)
+        vm.run("rm -f /tmp/lxqt-polkit-rc /tmp/lxqt-polkit.log",
+               timeout=30)
+        # In-session launch via the globalkeys binding. QTerminal may
+        # already be open from the terminal check; Ctrl+Alt+T opens a
+        # new window and Openbox focuses it (focusNew). The typed
+        # command keeps pkexec's stderr for diagnosis.
+        vm.sendkey("ctrl-alt-t", 500)
+        time.sleep(8)
+        vm.shot("lxqt-polkit-terminal")
+        vm.type_text("pkexec true 2>/tmp/lxqt-polkit.log; "
+                     "echo $? > /tmp/lxqt-polkit-rc\n")
+        auth_xy = None
+        entry_xy = None
+        seen = ""
+        deadline = time.monotonic() + 180
+        while True:
+            vm.shot("lxqt-polkit-dialog")
+            words = ocr_words(vm, "lxqt-polkit-dialog")
+            seen = " ".join(w["text"] for w in words)[-300:]
+            found = _cinnamon_polkit_dialog(
+                vm, "lxqt-polkit-dialog", words)
+            if found is not None:
+                auth_xy, entry_xy = found
+                break
+            rc, out = vm.run("cat /tmp/lxqt-polkit-rc "
+                             "2>/dev/null; "
+                             "cat /tmp/lxqt-polkit.log "
+                             "2>/dev/null", timeout=30)
+            if out.strip():
+                return False, (f"pkexec exited with no "
+                               "authentication dialog seen even "
+                               "with password + AUTH_ADMIN "
+                               "override "
+                               f"(marker/log: {out.strip()[:200]!r}; "
+                               f"ocr: {seen!r})")
+            if time.monotonic() >= deadline:
+                return False, ("authentication dialog never "
+                               "painted within 180s "
+                               f"(ocr: {seen!r})")
+            time.sleep(8)
+        if entry_xy is not None:
+            vm.mouse_click(*entry_xy)
+            time.sleep(1)
+        vm.type_text(pw)
+        time.sleep(1)
+        vm.shot("lxqt-polkit-typed")
+        cx, cy = auth_xy
+        vm.mouse_click(cx, cy)
+        time.sleep(3)
+        vm.shot("lxqt-polkit-after")
+        deadline = time.monotonic() + 120
+        while True:
+            rc, out = vm.run("cat /tmp/lxqt-polkit-rc "
+                             "2>/dev/null", timeout=30)
+            if out.strip():
+                ok = out.strip() == "0"
+                return ok, (f"agent alive; Ctrl+Alt+T opened "
+                            f"QTerminal in-session; dialog painted; "
+                            f"typed password and clicked "
+                            f"Authenticate at ({cx},{cy}); "
+                            f"pkexec rc={out.strip()}")
+            if time.monotonic() >= deadline:
+                vm.shot("lxqt-polkit-after")
+                return False, ("dialog painted, password typed and "
+                               "Authenticate clicked, but pkexec "
+                               "never exited within 120s "
+                               "(password rejected?)")
+            time.sleep(8)
+    finally:
+        vm.run(f"timeout 20 doas rm -f {_CINNAMON_POLKIT_RULE}; "
+               "timeout 20 doas usermod -p '' live; "
+               "timeout 20 doas usermod -p '' root; "
+               "echo lxqt-polkit-restored", timeout=60)
+
+
+def test_lxqt_extras(vm: VM) -> None:
+    """iso-lxqt standards, each checked where it actually lives:
+    shipped defaults on disk AND the live session state. No skips —
+    a missing file/process/layout fails the check."""
+    # Dark theme + Faseela icons as shipped defaults (lxqt-session
+    # recipe patches /etc/xdg/lxqt/lxqt.conf; theme_check in test_x11
+    # already read the GTK side via gsettings).
+    rc, out = vm.run(
+        "grep -E '^(theme|icon_theme|window_color|highlight_color)=' "
+        "/etc/xdg/lxqt/lxqt.conf 2>/dev/null", timeout=60)
+    ok = ("theme=dark" in out and "icon_theme=Faseela" in out
+          and "window_color=#2b2b2b" in out)
+    vm.check("lxqt defaults: dark theme + Faseela icons", ok,
+             out.replace("\n", " ")[:300])
+    # Wallpaper: pcmanfm-qt desktop default points at the Faseela
+    # lapis image and the image exists (desktop shot shows it).
+    rc, out = vm.run(
+        "grep -E '^Wallpaper=' "
+        "/etc/xdg/pcmanfm-qt/lxqt/settings.conf 2>/dev/null; "
+        "test -f /usr/share/backgrounds/faseela/default.png "
+        "&& echo wallpaper-file-ok", timeout=60)
+    vm.check("wallpaper is the Faseela lapis image",
+             "Wallpaper=/usr/share/backgrounds/faseela/default.png" in out
+             and "wallpaper-file-ok" in out,
+             out.replace("\n", " ")[:300])
+    # Keyboard: the LIVE X server has us,ara + Alt+Shift, not just
+    # the config file on disk.
+    rc, out = vm.run(
+        GUEST_ENV + "setxkbmap -query 2>/dev/null", timeout=60)
+    ok = "us,ara" in out and "grp:alt_shift_toggle" in out
+    vm.check("keyboard layouts us,ara with Alt+Shift toggle", ok,
+             out.replace("\n", " ")[:300])
+    # Panel: kbindicator (visible layout switch) + quicklaunch pins
+    # incl. Faseela Store, as shipped in panel.conf.
+    rc, out = vm.run(
+        "grep -E '^(plugins|panelSize)=' /etc/xdg/lxqt/panel.conf "
+        "2>/dev/null; grep -c 'org.faseela.Store.desktop' "
+        "/etc/xdg/lxqt/panel.conf 2>/dev/null", timeout=60)
+    ok = "kbindicator" in out and "panelSize=40" in out \
+        and out.strip().endswith("1")
+    vm.check("panel: kbindicator + store pin + 40px bar", ok,
+             out.replace("\n", " ")[:300])
+    # Session daemons: notifications, globalkeys, power management.
+    # comm is truncated at 15 chars, so match the full command line
+    # (bracketed against self-match, session_procs_alive style).
+    ok, d = session_procs_alive(
+        vm, ["~lxqt-notificationd", "~lxqt-globalkeysd",
+             "~lxqt-powermanagement", "~lxqt-policykit-agent"],
+        wait=60)
+    vm.check("lxqt daemons alive (notify/globalkeys/power/polkit)",
+             ok, d)
+    # Installer icon on the live desktop (skel copy; pcmanfm-qt
+    # draws ~/Desktop). Live-only: Calamares finalize removes it
+    # from installed systems.
+    rc, out = vm.run(
+        "test -x ~/Desktop/faseela-install.desktop "
+        "&& echo installer-icon-ok || echo installer-icon-missing; "
+        "ls ~/Desktop 2>/dev/null", timeout=60)
+    vm.check("installer icon on live desktop",
+             "installer-icon-ok" in out,
+             out.replace("\n", " ")[:300])
+    # Bilingual shortcut help is installed and reachable from the menu.
+    rc, out = vm.run(
+        "test -f /usr/share/doc/faseela-lxqt/shortcuts.txt "
+        "&& grep -c 'Alt+Shift' "
+        "/usr/share/doc/faseela-lxqt/shortcuts.txt; "
+        "test -f /usr/share/applications/"
+        "faseela-lxqt-shortcuts.desktop && echo help-entry-ok",
+        timeout=60)
+    vm.check("keyboard-shortcut help (EN/AR) installed",
+             "help-entry-ok" in out and "0" not in out.splitlines()[:1],
+             out.replace("\n", " ")[:300])
+    # Printing + Bluetooth: tools present and services known to
+    # systemd (cups is socket-activated, bluetooth has no adapter in
+    # QEMU — presence + unit state is the honest check, not a print
+    # job or a pairing).
+    rc, out = vm.run(
+        "command -v lpstat system-config-printer blueman-manager "
+        "bluetoothctl; systemctl is-enabled cups bluetooth "
+        "2>/dev/null; echo done", timeout=60)
+    ok = all(x in out for x in ("lpstat", "system-config-printer",
+                                "blueman-manager", "bluetoothctl"))
+    vm.check("printing + bluetooth tools present", ok,
+             out.replace("\n", " ")[:300])
+    # Openbox decoration theme the rc.xml names actually exists.
+    rc, out = vm.run(
+        "grep -o '<name>Faseela-Dark</name>' /etc/xdg/openbox/rc.xml "
+        "2>/dev/null; test -f /usr/share/themes/Faseela-Dark/"
+        "openbox-3/themerc && echo themerc-ok", timeout=60)
+    vm.check("openbox Faseela-Dark theme wired",
+             "Faseela-Dark" in out and "themerc-ok" in out,
+             out.replace("\n", " ")[:300])
+    # Polkit agent end-to-end (dialog paints, password authenticates).
+    ok, d = lxqt_polkit_check(vm)
+    vm.check("lxqt polkit agent authenticates (pkexec dialog)",
+             ok, d)
 
 
 def test_mate_extras(vm: VM, env: str | None = None) -> None:
@@ -6161,6 +6402,7 @@ FLAVORS = {
     "iso-gnome": ("gnome", test_gnome),
     "iso-kde": ("kde", test_kde),
     "iso-budgie": ("budgie", test_budgie),
+    "iso-lxqt": ("lxqt", None),
     "iso-nogui": ("nogui", test_nogui),
 }
 
@@ -6239,7 +6481,7 @@ def main() -> int:
             network=flavor == "iso-gnome",
             tablet=flavor in ("iso-gnome", "iso-sway",
                               "iso-hyprland", "iso-cinnamon",
-                              "iso-budgie"))
+                              "iso-budgie", "iso-lxqt"))
     note = ""
     try:
         vm.start()
@@ -6247,7 +6489,8 @@ def main() -> int:
         wait_login(vm, boot_timeout)
         if flavor == "iso-nogui":
             test_nogui(vm)
-        elif flavor in ("iso-xfce", "iso-mate", "iso-cinnamon"):
+        elif flavor in ("iso-xfce", "iso-mate", "iso-cinnamon",
+                        "iso-lxqt"):
             test_x11(vm, flavor)
         elif fn is not None:
             fn(vm)
