@@ -1575,7 +1575,10 @@ SESSION_BINARIES = ("lightdm-session", "cinnamon-session", "xfce4-session",
                     # likewise only appears once a session is up.
                     "openbox-session", "openbox",
                     # AwesomeWM is its own session manager.
-                    "awesome")
+                    "awesome",
+                    # IceWM's session leader is icewm-session, which
+                    # execs/supervises the icewm window manager.
+                    "icewm-session", "icewm")
 
 # Plasma session binaries for greeter_login_sddm's fallback (same
 # role as SESSION_BINARIES for X11/GNOME): startplasma-wayland
@@ -2371,6 +2374,10 @@ _SCREENSAVER = {
                      "cinnamon-screensaver-command -d"),
     "iso-xfce": ("xfconf", "xfce4-screensaver",
                  "xfce4-screensaver-command -d"),
+    # IceWM ships xfce4-screensaver as its lock daemon (Super+L);
+    # same xfconf channel, same disable-during-test treatment.
+    "iso-icewm": ("xfconf", "xfce4-screensaver",
+                  "xfce4-screensaver-command -d"),
     # AwesomeWM autostarts xfce4-screensaver for Mod4+Escape lock; it
     # has no gsettings/xfconf switch in this image (no xfconf daemon),
     # so the control is deactivate-only ("none" setter).
@@ -2731,7 +2738,7 @@ def desktop_paints(vm: VM, label: str = "desktop") -> bool:
 
 def test_x11(vm: VM, flavor: str) -> None:
     """xfce / mate / cinnamon / openbox / lxqt / enlightenment /
-    awesome (LightDM + X11)."""
+    awesome / icewm (LightDM + X11)."""
     session_procs = {
         "iso-xfce": (["xfwm4", "xfce4-panel", "xfdesktop"],
                      "thunar", "xfce4-terminal"),
@@ -2741,6 +2748,11 @@ def test_x11(vm: VM, flavor: str) -> None:
         "iso-cinnamon": (["~cinnamon-session-binary", "cinnamon",
                           "nemo-desktop"],
                          "nemo", "xfce4-terminal"),
+        # IceWM is the window manager + taskbar/menu/tray in one
+        # process; PCManFM draws the desktop icons/wallpaper and is
+        # the file manager, xfce4-terminal is the terminal.
+        "iso-icewm": (["icewm", "pcmanfm"],
+                      "pcmanfm", "xfce4-terminal"),
         # Standalone Openbox: WM + tint2 panel + pcmanfm desktop.
         "iso-openbox": (["openbox", "tint2", "pcmanfm"],
                         "pcmanfm", "xfce4-terminal"),
@@ -2819,6 +2831,8 @@ def test_x11(vm: VM, flavor: str) -> None:
         test_xfce_extras(vm)
     elif flavor == "iso-mate":
         test_mate_extras(vm)
+    elif flavor == "iso-icewm":
+        test_icewm_extras(vm)
     elif flavor == "iso-lxqt":
         test_lxqt_extras(vm)
     elif flavor == "iso-enlightenment":
@@ -3700,6 +3714,146 @@ def test_awesome_extras(vm: VM) -> None:
              f"{stats.get('distinct')}, black={stats.get('black_pct')}% "
              "(see shots awesome-desktop / awesome-keybind-help)")
     vm.sendkey("esc", 500)
+
+
+def test_icewm_extras(vm: VM) -> None:
+    """IceWM-specific gates: the Faseela defaults a first boot must
+    already have, with no config editing and no skips. Every check
+    here is a real gate — a missing keyboard layout, wallpaper,
+    installer icon, polkit agent, Bluetooth or printing stack fails
+    the flavor, exactly as a dead session would."""
+    # Keyboard: US + Arabic, Alt+Shift toggles. Read the live X
+    # server state (setxkbmap -query), not the config file that was
+    # supposed to set it: a wrapper/drop-in regression fails here.
+    rc, out = vm.run(GUEST_ENV + "setxkbmap -query 2>&1", timeout=60)
+    layout = re.search(r"^layout:\s*(\S+)", out, re.M)
+    options = re.search(r"^options:\s*(\S+)", out, re.M)
+    ok = bool(layout and layout.group(1) == "us,ara"
+              and options and "grp:alt_shift_toggle" in options.group(1))
+    vm.check("keyboard layout us,ara with Alt+Shift toggle", ok,
+             out.replace("\n", " ")[:300] or "setxkbmap gave no output")
+
+    # Arabic + English: the ar_EG locale is compiled, an Arabic font
+    # answers fontconfig, and the English locale is present too.
+    rc, out = vm.run(
+        "locale -a 2>/dev/null | grep -iE '^ar_EG\\.utf-?8$' | head -n1; "
+        "locale -a 2>/dev/null | grep -iE '^en_US\\.utf-?8$' | head -n1; "
+        + GUEST_ENV + "fc-match ':lang=ar' 2>/dev/null | head -n1",
+        timeout=60)
+    low = out.lower()
+    ok = ("ar_eg.utf" in low and "en_us.utf" in low
+          and "noto" in low)
+    vm.check("Arabic and English locales + Arabic font", ok,
+             out.replace("\n", " ")[:300] or "no locale/font output")
+
+    # Wallpaper + theme + taskbar/menu config: the shipped Faseela
+    # defaults must be what the session actually names — the IceWM
+    # theme in /etc/icewm/preferences, the Faseela icon theme, the
+    # PCManFM desktop wallpaper seeded by the wrapper, and the
+    # start-menu/taskbar files present.
+    rc, out = vm.run(
+        "grep -Fqx 'Theme=\"Faseela/default.theme\"' "
+        "/etc/icewm/preferences && echo theme-ok; "
+        "grep -Fq 'IconThemes=\"Faseela:' /etc/icewm/preferences "
+        "&& echo icons-ok; "
+        "test -s /usr/share/icewm/themes/Faseela/default.theme "
+        "&& echo theme-file-ok; "
+        "grep -Fq 'wallpaper=/usr/share/backgrounds/faseela/default.png' "
+        "~/.config/pcmanfm/default/desktop-items-0.conf "
+        "&& echo wallpaper-ok; "
+        "test -s /etc/icewm/menu && test -s /etc/icewm/toolbar "
+        "&& test -s /etc/icewm/keys && echo menu-config-ok",
+        timeout=60)
+    ok = all(m in out for m in ("theme-ok", "icons-ok",
+                                "theme-file-ok", "wallpaper-ok",
+                                "menu-config-ok"))
+    vm.check("Faseela theme/wallpaper/taskbar config seeded", ok,
+             out.replace("\n", " ")[:300] or "no icewm config found")
+    vm.shot("desktop-icewm")
+
+    # Installer icon on the live desktop (live-only: Calamares
+    # finalize removes it from the installed system). The skel copy
+    # must have reached ~/Desktop and stay executable/trusted, and
+    # PCManFM's desktop layer must be the process showing it.
+    rc, out = vm.run(
+        "test -x /home/live/Desktop/faseela-install.desktop "
+        "&& echo installer-icon-ok; "
+        "test -x /usr/sbin/faseela-install && echo installer-bin-ok; "
+        "pgrep -u live -x pcmanfm >/dev/null "
+        "&& echo desktop-layer-ok || echo desktop-layer-missing",
+        timeout=60)
+    vm.check("installer icon on live desktop",
+             "installer-icon-ok" in out and "installer-bin-ok" in out
+             and "desktop-layer-ok" in out,
+             out.replace("\n", " ")[:200] or "installer icon missing")
+
+    # Polkit agent: without one, pkexec (Faseela Store, Calamares)
+    # fails with no password dialog at all. IceWM runs no XDG
+    # autostart, so the wrapper execs mate-polkit directly.
+    rc, out = vm.run(
+        "pgrep -u live -f '[p]olkit-mate-authentication-agent-1' "
+        ">/dev/null && echo polkit-agent-ok || echo polkit-agent-missing",
+        timeout=60)
+    vm.check("polkit agent running", "polkit-agent-ok" in out,
+             out.strip()[:200])
+
+    # Bluetooth: bluez service up and the blueman tray applet alive
+    # in the IceWM systray, manager installed for pairing.
+    rc, out = vm.run(
+        "systemctl is-active bluetooth; "
+        "pgrep -u live -x blueman-applet >/dev/null "
+        "&& echo blueman-applet-ok || echo blueman-applet-missing; "
+        "command -v blueman-manager || echo blueman-manager-missing",
+        timeout=60)
+    ok = ("active" in out and "blueman-applet-ok" in out
+          and "blueman-manager-missing" not in out)
+    vm.check("bluetooth service + blueman applet", ok,
+             out.replace("\n", " ")[:300])
+
+    # Network tray applet in the IceWM systray (NetworkManager
+    # itself is gated by network_check in test_x11).
+    rc, out = vm.run(
+        "pgrep -u live -x nm-applet >/dev/null "
+        "&& echo nm-applet-ok || echo nm-applet-missing",
+        timeout=60)
+    vm.check("network tray applet running", "nm-applet-ok" in out,
+             out.strip()[:200])
+
+    # Printing: CUPS up, the GTK printer tool installed.
+    rc, out = vm.run(
+        "systemctl is-active cups; "
+        "command -v system-config-printer lpstat "
+        "|| echo printing-tools-missing",
+        timeout=60)
+    ok = "active" in out and "printing-tools-missing" not in out
+    vm.check("printing stack (cups + system-config-printer)", ok,
+             out.replace("\n", " ")[:300])
+
+    # Keybinds help ships with the session and names the Super-key
+    # bindings, so a first-boot user can discover them without
+    # editing config.
+    rc, out = vm.run(
+        "test -s /usr/share/faseela/icewm-keybinds.txt "
+        "&& grep -c 'Super' /usr/share/faseela/icewm-keybinds.txt "
+        "|| echo keybinds-help-missing",
+        timeout=60)
+    n = out.strip().splitlines()[-1] if out.strip() else "?"
+    vm.check("keybinds help installed",
+             n.isdigit() and int(n) >= 3,
+             f"{n} Super bindings documented"
+             if n.isdigit() else out.strip()[:200])
+
+    # Full polkit path, not just a running agent: pkexec launched
+    # into the graphical session must paint mate-polkit's dialog,
+    # accept the typed password and exit 0 — the same proof
+    # iso-sway/iso-hyprland run. Runs last: it sets and restores
+    # throwaway passwords.
+    ok, d = _wlroots_polkit_check(
+        vm, "icewm",
+        GUEST_ENV + "(sh -c 'pkexec true; "
+        "echo $? > /tmp/icewm-polkit-rc' "
+        ">/tmp/icewm-polkit.log 2>&1 &); echo launched")
+    vm.check("polkit agent authenticates", ok, d)
 
 
 def _set_gnome_idle_delay(vm: VM, delay: int) -> None:
@@ -6739,6 +6893,7 @@ FLAVORS = {
     "iso-xfce": ("xfce", None),
     "iso-mate": ("mate", None),
     "iso-cinnamon": ("cinnamon", None),
+    "iso-icewm": ("icewm", None),
     "iso-openbox": ("openbox", None),
     "iso-enlightenment": ("enlightenment", None),
     "iso-cosmic": ("cosmic", test_cosmic),
@@ -6817,16 +6972,16 @@ def main() -> int:
 
     # iso-gnome boots with a NIC + absolute pointer for the store
     # E2E checks (real repository fetches, OCR-located clicks);
-    # iso-sway, iso-hyprland, iso-cinnamon, iso-budgie, iso-lxqt
-    # and iso-enlightenment boot with the pointer only, to click
-    # Authenticate in the polkit dialog; every other flavor
-    # keeps -nic none and no pointer device.
+    # iso-sway, iso-hyprland, iso-cinnamon, iso-budgie, iso-lxqt,
+    # iso-enlightenment and iso-icewm boot with the pointer only,
+    # to click Authenticate in the polkit dialog; every other
+    # flavor keeps -nic none and no pointer device.
     vm = VM(args.iso, args.out, accel, mem, cpus,
             network=flavor == "iso-gnome",
             tablet=flavor in ("iso-gnome", "iso-sway",
                               "iso-hyprland", "iso-cinnamon",
                               "iso-budgie", "iso-lxqt",
-                              "iso-enlightenment"))
+                              "iso-enlightenment", "iso-icewm"))
     note = ""
     try:
         vm.start()
@@ -6836,7 +6991,7 @@ def main() -> int:
             test_nogui(vm)
         elif flavor in ("iso-xfce", "iso-mate", "iso-cinnamon",
                         "iso-openbox", "iso-lxqt", "iso-enlightenment",
-                        "iso-awesome"):
+                        "iso-awesome", "iso-icewm"):
             test_x11(vm, flavor)
         elif fn is not None:
             fn(vm)
