@@ -5359,7 +5359,7 @@ def _wlroots_polkit_check(vm: VM, slug: str,
     Shared by iso-sway and iso-hyprland (the two console-login
     wlroots flavors): `slug` names the screenshots / rc marker,
     `launch_cmd` starts `pkexec true` inside the graphical
-    session (swaymsg exec / hyprctl dispatch exec) and writes
+    session (swaymsg exec / hyprctl Lua dispatcher) and writes
     its exit status to /tmp/<slug>-polkit-rc.
 
     Sway shipped with no running authentication agent, so every
@@ -5544,13 +5544,13 @@ def sway_polkit_check(vm: VM) -> tuple[bool, str]:
 
 def hyprland_polkit_check(vm: VM) -> tuple[bool, str]:
     """iso-hyprland: pkexec launched into the session via
-    `hyprctl dispatch exec` (the hyprctl analogue of swaymsg exec),
+    hyprctl's Lua dispatcher (the analogue of swaymsg exec),
     so the agent sees the request from the graphical session."""
     return _wlroots_polkit_check(
         vm, "hyprland",
-        _hyprctl_cmd(
-            "dispatch exec \"sh -c 'pkexec true; "
-            "echo \\$? > /tmp/hyprland-polkit-rc'\""))
+        _hyprctl_exec(
+            "sh -c 'pkexec true; "
+            "echo $? > /tmp/hyprland-polkit-rc'"))
 
 
 def wayland_display(vm: VM) -> str:
@@ -5692,6 +5692,20 @@ def _hyprctl_cmd(args: str) -> str:
             "HYPRLAND_INSTANCE_SIGNATURE="
             "$(ls /run/user/1000/hypr 2>/dev/null | head -n1); "
             f"hyprctl {args}")
+
+
+def _hyprctl_exec(cmd: str) -> str:
+    """Shell command launching cmd in the Hyprland session.
+
+    The Lua-config Hyprland evaluates `hyprctl dispatch <arg>` as
+    `hl.dispatch(<arg>)`, so the legacy `dispatch exec foot`
+    is a Lua syntax error (GUI 49184636022: polkit dialog never
+    painted and foot never opened, agent alive throughout).
+    The dispatcher expression is hl.dsp.exec_cmd("<cmd>"), the
+    same call the shipped hyprland.lua binds use."""
+    lua = (cmd.replace("\\", "\\\\").replace('"', '\\"')
+           .replace("$", "\\$").replace("`", "\\`"))
+    return _hyprctl_cmd(f'dispatch "hl.dsp.exec_cmd(\\"{lua}\\")"')
 
 
 def hyprland_tooling_check(vm: VM) -> tuple[bool, str]:
@@ -5850,15 +5864,16 @@ def test_hyprland(vm: VM) -> None:
     vm.check("hyprland polkit agent authenticates", ok, d)
 
     # Terminal text must render as glyphs (the round-12 Sway FAIL:
-    # solid blocks). Launched through hyprctl dispatch exec so it
-    # inherits the session environment; window presence is read
-    # from `hyprctl clients`, the get_tree analogue.
-    vm.run(_hyprctl_cmd("dispatch exec foot"), timeout=60)
+    # solid blocks). Launched through hyprctl's Lua dispatcher so
+    # it inherits the session environment; window presence is
+    # read from `hyprctl clients`, the get_tree analogue.
+    vm.run(_hyprctl_exec("foot"), timeout=60)
     time.sleep(20)
     rc, out = vm.run(
         _hyprctl_cmd("clients") + " | grep -c 'class: foot'",
         timeout=60)
-    foot_open = out.strip().splitlines()[-1] not in ("0", "")
+    foot_open = (out.strip().splitlines() or [""])[-1] \
+        not in ("0", "")
     vm.check("foot terminal opens", foot_open,
              "foot in hyprctl clients" if foot_open
              else "no foot window")
@@ -5886,16 +5901,18 @@ def test_hyprland(vm: VM) -> None:
     vm.check("installer entry present", ok, d)
 
     # Firefox last (as on iso-sway).
-    vm.run(_hyprctl_cmd(
-        "dispatch exec 'MOZ_ENABLE_WAYLAND=1 firefox about:blank'"),
-        timeout=60)
+    vm.run(_hyprctl_exec("MOZ_ENABLE_WAYLAND=1 firefox about:blank"),
+           timeout=60)
     deadline = time.monotonic() + APP_WAIT
     ff = False
     while time.monotonic() < deadline:
         rc, out = vm.run(
             _hyprctl_cmd("clients") + " | grep -ci 'class: firefox'",
             timeout=60)
-        if out.strip().splitlines()[-1] not in ("0", ""):
+        # Empty output (serial timeout) must not IndexError the
+        # harness (GUI 49184636022 died here, losing the last
+        # two checks); it just means no window yet.
+        if (out.strip().splitlines() or [""])[-1] not in ("0", ""):
             ff = True
             break
         time.sleep(30)
