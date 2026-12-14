@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Faseela Linux — فاسيلا</title>
+<meta name="description" content="Faseela is a source-based Linux distribution with full Arabic and English support, eight desktop flavors, its own store and the Nawa package manager.">
+<link rel="icon" href="assets/logo.svg">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <a class="brand" href="#"><img src="assets/logo.svg" alt="Faseela"> <span data-ar="فاسيلا" data-en="Faseela">فاسيلا</span></a>
+  <nav>
+    <a href="#flavors" data-ar="النكهات" data-en="Flavors">النكهات</a>
+    <a href="#features" data-ar="المميزات" data-en="Features">المميزات</a>
+    <a href="#store" data-ar="المتجر" data-en="Store">المتجر</a>
+    <a href="#nawa" data-ar="نوا" data-en="Nawa">نوا</a>
+    <a href="#download" data-ar="التحميل" data-en="Download">التحميل</a>
+    <a href="#install" data-ar="التثبيت" data-en="Install">التثبيت</a>
+    <button id="lang" type="button">English</button>
+  </nav>
+</header>
+
+<section class="hero">
+  <img class="logo" src="assets/logo.svg" alt="Faseela gold palm">
+  <h1 data-ar="فاسيلا — لينكس بيكبر من بذرة" data-en="Faseela — Linux, grown from seed">فاسيلا — لينكس بيكبر من بذرة</h1>
+  <p data-ar="توزيعة لينكس مبنية من المصدر، بدعم عربي وإنجليزي كامل، تمن نكهات سطح مكتب، متجر خاص، ومدير حزم اسمه نوا."
+     data-en="A source-based Linux distribution with full Arabic and English support, eight desktop flavors, its own store, and the Nawa package manager.">توزيعة لينكس مبنية من المصدر، بدعم عربي وإنجليزي كامل، تمن نكهات سطح مكتب، متجر خاص، ومدير حزم اسمه نوا.</p>
+  <p class="cta">
+    <a class="btn" href="#download" data-ar="حمّل فاسيلا" data-en="Download Faseela">حمّل فاسيلا</a>
+    <a class="btn ghost" href="https://github.com/mrdevmohamed/faseela">GitHub</a>
+  </p>
+  <img class="shot" src="assets/gnome.png" alt="Faseela GNOME desktop">
+</section>
+
+<section id="flavors">
+  <h2 data-ar="النكهات" data-en="Flavors">النكهات</h2>
+  <p data-ar="كل نكهة جاهزة من أول تشغيل: ثيم غامق، أيقونات فاسيلا، خلفية النخلة الذهبية، عربي وإنجليزي، طباعة وبلوتوث، ومتجر فاسيلا."
+     data-en="Every flavor is ready from first boot: dark theme, Faseela icons, gold-palm wallpaper, Arabic and English, printing, Bluetooth, and the Faseela Store.">كل نكهة جاهزة من أول تشغيل: ثيم غامق، أيقونات فاسيلا، خلفية النخلة الذهبية، عربي وإنجليزي، طباعة وبلوتوث، ومتجر فاسيلا.</p>
+  <div class="grid">
+    <div class="card"><h3>GNOME</h3><p data-ar="تجربة حديثة نظيفة، مع Flathub في المتجر." data-en="A clean modern desktop, with Flathub in the store.">تجربة حديثة نظيفة، مع Flathub في المتجر.</p></div>
+    <div class="card"><h3>KDE Plasma</h3><p data-ar="تخصيص كامل ووضع طاقة تلقائي حسب الشاحن والبطارية." data-en="Full customization and automatic power profiles on charger or battery.">تخصيص كامل ووضع طاقة تلقائي حسب الشاحن والبطارية.</p></div>
+    <div class="card"><h3>Hyprland</h3><p data-ar="ترتيب نوافذ سلس وشريط حالة ملوّن." data-en="Smooth tiling windows and a colored status bar.">ترتيب نوافذ سلس وشريط حالة ملوّن.</p></div>
+    <div class="card"><h3>Sway</h3><p data-ar="ترتيب نوافذ خفيف على Wayland." data-en="Lightweight tiling on Wayland.">ترتيب نوافذ خفيف على Wayland.</p></div>
+    <div class="card"><h3>COSMIC</h3><p data-ar="واجهة عصرية سريعة." data-en="A fast, modern interface.">واجهة عصرية سريعة.</p></div>
+    <div class="card"><h3>Cinnamon</h3><p data-ar="مألوفة وسهلة، شبه ويندوز." data-en="Familiar and easy, Windows-like.">مألوفة وسهلة، شبه ويندوز.</p></div>
+    <div class="card"><h3>MATE</h3><p data-ar="كلاسيكية وخفيفة." data-en="Classic and light.">كلاسيكية وخفيفة.</p></div>
+    <div class="card"><h3>XFCE</h3><p data-ar="خفيفة جدًا للأجهزة الضعيفة." data-en="Very light for modest hardware.">خفيفة جدًا للأجهزة الضعيفة.</p></div>
+  </div>
+  <p data-ar="ونكهات جديدة في الطريق: Budgie وLXQt وEnlightenment وPantheon وDeepin وi3 وAwesome وOpenbox وIceWM وsuckless."
+     data-en="More flavors are in progress: Budgie, LXQt, Enlightenment, Pantheon, Deepin, i3, Awesome, Openbox, IceWM and suckless.">ونكهات جديدة في الطريق: Budgie وLXQt وEnlightenment وPantheon وDeepin وi3 وAwesome وOpenbox وIceWM وsuckless.</p>
+  <img class="shot" src="assets/hyprland.png" alt="Faseela Hyprland desktop">
+</section>
+
+<section id="features">
+  <h2 data-ar="المميزات" data-en="Features">المميزات</h2>
+  <div class="grid">
+    <div class="card"><h3 data-ar="عربي وإنجليزي بالكامل" data-en="Full Arabic &amp; English">عربي وإنجليزي بالكامل</h3>
+      <p data-ar="لغات ar_EG وen_US، كيبورد عربي/إنجليزي بـ Alt+Shift، خطوط عربية وإيموجي ملوّن، وفايرفوكس بيتبع لغة النظام."
+         data-en="ar_EG and en_US locales, Arabic/English keyboard with Alt+Shift, Arabic fonts, color emoji, and Firefox following the system language.">لغات ar_EG وen_US، كيبورد عربي/إنجليزي بـ Alt+Shift، خطوط عربية وإيموجي ملوّن، وفايرفوكس بيتبع لغة النظام.</p></div>
+    <div class="card"><h3 data-ar="طباعة وبلوتوث" data-en="Printing &amp; Bluetooth">طباعة وبلوتوث</h3>
+      <p data-ar="CUPS وطابعات شبكة من غير تعريفات، وبلوتوث بواجهة في كل نكهة."
+         data-en="CUPS with driverless network printers, and a Bluetooth UI in every flavor.">CUPS وطابعات شبكة من غير تعريفات، وبلوتوث بواجهة في كل نكهة.</p></div>
+    <div class="card"><h3 data-ar="مبنية من المصدر" data-en="Source-based">مبنية من المصدر</h3>
+      <p data-ar="وصفات حزم نظيفة، حزم موقعة، وبناء قابل للتكرار."
+         data-en="Clean package recipes, signed packages, and reproducible builds.">وصفات حزم نظيفة، حزم موقعة، وبناء قابل للتكرار.</p></div>
+    <div class="card"><h3 data-ar="مثبت سهل" data-en="Easy installer">مثبت سهل</h3>
+      <p data-ar="Calamares بيختار اللغة وبيحفظها، وبيشتغل UEFI وBIOS."
+         data-en="Calamares remembers your language choice and boots on UEFI and BIOS.">Calamares بيختار اللغة وبيحفظها، وبيشتغل UEFI وBIOS.</p></div>
+  </div>
+  <img class="shot" src="assets/greeter.png" alt="Faseela login screen">
+</section>
+
+<section id="store">
+  <h2 data-ar="متجر فاسيلا" data-en="Faseela Store">متجر فاسيلا</h2>
+  <p data-ar="متجر واحد لكل النكهات، بالعربي والإنجليزي: تصفح وبحث وتثبيت وإزالة وتحديث، وحزم فاسيلا وFlathub في مكان واحد، مع خطة التثبيت والأحجام قبل كلمة السر."
+     data-en="One store for every flavor, in Arabic and English: browse, search, install, remove and update — Faseela packages and Flathub in one place, with the install plan and sizes shown before your password.">متجر واحد لكل النكهات، بالعربي والإنجليزي: تصفح وبحث وتثبيت وإزالة وتحديث، وحزم فاسيلا وFlathub في مكان واحد، مع خطة التثبيت والأحجام قبل كلمة السر.</p>
+  <img class="shot" src="assets/store.png" alt="Faseela Store in Arabic">
+</section>
+
+<section id="nawa">
+  <h2 data-ar="نوا — مدير الحزم" data-en="Nawa — the package manager">نوا — مدير الحزم</h2>
+  <p data-ar="نوا مكتوب بـ Rust: بيبني من المصدر أو يثبت حزم موقعة، بعزل لسكربتات البناء، وحماية لنوا وglibc من الحذف، وتراجع آمن."
+     data-en="Nawa is written in Rust: it builds from source or installs signed packages, isolates build scripts, protects nawa and glibc from removal, and rolls back safely.">نوا مكتوب بـ Rust: بيبني من المصدر أو يثبت حزم موقعة، بعزل لسكربتات البناء، وحماية لنوا وglibc من الحذف، وتراجع آمن.</p>
+  <pre><code>nawa install firefox
+nawa remove firefox
+nawa upgrade</code></pre>
+  <p><a href="https://github.com/mrdevmohamed/nawa" data-ar="مشروع نوا على GitHub" data-en="Nawa on GitHub">مشروع نوا على GitHub</a> ·
+     <a href="https://github.com/mrdevmohamed/faseela/blob/master/docs/nawa-usage.md" data-ar="دليل استخدام نوا" data-en="Nawa usage guide">دليل استخدام نوا</a></p>
+</section>
+
+<section id="download">
+  <h2 data-ar="التحميل" data-en="Download">التحميل</h2>
+  <p data-ar="صور ISO لكل نكهة من إصدارات GitHub. اختار نكهتك وحمّل ملف ISO واكتبه على فلاشة."
+     data-en="ISO images for every flavor are on GitHub Releases. Pick your flavor, download the ISO, and write it to a USB stick.">صور ISO لكل نكهة من إصدارات GitHub. اختار نكهتك وحمّل ملف ISO واكتبه على فلاشة.</p>
+  <p class="cta"><a class="btn" href="https://github.com/mrdevmohamed/faseela/releases" data-ar="كل الإصدارات" data-en="All releases">كل الإصدارات</a></p>
+</section>
+
+<section id="install">
+  <h2 data-ar="التثبيت" data-en="Install">التثبيت</h2>
+  <ol>
+    <li data-ar="حمّل ISO النكهة اللي تعجبك." data-en="Download the ISO of the flavor you like.">حمّل ISO النكهة اللي تعجبك.</li>
+    <li data-ar="اكتبه على فلاشة بـ Rufus أو Ventoy أو dd." data-en="Write it to a USB stick with Rufus, Ventoy, or dd.">اكتبه على فلاشة بـ Rufus أو Ventoy أو dd.</li>
+    <li data-ar="اقلع من الفلاشة وجرّب النظام الحي." data-en="Boot from the stick and try the live system.">اقلع من الفلاشة وجرّب النظام الحي.</li>
+    <li data-ar="افتح «Install Faseela» من سطح المكتب واختار اللغة والقرص." data-en="Open “Install Faseela” on the desktop and choose language and disk.">افتح «Install Faseela» من سطح المكتب واختار اللغة والقرص.</li>
+    <li data-ar="أعد التشغيل واستمتع بفاسيلا." data-en="Reboot and enjoy Faseela.">أعد التشغيل واستمتع بفاسيلا.</li>
+  </ol>
+  <p><a href="https://github.com/mrdevmohamed/faseela/blob/master/docs/getting-started.md" data-ar="دليل البداية" data-en="Getting started">دليل البداية</a> ·
+     <a href="https://github.com/mrdevmohamed/faseela/blob/master/docs/boot-and-install.md" data-ar="الإقلاع والتثبيت بالتفصيل" data-en="Booting and installing in detail">الإقلاع والتثبيت بالتفصيل</a> ·
+     <a href="https://github.com/mrdevmohamed/faseela/blob/master/docs/building-faseela.md" data-ar="بناء فاسيلا من المصدر" data-en="Building Faseela from source">بناء فاسيلا من المصدر</a> ·
+     <a href="https://github.com/mrdevmohamed/faseela/blob/master/docs/contributing.md" data-ar="المساهمة" data-en="Contributing">المساهمة</a></p>
+</section>
+
+<footer>
+  <p data-ar="فاسيلا — نخلة ذهبية على أزرق لازوردي. المشروع على GitHub:"
+     data-en="Faseela — a gold palm on lapis blue. The project on GitHub:">فاسيلا — نخلة ذهبية على أزرق لازوردي. المشروع على GitHub:</p>
+  <p>
+    <a href="https://github.com/mrdevmohamed/faseela">faseela</a> ·
+    <a href="https://github.com/mrdevmohamed/faseela-repo">faseela-repo</a> ·
+    <a href="https://github.com/mrdevmohamed/nawa">nawa</a> ·
+    <a href="https://github.com/mrdevmohamed/faseela-store">faseela-store</a>
+  </p>
+</footer>
+
+<script>
+const btn = document.getElementById('lang');
+let lang = 'ar';
+btn.addEventListener('click', () => {
+  lang = lang === 'ar' ? 'en' : 'ar';
+  document.documentElement.lang = lang;
+  document.documentElement.dir = lang === 'ar' ? 'rtl' : 'ltr';
+  document.querySelectorAll('[data-ar]').forEach(el => { el.textContent = el.dataset[lang]; });
+  btn.textContent = lang === 'ar' ? 'English' : 'العربية';
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,24 @@
+:root{--lapis:#0f196c;--gold:#ebc156;--cream:#f4ebd3;--sand:#eadfc8;--ink:#141830}
+*{box-sizing:border-box}
+body{margin:0;font-family:"IBM Plex Sans Arabic","IBM Plex Sans",system-ui,sans-serif;background:var(--cream);color:var(--ink);line-height:1.7}
+header{position:sticky;top:0;display:flex;justify-content:space-between;align-items:center;gap:1rem;padding:.6rem 1.2rem;background:var(--lapis);color:var(--cream)}
+header a{color:var(--cream);text-decoration:none;margin-inline-end:1rem}
+header a:hover{color:var(--gold)}
+.brand{font-weight:700;font-size:1.2rem;display:flex;align-items:center;gap:.5rem}
+.brand img{width:32px;height:32px}
+#lang{background:var(--gold);border:0;border-radius:999px;padding:.3rem 1rem;font:inherit;cursor:pointer;color:var(--ink);font-weight:700}
+section{max-width:1000px;margin:auto;padding:3rem 1.2rem}
+.hero{text-align:center;background:linear-gradient(180deg,var(--lapis),#1a2785);color:var(--cream);max-width:none}
+.hero .logo{width:140px}
+.hero h1{color:var(--gold);font-size:2.4rem;margin:.5rem 0}
+.btn{display:inline-block;background:var(--gold);color:var(--ink);font-weight:700;padding:.6rem 1.6rem;border-radius:999px;text-decoration:none}
+.btn.ghost{background:transparent;color:var(--cream);border:2px solid var(--gold)}
+.shot{width:100%;max-width:900px;border-radius:12px;margin:1.5rem auto 0;display:block;box-shadow:0 8px 30px rgba(15,25,108,.35)}
+h2{color:var(--lapis);border-bottom:3px solid var(--gold);display:inline-block;padding-bottom:.2rem}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:1rem;margin:1rem 0}
+.card{background:#fff;border:1px solid var(--sand);border-top:4px solid var(--gold);border-radius:12px;padding:1rem}
+.card h3{margin:.2rem 0;color:var(--lapis)}
+pre{background:var(--ink);color:var(--cream);padding:1rem;border-radius:12px;direction:ltr;text-align:left;overflow-x:auto}
+a{color:var(--lapis);font-weight:600}
+footer{background:var(--lapis);color:var(--cream);text-align:center;padding:2rem 1rem}
+footer a{color:var(--gold)}
