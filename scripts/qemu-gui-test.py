@@ -1569,7 +1569,11 @@ SESSION_BINARIES = ("lightdm-session", "cinnamon-session", "xfce4-session",
                     "budgie-panel", "labwc", "lxqt-session",
                     # Enlightenment's session binary is the window
                     # manager itself (enlightenment_start execs it).
-                    "enlightenment")
+                    "enlightenment",
+                    # Standalone Openbox: openbox-session execs the
+                    # WM; LXQt also runs openbox as its WM, where it
+                    # likewise only appears once a session is up.
+                    "openbox-session", "openbox")
 
 # Plasma session binaries for greeter_login_sddm's fallback (same
 # role as SESSION_BINARIES for X11/GNOME): startplasma-wayland
@@ -2717,7 +2721,8 @@ def desktop_paints(vm: VM, label: str = "desktop") -> bool:
 
 
 def test_x11(vm: VM, flavor: str) -> None:
-    """xfce / mate / cinnamon / lxqt / enlightenment (LightDM + X11)."""
+    """xfce / mate / cinnamon / openbox / lxqt / enlightenment
+    (LightDM + X11)."""
     session_procs = {
         "iso-xfce": (["xfwm4", "xfce4-panel", "xfdesktop"],
                      "thunar", "xfce4-terminal"),
@@ -2727,6 +2732,9 @@ def test_x11(vm: VM, flavor: str) -> None:
         "iso-cinnamon": (["~cinnamon-session-binary", "cinnamon",
                           "nemo-desktop"],
                          "nemo", "xfce4-terminal"),
+        # Standalone Openbox: WM + tint2 panel + pcmanfm desktop.
+        "iso-openbox": (["openbox", "tint2", "pcmanfm"],
+                        "pcmanfm", "xfce4-terminal"),
         # pcmanfm-qt --desktop draws wallpaper + desktop icons;
         # lxqt-panel is the bottom bar. Both must be alive, not just
         # the session manager, or the desktop is a bare Openbox.
@@ -2803,6 +2811,8 @@ def test_x11(vm: VM, flavor: str) -> None:
         test_lxqt_extras(vm)
     elif flavor == "iso-enlightenment":
         test_enlightenment_extras(vm)
+    elif flavor == "iso-openbox":
+        test_openbox_extras(vm)
 
 
 _CINNAMON_POLKIT_RULE = "/etc/polkit-1/rules.d/00-faseela-gui-test.rules"
@@ -3125,6 +3135,45 @@ def test_cinnamon_extras(vm: VM) -> None:
     # Nemo Ø icons cannot be judged reliably from pixels; record as manual.
     vm.check("Nemo icons render (manual — see screenshots)", True,
              "not auto-gated; inspect shot app-nemo")
+
+
+def test_openbox_extras(vm: VM) -> None:
+    """iso-openbox honest checks: seeded first-login config, panel,
+    polkit agent, keyboard layouts, live installer icon, theme.
+    Process/file evidence only — menu rendering and Alt+Shift
+    toggling are screenshot/manual proof, not claimed here."""
+    rc, out = vm.run(
+        "for f in ~/.config/openbox/rc.xml ~/.config/openbox/menu.xml "
+        "~/.config/openbox/autostart ~/.config/tint2/tint2rc "
+        "/usr/share/doc/faseela-openbox/shortcuts.txt "
+        "/usr/share/themes/Faseela-Dark/openbox-3/themerc; do "
+        "test -f \"$f\" && echo \"ok $f\" || echo \"missing $f\"; done",
+        timeout=60)
+    vm.check("openbox first-login config seeded (rc/menu/autostart/tint2)",
+             "missing" not in out, out.replace("\n", " ")[:300])
+    rc, out = vm.run(
+        "pgrep -x tint2 >/dev/null && echo tint2-yes || echo tint2-no; "
+        "pgrep -f polkit-mate-authentication-agent >/dev/null "
+        "&& echo polkit-yes || echo polkit-no; "
+        "pgrep -f blueman-applet >/dev/null "
+        "&& echo blueman-yes || echo blueman-no", timeout=60)
+    vm.check("tint2 panel + polkit agent + blueman applet running",
+             all(x in out for x in ("tint2-yes", "polkit-yes", "blueman-yes")),
+             out.replace("\n", " ")[:300])
+    rc, out = vm.run(
+        GUEST_ENV + "setxkbmap -query 2>/dev/null | grep -E 'layout|options'",
+        timeout=60)
+    vm.check("keyboard us,ara with Alt+Shift toggle",
+             "us,ara" in out and "alt_shift" in out,
+             out.replace("\n", " ")[:300] or "setxkbmap query empty")
+    rc, out = vm.run(
+        "test -f ~/Desktop/faseela-install.desktop "
+        "&& echo installer-yes || echo installer-no; "
+        "grep -Fq Faseela-Dark ~/.config/openbox/rc.xml "
+        "&& echo theme-yes || echo theme-no", timeout=60)
+    vm.check("live installer icon on desktop + Faseela-Dark in rc.xml",
+             "installer-yes" in out and "theme-yes" in out,
+             out.replace("\n", " ")[:300])
 
 
 def test_xfce_extras(vm: VM) -> None:
@@ -6585,6 +6634,7 @@ FLAVORS = {
     "iso-xfce": ("xfce", None),
     "iso-mate": ("mate", None),
     "iso-cinnamon": ("cinnamon", None),
+    "iso-openbox": ("openbox", None),
     "iso-enlightenment": ("enlightenment", None),
     "iso-cosmic": ("cosmic", test_cosmic),
     "iso-gnome": ("gnome", test_gnome),
@@ -6679,7 +6729,7 @@ def main() -> int:
         if flavor == "iso-nogui":
             test_nogui(vm)
         elif flavor in ("iso-xfce", "iso-mate", "iso-cinnamon",
-                        "iso-lxqt", "iso-enlightenment"):
+                        "iso-openbox", "iso-lxqt", "iso-enlightenment"):
             test_x11(vm, flavor)
         elif fn is not None:
             fn(vm)

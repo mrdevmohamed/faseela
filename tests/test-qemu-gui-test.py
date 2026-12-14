@@ -3856,6 +3856,19 @@ class PlanMatrixTests(unittest.TestCase):
         self.assertEqual(self.matrix_of(r), ["iso-hyprland"])
 
 
+    def test_openbox_in_known_flavors(self):
+        # The iso-openbox map entry: a run holding only
+        # out-iso-openbox tests exactly iso-openbox, against
+        # faseela-openbox-x86_64.iso.
+        r = self.run_plan("", "iso-openbox")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.matrix_of(r), ["iso-openbox"])
+        self.assertIn("has_iso=true", r.stdout)
+        self.assertIn("faseela-openbox-x86_64.iso", r.stdout)
+        r = self.run_plan("iso-openbox", "iso-openbox")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.matrix_of(r), ["iso-openbox"])
+
     def test_lxqt_in_known_flavors(self):
         # The iso-lxqt map entry: a run holding only out-iso-lxqt
         # tests exactly iso-lxqt, against faseela-lxqt-x86_64.iso.
@@ -4796,6 +4809,34 @@ class BudgieTests(unittest.TestCase):
     def test_session_binaries_cover_budgie(self):
         self.assertIn("budgie-panel", driver.SESSION_BINARIES)
         self.assertIn("labwc", driver.SESSION_BINARIES)
+
+
+class OpenboxTests(unittest.TestCase):
+    """iso-openbox: standalone Openbox via the shared X11 flow."""
+
+    def test_flavors_entry(self):
+        self.assertEqual(driver.FLAVORS["iso-openbox"], ("openbox", None))
+        self.assertIn("iso-openbox", sorted(driver.FLAVORS))
+        self.assertEqual(len(driver.FLAVORS), 13)
+
+    def test_x11_flow_wiring(self):
+        import inspect
+        src = inspect.getsource(driver.test_x11)
+        self.assertIn('"iso-openbox": (["openbox", "tint2", "pcmanfm"]', src)
+        self.assertIn("test_openbox_extras(vm)", src)
+        main_src = inspect.getsource(driver.main)
+        self.assertIn('"iso-openbox"', main_src)
+
+    def test_extras_checks_are_honest(self):
+        import inspect
+        src = inspect.getsource(driver.test_openbox_extras)
+        for marker in ("tint2", "polkit-mate", "blueman", "us,ara",
+                       "faseela-install.desktop", "Faseela-Dark"):
+            self.assertIn(marker, src)
+
+    def test_session_binaries_cover_openbox(self):
+        self.assertIn("openbox-session", driver.SESSION_BINARIES)
+        self.assertIn("openbox", driver.SESSION_BINARIES)
 
 
 if __name__ == "__main__":
