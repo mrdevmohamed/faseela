@@ -2012,6 +2012,78 @@ class KdeTests(unittest.TestCase):
         self.assertIn("LockedHint=yes", check["detail"])
 
 
+class LxqtTests(unittest.TestCase):
+    """iso-lxqt driver support: LightDM + X11 like xfce/mate/cinnamon
+    (test_x11 flow), with LXQt-specific extras. No QEMU, no network."""
+
+    def _check(self, name, vm):
+        return next(c for c in vm.checks if c["name"] == name)
+
+    def test_flavors_entry(self):
+        self.assertEqual(driver.FLAVORS["iso-lxqt"], ("lxqt", None))
+        self.assertIn("iso-lxqt", sorted(driver.FLAVORS))
+        # Greeter-login fallback must know the session binary.
+        self.assertIn("lxqt-session", driver.SESSION_BINARIES)
+
+    def test_no_screensaver_entry(self):
+        # lxqt-powermanagement's idleness watcher is disabled by
+        # default (isIdlenessWatcherEnabled default false), so there
+        # is no saver to grab the keyboard mid-test and iso-lxqt must
+        # NOT be in _SCREENSAVER; the helpers are no-ops for it.
+        self.assertNotIn("iso-lxqt", driver._SCREENSAVER)
+        vm = FakeVM()
+        driver._set_screensaver(vm, "iso-lxqt", False)
+        driver._deactivate_screensaver(vm, "iso-lxqt")
+        self.assertEqual(vm.commands, [])
+
+    def test_extras_fail_honestly_on_empty_guest(self):
+        # Every extras check must FAIL (not skip/pass) when the guest
+        # reports nothing: no defaults, no wallpaper, no layout, no
+        # daemons, no installer icon, no tools, no polkit agent.
+        vm = FakeVM()
+        # session_procs_alive polls until its wait expires; with
+        # sleep stubbed that is a busy loop, so stub the poll itself.
+        with mock.patch.object(driver.time, "sleep", lambda _s: None), \
+                mock.patch.object(driver, "session_procs_alive",
+                                  return_value=(False, "missing: all")):
+            driver.test_lxqt_extras(vm)
+        names = [c["name"] for c in vm.checks]
+        self.assertEqual(len(names), 10)
+        for c in vm.checks:
+            self.assertFalse(c["ok"], c["name"])
+
+    def test_extras_pass_on_healthy_guest(self):
+        vm = FakeVM(run_script=[
+            "theme=dark\nicon_theme=Faseela\nwindow_color=#2b2b2b\n",
+            "Wallpaper=/usr/share/backgrounds/faseela/default.png\n"
+            "wallpaper-file-ok\n",
+            "layout:     us,ara\noptions:    grp:alt_shift_toggle\n",
+            "plugins=fancymenu,kbindicator,worldclock\n"
+            "panelSize=40\n1\n",
+            "installer-icon-ok\nfaseela-install.desktop\n",
+            "2\nhelp-entry-ok\n",
+            "/usr/bin/lpstat\n/usr/bin/system-config-printer\n"
+            "/usr/bin/blueman-manager\n/usr/bin/bluetoothctl\n"
+            "enabled\nenabled\ndone\n",
+            "<name>Faseela-Dark</name>\nthemerc-ok\n",
+            # lxqt_polkit_check: agent missing -> honest failure is
+            # covered above; here stub it out via agent-no path is
+            # not wanted, so this entry is the agent probe and the
+            # check is asserted separately below.
+            "agent-no\n",
+        ])
+        with mock.patch.object(driver.time, "sleep", lambda _s: None), \
+                mock.patch.object(
+                    driver, "session_procs_alive",
+                    return_value=(True, "all 4 session processes alive")):
+            driver.test_lxqt_extras(vm)
+        for c in vm.checks[:-1]:
+            self.assertTrue(c["ok"], c["name"] + ": " + c["detail"])
+        # Polkit check fails honestly when the agent is absent.
+        self.assertFalse(vm.checks[-1]["ok"])
+        self.assertIn("not running", vm.checks[-1]["detail"])
+
+
 class QmlShellErrorsTests(unittest.TestCase):
     """Bug 12 (gui-test run 48636351052, iso-kde): the driver passed
     16/16 with a dead panel — Panel.qml failed to load (missing
@@ -3671,6 +3743,19 @@ class PlanMatrixTests(unittest.TestCase):
         r = self.run_plan("iso-hyprland", "iso-hyprland")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.matrix_of(r), ["iso-hyprland"])
+
+
+    def test_lxqt_in_known_flavors(self):
+        # The iso-lxqt map entry: a run holding only out-iso-lxqt
+        # tests exactly iso-lxqt, against faseela-lxqt-x86_64.iso.
+        r = self.run_plan("", "iso-lxqt")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.matrix_of(r), ["iso-lxqt"])
+        self.assertIn("has_iso=true", r.stdout)
+        self.assertIn("faseela-lxqt-x86_64.iso", r.stdout)
+        r = self.run_plan("iso-lxqt", "iso-lxqt")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.matrix_of(r), ["iso-lxqt"])
 
 
 class GuestMemFloorTests(unittest.TestCase):
