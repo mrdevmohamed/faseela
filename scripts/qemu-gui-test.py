@@ -1578,7 +1578,10 @@ SESSION_BINARIES = ("lightdm-session", "cinnamon-session", "xfce4-session",
                     "awesome",
                     # IceWM's session leader is icewm-session, which
                     # execs/supervises the icewm window manager.
-                    "icewm-session", "icewm")
+                    "icewm-session", "icewm",
+                    # i3bar is i3's bar child, only up once the i3
+                    # session is running.
+                    "i3bar")
 
 # Plasma session binaries for greeter_login_sddm's fallback (same
 # role as SESSION_BINARIES for X11/GNOME): startplasma-wayland
@@ -2737,7 +2740,7 @@ def desktop_paints(vm: VM, label: str = "desktop") -> bool:
 
 
 def test_x11(vm: VM, flavor: str) -> None:
-    """xfce / mate / cinnamon / openbox / lxqt / enlightenment /
+    """xfce / mate / cinnamon / i3 / openbox / lxqt / enlightenment /
     awesome / icewm (LightDM + X11)."""
     session_procs = {
         "iso-xfce": (["xfwm4", "xfce4-panel", "xfdesktop"],
@@ -2748,6 +2751,10 @@ def test_x11(vm: VM, flavor: str) -> None:
         "iso-cinnamon": (["~cinnamon-session-binary", "cinnamon",
                           "nemo-desktop"],
                          "nemo", "xfce4-terminal"),
+        # i3bar is i3's bar child, dunst the notification daemon
+        # the session config execs (i3 runs no XDG autostart).
+        "iso-i3": (["i3", "i3bar", "dunst"],
+                   "pcmanfm", "xfce4-terminal"),
         # IceWM is the window manager + taskbar/menu/tray in one
         # process; PCManFM draws the desktop icons/wallpaper and is
         # the file manager, xfce4-terminal is the terminal.
@@ -2831,6 +2838,8 @@ def test_x11(vm: VM, flavor: str) -> None:
         test_xfce_extras(vm)
     elif flavor == "iso-mate":
         test_mate_extras(vm)
+    elif flavor == "iso-i3":
+        test_i3_extras(vm)
     elif flavor == "iso-icewm":
         test_icewm_extras(vm)
     elif flavor == "iso-lxqt":
@@ -3854,6 +3863,78 @@ def test_icewm_extras(vm: VM) -> None:
         "echo $? > /tmp/icewm-polkit-rc' "
         ">/tmp/icewm-polkit.log 2>&1 &); echo launched")
     vm.check("polkit agent authenticates", ok, d)
+
+
+def test_i3_extras(vm: VM, agent_wait: int = 60) -> None:
+    """iso-i3 session standards, judged in the live session.
+
+    Every check is a real probe (config validation, XKB query,
+    i3status JSON output, process table, shipped files) — no
+    skips: a missing piece fails the check by name.
+    """
+    vm.shot("i3-desktop")
+    # The shipped system config must parse (i3 -C validates and
+    # exits); a config error would drop the session into i3's
+    # error bar / config wizard on first boot.
+    rc, out = vm.run(
+        GUEST_ENV + "i3 -C -c /etc/xdg/i3/config 2>&1; echo rc=$?",
+        timeout=60)
+    vm.check("i3 config validates (/etc/xdg/i3/config)",
+             "rc=0" in out, out.replace("\n", " ")[:300])
+    # US + Arabic layouts with Alt+Shift toggle, as the X server
+    # actually has them (Xorg drop-in + setxkbmap in the config).
+    rc, out = vm.run(
+        GUEST_ENV + "setxkbmap -query 2>&1", timeout=60)
+    vm.check("keyboard layouts us,ara + Alt+Shift toggle",
+             "us,ara" in out and "grp:alt_shift_toggle" in out,
+             out.replace("\n", " ")[:300])
+    # i3status must emit colored i3bar JSON (the bar's status
+    # line): run it briefly and look for color fields + blocks.
+    rc, out = vm.run(
+        GUEST_ENV + "timeout 8 i3status 2>/dev/null | head -c 4000; "
+        "echo; echo i3status-done", timeout=60)
+    vm.check("i3status emits colored blocks",
+             '"color"' in out and "full_text" in out,
+             out.replace("\n", " ")[:300])
+    # Tray/session agents the config execs: polkit agent (store /
+    # installer password dialog), blueman, nm-applet.
+    ok, d = session_procs_alive(
+        vm, ["~polkit-mate-authentication-agent-1", "blueman-applet",
+             "nm-applet"], wait=agent_wait)
+    vm.check("polkit agent + blueman + nm-applet alive", ok, d)
+    # Wallpaper: file shipped and referenced by the config
+    # (xwallpaper exits after setting the root pixmap, so there is
+    # no process to probe; desktop paints + shot judge the result).
+    rc, out = vm.run(
+        "test -f /usr/share/backgrounds/faseela/default.png && "
+        "grep -q 'xwallpaper --zoom "
+        "/usr/share/backgrounds/faseela/default.png' "
+        "/etc/xdg/i3/config && echo wallpaper-ok || echo missing",
+        timeout=60)
+    vm.check("Faseela wallpaper wired (xwallpaper)",
+             "wallpaper-ok" in out, out.strip()[:200])
+    # Keybind help EN + AR and the Super+F1 helper.
+    rc, out = vm.run(
+        "test -s /usr/share/faseela/i3/keybinds-en.txt && "
+        "test -s /usr/share/faseela/i3/keybinds-ar.txt && "
+        "test -x /usr/bin/faseela-i3-help && echo help-ok || echo missing",
+        timeout=60)
+    vm.check("keybind help EN+AR (Super+F1)",
+             "help-ok" in out, out.strip()[:200])
+    # Live-only installer entry: present on the live ISO (Calamares
+    # finalize removes it from the installed system).
+    rc, out = vm.run(
+        "test -f /usr/share/applications/faseela-install.desktop && "
+        "test -x /usr/libexec/faseela/faseela-i3-install && "
+        "echo installer-ok || echo missing", timeout=60)
+    vm.check("live installer entry present (Super+I)",
+             "installer-ok" in out, out.strip()[:200])
+    # Rofi launcher config parses and uses Faseela icons.
+    rc, out = vm.run(
+        GUEST_ENV + "rofi -dump-config 2>/dev/null | "
+        "grep -i 'icon-theme' | head -2; echo rofi-done", timeout=60)
+    vm.check("rofi launcher config (Faseela icons)",
+             "Faseela" in out, out.replace("\n", " ")[:300])
 
 
 def _set_gnome_idle_delay(vm: VM, delay: int) -> None:
@@ -6893,6 +6974,7 @@ FLAVORS = {
     "iso-xfce": ("xfce", None),
     "iso-mate": ("mate", None),
     "iso-cinnamon": ("cinnamon", None),
+    "iso-i3": ("i3", None),
     "iso-icewm": ("icewm", None),
     "iso-openbox": ("openbox", None),
     "iso-enlightenment": ("enlightenment", None),
@@ -6991,7 +7073,7 @@ def main() -> int:
             test_nogui(vm)
         elif flavor in ("iso-xfce", "iso-mate", "iso-cinnamon",
                         "iso-openbox", "iso-lxqt", "iso-enlightenment",
-                        "iso-awesome", "iso-icewm"):
+                        "iso-awesome", "iso-icewm", "iso-i3"):
             test_x11(vm, flavor)
         elif fn is not None:
             fn(vm)

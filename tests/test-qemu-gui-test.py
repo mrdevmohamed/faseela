@@ -3981,6 +3981,18 @@ class PlanMatrixTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.matrix_of(r), ["iso-lxqt"])
 
+    def test_i3_in_known_flavors(self):
+        # The iso-i3 map entry: a run holding only out-iso-i3
+        # tests exactly iso-i3, against faseela-i3-x86_64.iso.
+        r = self.run_plan("", "iso-i3")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.matrix_of(r), ["iso-i3"])
+        self.assertIn("has_iso=true", r.stdout)
+        self.assertIn("faseela-i3-x86_64.iso", r.stdout)
+        r = self.run_plan("iso-i3", "iso-i3")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.matrix_of(r), ["iso-i3"])
+
 
 class GuestMemFloorTests(unittest.TestCase):
     """Bug 6 (retest-13-firefox): at 768 MiB Firefox thrashes on
@@ -5005,7 +5017,7 @@ class OpenboxTests(unittest.TestCase):
     def test_flavors_entry(self):
         self.assertEqual(driver.FLAVORS["iso-openbox"], ("openbox", None))
         self.assertIn("iso-openbox", sorted(driver.FLAVORS))
-        self.assertEqual(len(driver.FLAVORS), 15)
+        self.assertEqual(len(driver.FLAVORS), 16)
 
     def test_x11_flow_wiring(self):
         import inspect
@@ -5025,6 +5037,54 @@ class OpenboxTests(unittest.TestCase):
     def test_session_binaries_cover_openbox(self):
         self.assertIn("openbox-session", driver.SESSION_BINARIES)
         self.assertIn("openbox", driver.SESSION_BINARIES)
+
+
+class I3Tests(unittest.TestCase):
+    """iso-i3 driver support: LightDM + X11 flow (test_x11) with
+    i3-specific extras. No QEMU: extras run against canned guest
+    output, wiring asserted on the source."""
+
+    def test_flavors_entry(self):
+        self.assertEqual(driver.FLAVORS["iso-i3"], ("i3", None))
+        self.assertIn("iso-i3", sorted(driver.FLAVORS))
+        import inspect
+        self.assertIn('"iso-i3"', inspect.getsource(driver.main))
+        self.assertIn("test_i3_extras(vm)",
+                      inspect.getsource(driver.test_x11))
+        self.assertIn("i3bar", driver.SESSION_BINARIES)
+
+    def test_extras_all_pass_on_healthy_guest(self):
+        vm = FakeVM(run_script=[
+            "rc=0",                                   # i3 -C
+            "layout:     us,ara\noptions:    grp:alt_shift_toggle",
+            '[{"full_text":"x","color":"#4ade80"}]',  # i3status
+            "yes", "yes", "yes",                      # agents alive
+            "wallpaper-ok",
+            "help-ok",
+            "installer-ok",
+            'icon-theme: "Faseela";',
+        ])
+        driver.test_i3_extras(vm)
+        self.assertEqual([c["name"] for c in vm.checks], [
+            "i3 config validates (/etc/xdg/i3/config)",
+            "keyboard layouts us,ara + Alt+Shift toggle",
+            "i3status emits colored blocks",
+            "polkit agent + blueman + nm-applet alive",
+            "Faseela wallpaper wired (xwallpaper)",
+            "keybind help EN+AR (Super+F1)",
+            "live installer entry present (Super+I)",
+            "rofi launcher config (Faseela icons)",
+        ])
+        self.assertTrue(all(c["ok"] for c in vm.checks), vm.checks)
+        self.assertIn("i3-desktop", vm.shots)
+
+    def test_extras_fail_honestly_on_broken_guest(self):
+        # Empty guest output: every extra must fail by name, none
+        # may skip or pass vacuously.
+        vm = FakeVM(run_script=[""] * 20)
+        driver.test_i3_extras(vm, agent_wait=0)
+        self.assertEqual(len(vm.checks), 8)
+        self.assertFalse(any(c["ok"] for c in vm.checks), vm.checks)
 
 
 if __name__ == "__main__":

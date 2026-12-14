@@ -945,6 +945,7 @@ jobs:
                 faseela-x86_64.iso) what="live ISO without a graphical desktop" ;;
                 faseela-sway-x86_64.iso) what="live ISO with the Sway / Wayland desktop" ;;
                 faseela-hyprland-x86_64.iso) what="live ISO with the Hyprland / Wayland desktop" ;;
+                faseela-i3-x86_64.iso) what="live ISO with the i3 tiling desktop on Xorg" ;;
                 faseela-awesome-x86_64.iso) what="live ISO with the AwesomeWM / X11 tiling desktop" ;;
                 faseela-*-x86_64.iso)
                   flavor="iso-${base#faseela-}"
