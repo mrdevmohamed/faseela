@@ -4554,5 +4554,53 @@ class QemuCmdTests(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("-cpu") + 1], "max")
 
 
+
+class BudgieTests(unittest.TestCase):
+    """iso-budgie driver support: LightDM greeter + Budgie 10.10
+    Wayland (labwc). No QEMU: wiring asserted on the source, as
+    with iso-hyprland."""
+
+    def test_flavors_entry(self):
+        self.assertEqual(driver.FLAVORS["iso-budgie"],
+                         ("budgie", driver.test_budgie))
+        self.assertIn("iso-budgie", sorted(driver.FLAVORS))
+        self.assertIsNot(driver.test_budgie, driver.test_x11)
+        self.assertIsNot(driver.test_budgie, driver.test_gnome)
+        self.assertIsNot(driver.test_budgie, driver.test_kde)
+
+    def test_tablet_for_polkit_clicks(self):
+        import inspect
+        src = inspect.getsource(driver.main)
+        self.assertIn('"iso-budgie"', src)
+        self.assertIn("tablet=flavor in", src)
+
+    def test_check_names_present_no_skips(self):
+        import inspect
+        src = inspect.getsource(driver.test_budgie)
+        for name in ("session processes alive",
+                     "audio stack answers (pactl/wpctl)",
+                     "theme Faseela-Dark / Faseela",
+                     "wallpaper is the Faseela image",
+                     "keyboard us/ara with Alt+Shift toggle",
+                     "systemd: 0 failed units",
+                     "thunar opens",
+                     "terminal opens (xfce4-terminal)",
+                     "budgie control center opens",
+                     "faseela store opens",
+                     "installer entry present",
+                     "keybinds help present (ar+en)",
+                     "budgie polkit agent authenticates",
+                     "firefox opens (firefox-bin alive)",
+                     "lock screen paints",
+                     "lock screen unlocks with empty password"):
+            self.assertIn(name, src)
+        self.assertIn("greeter_login_x11(vm)", src)
+        self.assertIn("desktop_paints(vm)", src)
+
+    def test_session_binaries_cover_budgie(self):
+        self.assertIn("budgie-panel", driver.SESSION_BINARIES)
+        self.assertIn("labwc", driver.SESSION_BINARIES)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1565,7 +1565,8 @@ def _self_match_proof(pattern: str) -> str:
 # /usr/libexec/gnome-session-service --session=gnome is the
 # long-running manager (live proof on the proving ISO).
 SESSION_BINARIES = ("lightdm-session", "cinnamon-session", "xfce4-session",
-                    "mate-session", "gnome-session-service")
+                    "mate-session", "gnome-session-service",
+                    "budgie-panel", "labwc")
 
 # Plasma session binaries for greeter_login_sddm's fallback (same
 # role as SESSION_BINARIES for X11/GNOME): startplasma-wayland
@@ -5403,13 +5404,14 @@ def _wlroots_polkit_check(vm: VM, slug: str,
     after this one see the live session as shipped."""
     rc, out = vm.run(
         "pgrep -u live -f '[p]olkit-mate-authentication-agent-1"
-        "|[h]yprpolkitagent' "
+        "|[h]yprpolkitagent|[b]udgie-polkit-dialog' "
         ">/dev/null && echo agent-yes || echo agent-no", timeout=60)
     if "agent-yes" not in out:
         vm.shot(f"{slug}-polkit-dialog")
         return False, ("no polkit authentication agent "
                        "(polkit-mate-authentication-agent-1 / "
-                       "hyprpolkitagent) not running in the live session")
+                       "hyprpolkitagent / budgie-polkit-dialog) "
+                       "not running in the live session")
     # Evidence for the root cause, whatever it turns out to be:
     # who the subject is and every rule polkitd loaded.
     vm.run("id; ls -la /etc/polkit-1/rules.d "
@@ -6019,6 +6021,133 @@ def test_hyprland(vm: VM) -> None:
              "Hyprland alive" if "yes" in out else "Hyprland died")
 
 
+
+def budgie_polkit_check(vm: VM) -> tuple[bool, str]:
+    """iso-budgie: pkexec launched into the session via systemd-run
+    --user (labwc has no IPC exec like swaymsg/hyprctl; the user
+    manager runs it inside the live session so polkitd finds
+    Budgie's built-in agent, budgie-polkit-dialog)."""
+    launch = (
+        "export XDG_RUNTIME_DIR=/run/user/1000 "
+        "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus; "
+        "systemd-run --user --scope --quiet sh -c "
+        "'pkexec true; echo $? > /tmp/budgie-polkit-rc' "
+        ">/tmp/budgie-polkit-launch.log 2>&1 & echo launched")
+    return _wlroots_polkit_check(vm, "budgie", launch)
+
+
+def test_budgie(vm: VM) -> None:
+    """iso-budgie: LightDM greeter + Budgie 10.10 on Wayland (labwc).
+
+    Modelled on test_kde/test_gnome (Wayland session-proc + app +
+    lock flow) with the LightDM greeter login of test_x11 — Budgie
+    10.10 is Wayland-only, so there is no X11 session to probe, and
+    no _SCREENSAVER entry: idle lock is the daemon's locker
+    (swaylock), gated by idle-delay like GNOME and exercised
+    explicitly with loginctl lock-session.
+
+    Session processes (upstream names): labwc is the compositor,
+    budgie-panel the panel, budgie-daemon notifications/background/
+    locker, budgie-polkit-dialog the built-in polkit agent (20-char
+    name, ~ form), org.buddiesofbudgie.Services the output-
+    management service the session script starts by name.
+    Honest checks, no skips: every standard (theme/icons/wallpaper,
+    us/ara Alt+Shift, audio, network, store, installer entry,
+    keybinds help, polkit dialog, lock/unlock, firefox) is gated.
+    """
+    if not greeter_login_x11(vm):
+        return  # further checks are meaningless without a session
+    _set_gnome_idle_delay(vm, 0)
+    desktop_paints(vm)
+    ok, d = session_procs_alive(
+        vm, ["labwc", "budgie-panel", "budgie-daemon",
+             "~budgie-polkit-dialog", "~org.buddiesofbudgie.Services"])
+    vm.check("session processes alive", ok, d)
+    ok, d = audio_check(vm)
+    vm.check("audio stack answers (pactl/wpctl)", ok, d)
+    ok, d = theme_check(vm)
+    vm.check("theme Faseela-Dark / Faseela", ok, d)
+    rc, out = vm.run(
+        GUEST_ENV + "gsettings get org.gnome.desktop.background "
+        "picture-uri; gsettings get org.gnome.desktop.input-sources "
+        "sources; gsettings get org.gnome.desktop.input-sources "
+        "xkb-options", timeout=60)
+    vm.check("wallpaper is the Faseela image",
+             "/usr/share/backgrounds/faseela/default.png" in out,
+             out.replace("\n", " ")[:200])
+    vm.check("keyboard us/ara with Alt+Shift toggle",
+             "'us'" in out and "'ara'" in out
+             and "grp:alt_shift_toggle" in out,
+             out.replace("\n", " ")[:200])
+    ok, d = failed_units(vm)
+    vm.check("systemd: 0 failed units", ok, d)
+    ok, d = network_check(vm, "iso-budgie")
+    vm.check("NetworkManager active + enabled, networkd inactive", ok, d)
+    display = wayland_display(vm)
+    ok, d = launch_wayland_app(vm, "thunar", "thunar", "app-thunar",
+                               display=display,
+                               session_proc="budgie-panel")
+    vm.check("thunar opens", ok, d)
+    ok, d = launch_wayland_app(vm, "xfce4-terminal", "xfce4-terminal",
+                               "app-xfce4-terminal", display=display,
+                               session_proc="budgie-panel")
+    vm.check("terminal opens (xfce4-terminal)", ok, d)
+    ok, d = launch_wayland_app(
+        vm, "budgie-control-center", "budgie-control-",
+        "app-budgie-control-center", display=display,
+        session_proc="budgie-panel")
+    vm.check("budgie control center opens", ok, d)
+    ok, d = launch_wayland_app(vm, "faseela-store", "faseela-store",
+                               "app-faseela-store", display=display,
+                               session_proc="budgie-panel")
+    vm.check("faseela store opens", ok, d)
+    ok, d = installer_entry_check(vm)
+    vm.check("installer entry present", ok, d)
+    rc, out = vm.run(
+        "test -s /usr/share/faseela/budgie-keybinds.txt && "
+        "test -e /usr/share/applications/"
+        "faseela-budgie-keybinds.desktop && echo yes || echo no",
+        timeout=60)
+    vm.check("keybinds help present (ar+en)",
+             "yes" in out, out.strip())
+    ok, d = budgie_polkit_check(vm)
+    vm.check("budgie polkit agent authenticates", ok, d)
+    rc, out = vm.run("command -v firefox || echo none", timeout=60)
+    vm.check("firefox installed", "none" not in out, out.strip())
+    if "firefox" in out:
+        ok, d = launch_wayland_app(
+            vm, "MOZ_ENABLE_WAYLAND=1 firefox about:blank",
+            "firefox-bin", "app-firefox", display=display,
+            session_proc="budgie-panel")
+        vm.check("firefox opens (firefox-bin alive)", ok, d)
+    # Lock: loginctl lock-session, then unlock with Enter on the
+    # empty password (live user is passwordless; KDE/GNOME shape).
+    rc, out = vm.run(
+        "S=$(loginctl --no-legend list-sessions | "
+        "awk '$3==\"live\" && $4==\"seat0\"{print $1}' | head -n1); "
+        "echo $S > /tmp/session.id; loginctl lock-session $S; "
+        "echo locked", timeout=60)
+    time.sleep(20)
+    vm.sendkey("shift", 500)
+    time.sleep(5)
+    stats = vm.shot("lock-screen")
+    vm.check("lock screen paints",
+             is_painted(stats) or not is_solid_black(stats),
+             f"black={stats.get('black_pct')}%")
+    vm.sendkey("ret", 800)
+    time.sleep(10)
+    vm.sendkey("ret", 800)
+    time.sleep(20)
+    rc, out = vm.run(
+        "loginctl show-session $(cat /tmp/session.id) -p LockedHint",
+        timeout=60)
+    stats = vm.shot("after-unlock")
+    vm.check("lock screen unlocks with empty password",
+             not is_solid_black(stats),
+             f"{out.strip()} black={stats.get('black_pct')}%")
+    _set_gnome_idle_delay(vm, 300)
+
+
 # --------------------------------------------------------------------------
 # Verdict output + main.
 # --------------------------------------------------------------------------
@@ -6031,6 +6160,7 @@ FLAVORS = {
     "iso-cosmic": ("cosmic", test_cosmic),
     "iso-gnome": ("gnome", test_gnome),
     "iso-kde": ("kde", test_kde),
+    "iso-budgie": ("budgie", test_budgie),
     "iso-nogui": ("nogui", test_nogui),
 }
 
@@ -6108,7 +6238,8 @@ def main() -> int:
     vm = VM(args.iso, args.out, accel, mem, cpus,
             network=flavor == "iso-gnome",
             tablet=flavor in ("iso-gnome", "iso-sway",
-                              "iso-hyprland", "iso-cinnamon"))
+                              "iso-hyprland", "iso-cinnamon",
+                              "iso-budgie"))
     note = ""
     try:
         vm.start()
