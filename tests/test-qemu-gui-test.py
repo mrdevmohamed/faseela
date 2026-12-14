@@ -3855,6 +3855,17 @@ class PlanMatrixTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.matrix_of(r), ["iso-hyprland"])
 
+    def test_awesome_in_known_flavors(self):
+        # The iso-awesome map entry: a run holding only out-iso-awesome
+        # tests exactly iso-awesome, against faseela-awesome-x86_64.iso.
+        r = self.run_plan("", "iso-awesome")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.matrix_of(r), ["iso-awesome"])
+        self.assertIn("has_iso=true", r.stdout)
+        self.assertIn("faseela-awesome-x86_64.iso", r.stdout)
+        r = self.run_plan("iso-awesome", "iso-awesome")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.matrix_of(r), ["iso-awesome"])
 
     def test_openbox_in_known_flavors(self):
         # The iso-openbox map entry: a run holding only
@@ -4211,6 +4222,94 @@ class SwayPolkitTests(unittest.TestCase):
         self.assertEqual(driver.sway_wayland_display(vm), "wayland-1")
         vm = FakeVM(run_script=[""])
         self.assertEqual(driver.sway_wayland_display(vm), "")
+
+
+class AwesomeFakeVM(FakeVM):
+    """FakeVM for test_awesome_extras: healthy guest answers by
+    command content; the keybind-help shot differs from the desktop
+    shot (the popup changed the frame)."""
+
+    def run(self, cmd, timeout=60):
+        self.commands.append(cmd)
+        if "awesome -c" in cmd and "-k" in cmd:
+            return 0, "rc=0"
+        if "faseela-install.desktop" in cmd:
+            return 0, ("INSTALLER-LIVE\n/usr/bin/start-awesome\n"
+                       "/usr/bin/awesome\n/usr/bin/awesome-client\n"
+                       "/usr/bin/faseela-store")
+        if "setxkbmap -query" in cmd:
+            return 0, ("layout:     us,ara\n"
+                       "options:    grp:alt_shift_toggle")
+        if "50-faseela.conf" in cmd:
+            return 0, ("background=/usr/share/backgrounds/faseela/"
+                       "default.png\nuser-session=awesome\nWP-OK")
+        if "awesome-client" in cmd:
+            return 0, "   string \"#1d2330 #ebc156\""
+        if "pgrep" in cmd:
+            return 0, "yes"
+        if "cupsd" in cmd:
+            return 0, ("/usr/sbin/cupsd\n"
+                       "/usr/bin/system-config-printer\n"
+                       "cups.service enabled")
+        if "keybinds.txt" in cmd:
+            return 0, "24\nHELP-AR-OK"
+        return 0, ""
+
+    def shot(self, name):
+        self.shots.append(name)
+        if name == "awesome-keybind-help":
+            return {"distinct": 99, "dominant_pct": 20, "black_pct": 5}
+        return {"distinct": 42, "dominant_pct": 35, "black_pct": 12}
+
+
+class AwesomeTests(unittest.TestCase):
+    """iso-awesome driver support: LightDM + X11 flow (test_x11) with
+    awesome extras. No QEMU: helpers run against canned guest output,
+    wiring asserted on the source (hyprland precedent)."""
+
+    def test_flavors_entry(self):
+        self.assertEqual(driver.FLAVORS["iso-awesome"], ("awesome", None))
+        self.assertIn("iso-awesome", sorted(driver.FLAVORS))
+        self.assertIn("awesome", driver.SESSION_BINARIES)
+        import inspect
+        src = inspect.getsource(driver.main)
+        self.assertIn('"iso-awesome"', src)
+        src = inspect.getsource(driver.test_x11)
+        self.assertIn('"iso-awesome": (["awesome"], "thunar", '
+                      '"xfce4-terminal")', src)
+        self.assertIn("test_awesome_extras(vm)", src)
+
+    def test_screensaver_deactivate_only(self):
+        self.assertEqual(driver._SCREENSAVER["iso-awesome"][0], "none")
+        vm = FakeVM()
+        driver._set_screensaver(vm, "iso-awesome", False)
+        self.assertEqual(vm.commands, [])  # no setter to flip
+        driver._deactivate_screensaver(vm, "iso-awesome")
+        self.assertIn("xfce4-screensaver-command -d", vm.commands[0])
+
+    def test_extras_all_pass_on_healthy_guest(self):
+        vm = AwesomeFakeVM()
+        driver.test_awesome_extras(vm)
+        names = [c["name"] for c in vm.checks]
+        self.assertEqual(len(names), 9, names)
+        self.assertTrue(all(c["ok"] for c in vm.checks), vm.checks)
+        self.assertIn("meta_l-s", vm.keys)
+        self.assertIn("awesome-desktop", vm.shots)
+        self.assertIn("awesome-keybind-help", vm.shots)
+
+    def test_extras_fail_honestly_on_broken_guest(self):
+        # Empty answers everywhere: every check must FAIL, none skip.
+        vm = FakeVM()
+        # No 120 s proc poll in the unit test: same code, wait=0.
+        real = driver.session_procs_alive
+        driver.session_procs_alive = (
+            lambda v, procs, wait=0, **kw: real(v, procs, wait=0, **kw))
+        try:
+            driver.test_awesome_extras(vm)
+        finally:
+            driver.session_procs_alive = real
+        self.assertEqual(len(vm.checks), 9, vm.checks)
+        self.assertFalse(any(c["ok"] for c in vm.checks), vm.checks)
 
 
 class HyprlandTests(unittest.TestCase):
@@ -4817,7 +4916,7 @@ class OpenboxTests(unittest.TestCase):
     def test_flavors_entry(self):
         self.assertEqual(driver.FLAVORS["iso-openbox"], ("openbox", None))
         self.assertIn("iso-openbox", sorted(driver.FLAVORS))
-        self.assertEqual(len(driver.FLAVORS), 13)
+        self.assertEqual(len(driver.FLAVORS), 14)
 
     def test_x11_flow_wiring(self):
         import inspect

@@ -1573,7 +1573,9 @@ SESSION_BINARIES = ("lightdm-session", "cinnamon-session", "xfce4-session",
                     # Standalone Openbox: openbox-session execs the
                     # WM; LXQt also runs openbox as its WM, where it
                     # likewise only appears once a session is up.
-                    "openbox-session", "openbox")
+                    "openbox-session", "openbox",
+                    # AwesomeWM is its own session manager.
+                    "awesome")
 
 # Plasma session binaries for greeter_login_sddm's fallback (same
 # role as SESSION_BINARIES for X11/GNOME): startplasma-wayland
@@ -2369,6 +2371,11 @@ _SCREENSAVER = {
                      "cinnamon-screensaver-command -d"),
     "iso-xfce": ("xfconf", "xfce4-screensaver",
                  "xfce4-screensaver-command -d"),
+    # AwesomeWM autostarts xfce4-screensaver for Mod4+Escape lock; it
+    # has no gsettings/xfconf switch in this image (no xfconf daemon),
+    # so the control is deactivate-only ("none" setter).
+    "iso-awesome": ("none", "",
+                    "xfce4-screensaver-command -d"),
 }
 
 
@@ -2408,6 +2415,8 @@ def _set_screensaver(vm: VM, flavor: str, enable: bool,
     if not entry:
         return
     setter, target, _cmd = entry
+    if setter == "none":
+        return
     value = "true" if enable else "false"
     if setter == "xfconf":
         # xfce4-screensaver's defaults live in the xfconf channel of
@@ -2721,8 +2730,8 @@ def desktop_paints(vm: VM, label: str = "desktop") -> bool:
 
 
 def test_x11(vm: VM, flavor: str) -> None:
-    """xfce / mate / cinnamon / openbox / lxqt / enlightenment
-    (LightDM + X11)."""
+    """xfce / mate / cinnamon / openbox / lxqt / enlightenment /
+    awesome (LightDM + X11)."""
     session_procs = {
         "iso-xfce": (["xfwm4", "xfce4-panel", "xfdesktop"],
                      "thunar", "xfce4-terminal"),
@@ -2747,6 +2756,9 @@ def test_x11(vm: VM, flavor: str) -> None:
         # Terminology (the EFL terminal), not the Xfce pair.
         "iso-enlightenment": (["enlightenment"],
                               "pcmanfm", "terminology"),
+        # AwesomeWM is its own session manager/bar; the applets are
+        # checked in test_awesome_extras, not gated here.
+        "iso-awesome": (["awesome"], "thunar", "xfce4-terminal"),
     }
     procs, fm, term = session_procs[flavor]
     if not greeter_login_x11(vm):
@@ -2813,6 +2825,8 @@ def test_x11(vm: VM, flavor: str) -> None:
         test_enlightenment_extras(vm)
     elif flavor == "iso-openbox":
         test_openbox_extras(vm)
+    elif flavor == "iso-awesome":
+        test_awesome_extras(vm)
 
 
 _CINNAMON_POLKIT_RULE = "/etc/polkit-1/rules.d/00-faseela-gui-test.rules"
@@ -3595,6 +3609,97 @@ def test_enlightenment_extras(vm: VM) -> None:
         dialog_word="password",
         submit="enter")
     vm.check("polkit agent authenticates", ok, d)
+def test_awesome_extras(vm: VM) -> None:
+    """iso-awesome specifics, all judged on the guest, none skipped:
+    config syntax, D-Bus IPC + theme values from the running WM,
+    us,ara/Alt+Shift keyboard, greeter + session fragments, live-only
+    installer entry, autostart applets/polkit agent, printing stack,
+    and the Mod4+s keybind-help popup (screenshot evidence)."""
+    # The shipped rc.lua must parse under the shipped AwesomeWM.
+    rc, out = vm.run(
+        "awesome -c /usr/share/faseela/awesome/rc.lua -k 2>&1; echo rc=$?",
+        timeout=60)
+    vm.check("awesome config syntax (awesome -k)",
+             "rc=0" in out, out.replace("\n", " ")[:300])
+    # The running WM answers on D-Bus and carries the Faseela theme.
+    rc, out = vm.run(
+        GUEST_ENV + "echo \"return require('beautiful').bg_normal .. ' ' .. "
+        "require('beautiful').border_focus\" | awesome-client 2>&1",
+        timeout=60)
+    vm.check("awesome D-Bus IPC + Faseela theme (dark/gold)",
+             "#1d2330" in out and "#ebc156" in out,
+             out.replace("\n", " ")[:300])
+    # Keyboard: US + Arabic, Alt+Shift toggles.
+    rc, out = vm.run(GUEST_ENV + "setxkbmap -query 2>&1", timeout=60)
+    vm.check("keyboard us,ara + Alt+Shift toggle",
+             "us,ara" in out and "grp:alt_shift_toggle" in out,
+             out.replace("\n", " ")[:300])
+    # Greeter wallpaper/theme + default session fragment.
+    rc, out = vm.run(
+        "grep -h '^background=' "
+        "/etc/lightdm/lightdm-gtk-greeter.conf.d/50-faseela.conf; "
+        "grep -h '^user-session=' "
+        "/etc/lightdm/lightdm.conf.d/60-faseela-awesome.conf; "
+        "test -f /usr/share/backgrounds/faseela/default.png && echo WP-OK",
+        timeout=60)
+    vm.check("greeter Faseela wallpaper + user-session=awesome",
+             "background=/usr/share/backgrounds/faseela/default.png" in out
+             and "user-session=awesome" in out and "WP-OK" in out,
+             out.replace("\n", " ")[:300])
+    # Live-only installer entry (this is the live ISO; the installed
+    # system must NOT have it — Calamares finalize removes it).
+    rc, out = vm.run(
+        "test -f /usr/share/applications/faseela-install.desktop "
+        "&& echo INSTALLER-LIVE || echo INSTALLER-MISSING; "
+        "command -v start-awesome awesome awesome-client faseela-store",
+        timeout=60)
+    vm.check("live installer entry + session/store binaries",
+             "INSTALLER-LIVE" in out and "start-awesome" in out
+             and "faseela-store" in out,
+             out.replace("\n", " ")[:300])
+    # Autostart: polkit agent, bluetooth + network applets, screensaver.
+    ok, d = session_procs_alive(
+        vm, ["~polkit-mate-authentication-agent", "~blueman-applet",
+             "~nm-applet", "xfce4-screensaver"], wait=120)
+    vm.check("polkit agent + blueman/nm applets + screensaver alive",
+             ok, d)
+    # Printing stack present (cupsd + setup UI); no printer in the VM,
+    # so this judges installation, not a print job.
+    rc, out = vm.run(
+        "command -v cupsd system-config-printer; "
+        "systemctl list-unit-files cups.service --no-legend 2>/dev/null",
+        timeout=60)
+    vm.check("printing stack installed (cups + system-config-printer)",
+             "cupsd" in out and "system-config-printer" in out
+             and "cups.service" in out,
+             out.replace("\n", " ")[:300])
+    # Keybind help EN/AR: file ships, and Mod4+s paints the popup.
+    rc, out = vm.run(
+        "grep -c 'Mod4' /usr/share/doc/faseela-awesome/keybinds.txt; "
+        "grep -q 'مساعدة الاختصارات' "
+        "/usr/share/faseela/awesome/rc.lua && echo HELP-AR-OK",
+        timeout=60)
+    vm.check("keybind help EN/AR shipped",
+             "HELP-AR-OK" in out, out.replace("\n", " ")[:300])
+    before = vm.shot("awesome-desktop")
+    vm.sendkey("meta_l-s", 500)
+    # The desktop already paints, so "painted" alone proves nothing:
+    # the popup must CHANGE the frame (poll: screendumps can lag).
+    stats = before
+    for _ in range(6):
+        time.sleep(5)
+        stats = vm.shot("awesome-keybind-help")
+        if (stats.get("distinct"), stats.get("dominant_pct")) != \
+                (before.get("distinct"), before.get("dominant_pct")):
+            break
+    vm.check("keybind help popup paints (Mod4+s)",
+             is_painted(stats)
+             and (stats.get("distinct"), stats.get("dominant_pct"))
+             != (before.get("distinct"), before.get("dominant_pct")),
+             f"frame distinct {before.get('distinct')} -> "
+             f"{stats.get('distinct')}, black={stats.get('black_pct')}% "
+             "(see shots awesome-desktop / awesome-keybind-help)")
+    vm.sendkey("esc", 500)
 
 
 def _set_gnome_idle_delay(vm: VM, delay: int) -> None:
@@ -6641,6 +6746,7 @@ FLAVORS = {
     "iso-kde": ("kde", test_kde),
     "iso-budgie": ("budgie", test_budgie),
     "iso-lxqt": ("lxqt", None),
+    "iso-awesome": ("awesome", None),
     "iso-nogui": ("nogui", test_nogui),
 }
 
@@ -6729,7 +6835,8 @@ def main() -> int:
         if flavor == "iso-nogui":
             test_nogui(vm)
         elif flavor in ("iso-xfce", "iso-mate", "iso-cinnamon",
-                        "iso-openbox", "iso-lxqt", "iso-enlightenment"):
+                        "iso-openbox", "iso-lxqt", "iso-enlightenment",
+                        "iso-awesome"):
             test_x11(vm, flavor)
         elif fn is not None:
             fn(vm)
