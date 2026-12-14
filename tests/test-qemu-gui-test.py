@@ -1672,7 +1672,7 @@ class FaseelaStoreCheckTests(unittest.TestCase):
         # Sway also proves its polkit agent authenticates.
         self.assertIn('"sway polkit agent authenticates"',
                       inspect.getsource(driver.test_sway))
-        # Hyprland proves the same via hyprctl dispatch exec.
+        # Hyprland proves the same via hyprctl Lua dispatcher.
         self.assertIn('"hyprland polkit agent authenticates"',
                       inspect.getsource(driver.test_hyprland))
         # Cinnamon proves its shell agent accepts an empty password.
@@ -3892,7 +3892,7 @@ class SwayPolkitFakeVM(FakeVM):
             return 0, "pw-set"
         if "rule-set" in cmd and "test -s" in cmd:
             return 0, "rule-set" if self.rule_set else "rule-missing"
-        if ("swaymsg exec" in cmd or "hyprctl dispatch exec" in cmd) \
+        if ("swaymsg exec" in cmd or "hl.dsp.exec_cmd" in cmd) \
                 and "pkexec" in cmd:
             self.launched = True
             return 0, ""
@@ -4104,6 +4104,19 @@ class HyprlandTests(unittest.TestCase):
         ok, _ = driver.installer_entry_check(vm)
         self.assertFalse(ok)
 
+    def test_hyprctl_exec_uses_lua_dispatcher(self):
+        # GUI 49184636022: legacy `dispatch exec foot` is a Lua
+        # syntax error under the Lua config; the dispatcher
+        # expression must be hl.dsp.exec_cmd("...") with shell
+        # expansions escaped so $? survives to the session.
+        cmd = driver._hyprctl_exec(
+            "sh -c 'pkexec true; echo $? > /tmp/rc'")
+        self.assertIn(
+            'hyprctl dispatch "hl.dsp.exec_cmd('
+            '\\"sh -c \'pkexec true; echo \\$? > /tmp/rc\'\\")"',
+            cmd)
+        self.assertNotIn("dispatch exec", cmd)
+
     def test_wayland_display_alias(self):
         self.assertIs(driver.sway_wayland_display,
                       driver.wayland_display)
@@ -4113,7 +4126,7 @@ class HyprlandTests(unittest.TestCase):
 
 class HyprlandPolkitTests(unittest.TestCase):
     """hyprland_polkit_check shares _wlroots_polkit_check with
-    iso-sway; only the launch (hyprctl dispatch exec) and the
+    iso-sway; only the launch (hyprctl Lua dispatcher) and the
     slug-named marker/shots differ. OCR/sleeps stubbed as in
     SwayPolkitTests."""
 
@@ -4130,7 +4143,7 @@ class HyprlandPolkitTests(unittest.TestCase):
             ok, detail = driver.hyprland_polkit_check(vm)
         self.assertTrue(ok, detail)
         self.assertTrue(vm.launched)
-        self.assertTrue(any("hyprctl dispatch exec" in c
+        self.assertTrue(any("hl.dsp.exec_cmd" in c
                             and "pkexec" in c for c in vm.commands))
         self.assertEqual(vm.typed, [driver._SWAY_POLKIT_PASSWORD])
         self.assertIn("hyprland-polkit-dialog", vm.shots)
