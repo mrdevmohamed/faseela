@@ -2683,6 +2683,36 @@ def dump_login_diagnostics(vm: VM) -> None:
     dump_probes(vm, probes, "login-diagnostics.txt")
 
 
+def dump_session_diagnostics(vm: VM, flavor: str, pattern: str) -> None:
+    """Why did the session components not start (or die)? Login can
+    succeed and the compositor can paint apps while the panel/daemon
+    never appear (iso-budgie GUI run 49455113043: labwc +
+    org.buddiesofbudgie.Services alive, budgie-panel/daemon/polkit
+    missing, black desktop, no journal evidence in the artifact).
+    Dump the guest process list, the session journal and the
+    compositor environment so a failed run explains itself.
+    Diagnostics only — never masks the verdict."""
+    probes = [
+        ("sessions", "loginctl list-sessions --no-legend 2>&1"),
+        ("live processes",
+         "ps -eo pid,etimes,user,args | grep -E '" + pattern + "' "
+         "| grep -v grep | cut -c1-180"),
+        ("journal (session)",
+         "journalctl -b --no-pager 2>&1 | grep -aiE '" + pattern + "' "
+         "| tail -80"),
+        ("user journal",
+         "journalctl --user -b --no-pager 2>&1 | tail -40"),
+        ("live ~/.xsession-errors",
+         "tail -n 40 /home/live/.xsession-errors 2>&1"),
+        ("lightdm seat log",
+         "doas tail -n 40 /var/log/lightdm/seat0-live.log 2>&1; "
+         "ls -l /var/log/lightdm 2>&1"),
+        ("autostart dirs",
+         "ls /etc/xdg/autostart 2>&1; ls ~/.config/autostart 2>&1"),
+    ]
+    dump_probes(vm, probes, f"{flavor}-session-diagnostics.txt")
+
+
 def greeter_login_x11(vm: VM) -> bool:
     """Wait for the LightDM greeter to paint, then log in with a held
     Enter (passwordless live user). Returns False if the greeter never
@@ -6912,6 +6942,11 @@ def test_budgie(vm: VM) -> None:
         vm, ["labwc", "budgie-panel", "budgie-daemon",
              "~budgie-polkit-dialog", "~org.buddiesofbudgie.Services"])
     vm.check("session processes alive", ok, d)
+    if not ok:
+        dump_session_diagnostics(
+            vm, "budgie",
+            "budgie|labwc|gsd-|gnome-session|swaybg|swaylock|"
+            "xdg-desktop-portal|nm-applet|lightdm")
     ok, d = audio_check(vm)
     vm.check("audio stack answers (pactl/wpctl)", ok, d)
     ok, d = theme_check(vm)
