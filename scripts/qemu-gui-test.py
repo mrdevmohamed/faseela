@@ -2734,14 +2734,17 @@ def greeter_login_x11(vm: VM) -> bool:
         elapsed = time.monotonic() - login_started_at
         if login_retries == 0 and elapsed > 25:
             login_retries = 1
-            click_text(vm, ["Log"], 20, "login-button",
+            # OCR reads the button as one word ("LogIn") at this
+            # size; accept both spellings (run 49430591248: needle
+            # "Log" never matched, so the click never happened).
+            click_text(vm, ["LogIn", "Log"], 20, "login-button",
                        region=(400, 300, 900, 600), prefix="greeter")
         elif login_retries == 1 and elapsed > 75:
             login_retries = 2
-            vm.sendkey("tab", 300)
-            vm.sendkey("ret", 500)
+            vm.sendkey("alt-l", 500)
         elif login_retries == 2 and elapsed > 120:
             login_retries = 3
+            vm.sendkey("tab", 300)
             vm.sendkey("ret", 500)
         time.sleep(10)
     vm.check("greeter login starts a session", started,
