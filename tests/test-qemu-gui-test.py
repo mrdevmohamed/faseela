@@ -4318,6 +4318,20 @@ class SwayPolkitTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("pkexec rc=126", detail)
 
+    def test_rc_marker_polluted_by_job_notification(self):
+        # Budgie run 49491870347: pkexec authenticated (rc=0) but
+        # the serial shell appended its "[1]+ Done ..." job
+        # notification to the rc-marker read, so the exact-match
+        # parse failed a working authentication. The marker is a
+        # single integer; shell noise around it is not the rc.
+        vm = SwayPolkitFakeVM(
+            rc_after_click="0\n[1]+  Done   systemd-run --user "
+                           "--scope --quiet sh -c 'pkexec true'")
+        ok, detail = self._run_check(vm, self.AUTH_WORD)
+        self.assertTrue(ok, detail)
+        self.assertIn("pkexec rc=0", detail)
+        self.assertNotIn("Done", detail)
+
     def test_wayland_display_discovery(self):
         vm = FakeVM(run_script=["/run/user/1000/wayland-1\n"])
         self.assertEqual(driver.sway_wayland_display(vm), "wayland-1")
