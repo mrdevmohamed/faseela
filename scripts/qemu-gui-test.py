@@ -6225,6 +6225,24 @@ _SWAY_POLKIT_PASSWORD = "faseelatest1"
 _SWAY_POLKIT_RULE = "/usr/share/polkit-1/rules.d/00-faseela-gui-test.rules"
 
 
+def _polkit_rc_value(out: str) -> str:
+    """The rc marker's integer, ignoring serial-shell noise.
+
+    Budgie run 49491870347: pkexec authenticated and exited 0,
+    but the check failed — the launch backgrounds systemd-run in
+    the interactive serial shell, so bash appended its job-done
+    notification ("[1]+ Done systemd-run ...") to the later
+    `cat /tmp/budgie-polkit-rc` output and "0\\n[1]+ Done ..."
+    != "0". The marker file holds exactly one integer; take the
+    first line that is purely digits and ignore everything else.
+    """
+    for line in out.splitlines():
+        value = line.strip()
+        if value.isdigit():
+            return value
+    return ""
+
+
 def _wlroots_polkit_check(vm: VM, slug: str,
                           launch_cmd: str,
                           agent_probe: str | None = None,
@@ -6374,8 +6392,9 @@ def _wlroots_polkit_check(vm: VM, slug: str,
             # is being proven.
             rc, out = vm.run(f"cat /tmp/{slug}-polkit-rc 2>/dev/null",
                              timeout=30)
-            if out.strip():
-                return False, (f"pkexec exited rc={out.strip()} "
+            if _polkit_rc_value(out):
+                return False, (f"pkexec exited "
+                               f"rc={_polkit_rc_value(out)} "
                                "with no authentication dialog "
                                "seen even with password + "
                                f"AUTH_ADMIN override (ocr: {seen!r})")
@@ -6406,13 +6425,13 @@ def _wlroots_polkit_check(vm: VM, slug: str,
         while True:
             rc, out = vm.run(f"cat /tmp/{slug}-polkit-rc 2>/dev/null",
                              timeout=30)
-            if out.strip():
-                ok = out.strip() == "0"
+            if _polkit_rc_value(out):
+                ok = _polkit_rc_value(out) == "0"
                 how = ("pressed Enter" if submit == "enter"
                        else f"clicked Authenticate at ({cx},{cy})")
                 return ok, (f"agent alive; dialog painted; typed "
                             f"password and {how}; "
-                            f"pkexec rc={out.strip()}")
+                            f"pkexec rc={_polkit_rc_value(out)}")
             if time.monotonic() >= deadline:
                 vm.shot(f"{slug}-polkit-after")
                 return False, ("dialog painted, password typed "
@@ -7023,12 +7042,16 @@ def budgie_polkit_check(vm: VM) -> tuple[bool, str]:
     --user (labwc has no IPC exec like swaymsg/hyprctl; the user
     manager runs it inside the live session so polkitd finds
     Budgie's built-in agent, budgie-polkit-dialog)."""
+    # Subshell-backgrounded like enlightenment/icewm: backgrounding
+    # directly in the interactive serial shell makes bash print a
+    # "[1]+ Done ..." job notification into a later probe's output
+    # (run 49491870347 — the rc marker read back polluted).
     launch = (
         "export XDG_RUNTIME_DIR=/run/user/1000 "
         "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus; "
-        "systemd-run --user --scope --quiet sh -c "
+        "(systemd-run --user --scope --quiet sh -c "
         "'pkexec true; echo $? > /tmp/budgie-polkit-rc' "
-        ">/tmp/budgie-polkit-launch.log 2>&1 & echo launched")
+        ">/tmp/budgie-polkit-launch.log 2>&1 &); echo launched")
     return _wlroots_polkit_check(vm, "budgie", launch)
 
 
