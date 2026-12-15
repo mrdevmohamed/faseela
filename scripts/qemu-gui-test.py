@@ -7527,6 +7527,18 @@ FLAVORS = {
     "iso-nogui": ("nogui", test_nogui),
 }
 
+# Every graphical flavor boots with the absolute pointer (usb-tablet +
+# QMP): greeter_login_x11() clicks "Log In" as its first retry when a
+# held Enter does not start the session, and the polkit/store checks
+# click OCR-located labels. iso-awesome was missing here, so its
+# login retry died on the absent qmp.sock (GUI runs 49626626048 and
+# 49631052653: greeter paints PASS, then "QMP command failed:
+# [Errno 2] No such file or directory" ~25 s into the login wait);
+# iso-xfce/mate/openbox/i3 carried the same latent crash and only
+# passed when Enter alone started the session. iso-nogui has no
+# display to click.
+TABLET_FLAVORS = frozenset(FLAVORS) - {"iso-nogui"}
+
 
 def write_verdict(vm: VM, flavor: str, iso: Path, sha256: str,
                   run_id: str, started_mono: float, started_wall: float,
@@ -7592,20 +7604,13 @@ def main() -> int:
     run_id = os.environ.get("GUI_RUN_ID")
     run_id = run_id or os.environ.get("GITHUB_RUN_ID", "local")
 
-    # iso-gnome boots with a NIC + absolute pointer for the store
-    # E2E checks (real repository fetches, OCR-located clicks);
-    # iso-sway, iso-hyprland, iso-cinnamon, iso-budgie, iso-lxqt,
-    # iso-enlightenment, iso-icewm and iso-suckless boot with the
-    # pointer only,
-    # to click Authenticate in the polkit dialog; every other
-    # flavor keeps -nic none and no pointer device.
+    # iso-gnome boots with a NIC for the store E2E checks (real
+    # repository fetches); every graphical flavor boots with the
+    # absolute pointer (TABLET_FLAVORS) for the greeter "Log In"
+    # click retry and the polkit/store OCR-located clicks.
     vm = VM(args.iso, args.out, accel, mem, cpus,
             network=flavor == "iso-gnome",
-            tablet=flavor in ("iso-gnome", "iso-sway",
-                              "iso-hyprland", "iso-cinnamon",
-                              "iso-budgie", "iso-lxqt",
-                              "iso-enlightenment", "iso-icewm",
-                              "iso-suckless"))
+            tablet=flavor in TABLET_FLAVORS)
     note = ""
     try:
         vm.start()

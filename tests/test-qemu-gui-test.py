@@ -4559,8 +4559,8 @@ class HyprlandTests(unittest.TestCase):
         # exactly as on iso-sway/iso-cinnamon.
         import inspect
         src = inspect.getsource(driver.main)
-        self.assertIn('"iso-hyprland"', src)
-        self.assertIn("tablet=flavor in", src)
+        self.assertIn("iso-hyprland", driver.TABLET_FLAVORS)
+        self.assertIn("tablet=flavor in TABLET_FLAVORS", src)
 
     def test_check_list_is_19_and_matches_flow(self):
         import inspect
@@ -5101,8 +5101,8 @@ class BudgieTests(unittest.TestCase):
     def test_tablet_for_polkit_clicks(self):
         import inspect
         src = inspect.getsource(driver.main)
-        self.assertIn('"iso-budgie"', src)
-        self.assertIn("tablet=flavor in", src)
+        self.assertIn("iso-budgie", driver.TABLET_FLAVORS)
+        self.assertIn("tablet=flavor in TABLET_FLAVORS", src)
 
     def test_check_names_present_no_skips(self):
         import inspect
@@ -5222,8 +5222,8 @@ class SucklessTests(unittest.TestCase):
     def test_tablet_for_polkit_clicks(self):
         import inspect
         src = inspect.getsource(driver.main)
-        self.assertIn('"iso-suckless"', src)
-        self.assertIn("tablet=flavor in", src)
+        self.assertIn("iso-suckless", driver.TABLET_FLAVORS)
+        self.assertIn("tablet=flavor in TABLET_FLAVORS", src)
 
     def test_check_list_matches_flow(self):
         import inspect
@@ -5269,6 +5269,31 @@ class SucklessTests(unittest.TestCase):
         vm = FakeVM(run_script=["launcher-ok\n"])
         ok, _ = driver.suckless_installer_check(vm)
         self.assertFalse(ok)
+
+
+class TabletFlavorTests(unittest.TestCase):
+    """Regression: iso-awesome GUI runs 49626626048 / 49631052653
+    died with "QMP command failed: [Errno 2]" ~25 s into the greeter
+    login wait. greeter_login_x11() clicks "Log In" as its first
+    retry, but iso-awesome booted without the usb-tablet/QMP socket
+    (it was absent from main()'s tablet list, as were iso-xfce,
+    iso-mate, iso-openbox and iso-i3 — latent crashes that only
+    passed when Enter alone started the session). Every graphical
+    flavor must boot with the pointer; only iso-nogui has no
+    display to click."""
+
+    def test_every_graphical_flavor_has_tablet(self):
+        self.assertEqual(driver.TABLET_FLAVORS,
+                         frozenset(driver.FLAVORS) - {"iso-nogui"})
+        for flavor in ("iso-awesome", "iso-i3", "iso-openbox",
+                       "iso-xfce", "iso-mate"):
+            self.assertIn(flavor, driver.TABLET_FLAVORS)
+        self.assertNotIn("iso-nogui", driver.TABLET_FLAVORS)
+
+    def test_main_uses_tablet_flavors(self):
+        import inspect
+        src = inspect.getsource(driver.main)
+        self.assertIn("tablet=flavor in TABLET_FLAVORS", src)
 
 
 if __name__ == "__main__":
