@@ -4519,6 +4519,25 @@ class AwesomeTests(unittest.TestCase):
         self.assertIn("awesome-desktop", vm.shots)
         self.assertIn("awesome-keybind-help", vm.shots)
 
+    def test_autostart_probes_use_bracketed_full_match(self):
+        # Regression (GUI 49659137052): xfce4-screensaver is 17 chars,
+        # over the 15-char comm limit, so `pgrep -x xfce4-screensaver`
+        # could never match. All four autostart probes must be
+        # bracketed `pgrep -f`, never `-x`.
+        vm = AwesomeFakeVM()
+        driver.test_awesome_extras(vm)
+        cmds = "\n".join(vm.commands)
+        self.assertIn("pgrep -u live -f '[x]fce4-screensaver'", cmds)
+        self.assertIn("pgrep -u live -f '[b]lueman-applet'", cmds)
+        self.assertNotIn("pgrep -u live -x xfce4-screensaver", cmds)
+        # The helper itself routes any bare >15-char name to -f.
+        vm2 = FakeVM(run_script=["yes"])
+        ok, _d = driver.session_procs_alive(
+            vm2, ["xfce4-screensaver"], wait=0)
+        self.assertTrue(ok)
+        self.assertIn("pgrep -u live -f '[x]fce4-screensaver'",
+                      vm2.commands[0])
+
     def test_extras_fail_honestly_on_broken_guest(self):
         # Empty answers everywhere: every check must FAIL, none skip.
         vm = FakeVM()

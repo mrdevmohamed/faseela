@@ -1623,8 +1623,13 @@ def session_procs_alive(vm: VM, procs: list[str], wait: int = 180,
             # "~regex" = match the full command line. `pgrep -x` compares the
             # 15-character process name, which cannot hold
             # cinnamon-session-binary, the process the session really runs.
-            if proc.startswith("~"):
-                probe = (f"pgrep -u {user} -f '{_self_match_proof(proc[1:])}' "
+            # A bare name longer than 15 chars can NEVER match -x (comm
+            # truncates; pgrep warns and returns zero matches — the
+            # xfce4-screensaver entry in test_awesome_extras), so route
+            # those through the -f probe too instead of failing forever.
+            if proc.startswith("~") or len(proc) > 15:
+                pat = proc[1:] if proc.startswith("~") else proc
+                probe = (f"pgrep -u {user} -f '{_self_match_proof(pat)}' "
                          ">/dev/null && echo yes || echo no")
             else:
                 probe = f"pgrep -u {user} -x {proc} >/dev/null && echo yes || echo no"
@@ -3894,9 +3899,11 @@ def test_awesome_extras(vm: VM) -> None:
              and "faseela-store" in out,
              out.replace("\n", " ")[:300])
     # Autostart: polkit agent, bluetooth + network applets, screensaver.
+    # "~xfce4-screensaver": 17 chars > the 15-char comm limit, so a
+    # bare entry probed with pgrep -x could never match.
     ok, d = session_procs_alive(
         vm, ["~polkit-mate-authentication-agent", "~blueman-applet",
-             "~nm-applet", "xfce4-screensaver"], wait=120)
+             "~nm-applet", "~xfce4-screensaver"], wait=120)
     vm.check("polkit agent + blueman/nm applets + screensaver alive",
              ok, d)
     # Printing stack present (cupsd + setup UI); no printer in the VM,
@@ -4121,8 +4128,11 @@ def test_i3_extras(vm: VM, agent_wait: int = 60) -> None:
              out.replace("\n", " ")[:300])
     # Tray/session agents the config execs: polkit agent (store /
     # installer password dialog), blueman, nm-applet.
+    # "~blueman-applet": a Python script, so comm is not the script
+    # name and pgrep -x can never match it (Enlightenment precedent,
+    # GUI 49544708656).
     ok, d = session_procs_alive(
-        vm, ["~polkit-mate-authentication-agent-1", "blueman-applet",
+        vm, ["~polkit-mate-authentication-agent-1", "~blueman-applet",
              "nm-applet"], wait=agent_wait)
     vm.check("polkit agent + blueman + nm-applet alive", ok, d)
     # Wallpaper: file shipped and referenced by the config
