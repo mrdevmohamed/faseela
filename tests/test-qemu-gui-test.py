@@ -3475,12 +3475,19 @@ class EnlightenmentExtrasTests(unittest.TestCase):
              "polkit agent authenticates"])
         self.assertTrue(all(c["ok"] for c in vm.checks), vm.checks)
         self.assertIn("desktop-enlightenment", vm.shots)
-        # The dialog proof is launched into the X11 session env,
-        # with E's native-agent probe and Enter-submit dialog shape.
+        # The dialog proof is launched into the graphical session
+        # via systemd-run --user (budgie precedent): pkexec from
+        # the serial shell belongs to the serial logind session,
+        # polkitd finds no graphical agent for it and the tty text
+        # agent answers on the serial console instead of E's
+        # dialog (GUI 49560688530, rc=127, module enabled).
+        # E's native-agent probe and Enter-submit shape stay.
         slug, launch = polkit.call_args[0][1], polkit.call_args[0][2]
         self.assertEqual(slug, "enlightenment")
-        self.assertIn("DISPLAY=:0", launch)
+        self.assertIn("systemd-run --user --scope", launch)
+        self.assertIn("--setenv=DISPLAY=:0", launch)
         self.assertIn("pkexec true", launch)
+        self.assertNotIn("(sh -c 'pkexec", launch)
         kwargs = polkit.call_args[1]
         self.assertIn("enlightenment_remote -module-list",
                       kwargs["agent_probe"])
@@ -3521,6 +3528,31 @@ class EnlightenmentExtrasTests(unittest.TestCase):
         self.assertIn("pgrep -u live -f '[b]lueman-applet'", cmds)
         self.assertIn("polkit.*enabled",
                       polkit.call_args[1]["agent_probe"])
+
+    def test_missing_blueman_fails_with_diagnostics(self):
+        # GUI 49544708656 + 49560688530: blueman-applet missing on
+        # Enlightenment while nm-applet (same .order mechanism)
+        # lives, with no guest evidence captured. The check must
+        # still FAIL (autostart is the gate) and the run must dump
+        # diagnostics — startup .order, journal, session env and a
+        # manual launch capture — so the serial log root-causes it.
+        outputs = list(self.GOOD)
+        outputs[5] = "active\nblueman-applet-missing\n" \
+                     "/usr/bin/blueman-manager\n"
+        outputs.insert(6, "blueman-diag-begin\nblueman-diag-end\n")
+        vm, _polkit = self._run(outputs)
+        bt = next(c for c in vm.checks
+                  if c["name"] == "bluetooth service + blueman applet")
+        self.assertFalse(bt["ok"])
+        cmds = "\n".join(vm.commands)
+        self.assertIn("applications/startup/.order", cmds)
+        self.assertIn("journalctl --user", cmds)
+        self.assertIn("blueman-applet --loglevel debug", cmds)
+        self.assertIn("/tmp/blueman-manual.log", cmds)
+        # A good session runs no diagnostics at all.
+        vm2, _polkit2 = self._run(self.GOOD)
+        self.assertNotIn("blueman-diag-begin",
+                         "\n".join(vm2.commands))
 
     def test_flavor_registered(self):
         self.assertEqual(driver.FLAVORS["iso-enlightenment"],
@@ -3593,11 +3625,17 @@ class IcewmExtrasTests(unittest.TestCase):
              "polkit agent authenticates"])
         self.assertTrue(all(c["ok"] for c in vm.checks), vm.checks)
         self.assertIn("desktop-icewm", vm.shots)
-        # The dialog proof is launched into the X11 session env.
+        # The dialog proof is launched into the graphical session
+        # via systemd-run --user, not from the serial shell: the
+        # serial subject belongs to the serial logind session and
+        # pkexec's tty text agent answers instead of mate-polkit
+        # (Enlightenment GUI 49560688530; same flaw here).
         slug, launch = polkit.call_args[0][1], polkit.call_args[0][2]
         self.assertEqual(slug, "icewm")
-        self.assertIn("DISPLAY=:0", launch)
+        self.assertIn("systemd-run --user --scope", launch)
+        self.assertIn("--setenv=DISPLAY=:0", launch)
         self.assertIn("pkexec true", launch)
+        self.assertNotIn("(sh -c 'pkexec", launch)
 
     def test_us_only_keyboard_fails(self):
         outputs = ["layout:     us\n"] + self.GOOD[1:]
