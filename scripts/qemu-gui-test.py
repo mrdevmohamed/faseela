@@ -3619,7 +3619,9 @@ def test_enlightenment_extras(vm: VM) -> None:
     rc, out = vm.run(GUEST_ENV + "setxkbmap -query 2>&1", timeout=60)
     layout = re.search(r"^layout:\s*(\S+)", out, re.M)
     options = re.search(r"^options:\s*(\S+)", out, re.M)
-    ok = bool(layout and layout.group(1) == "us,ara"
+    ok = bool(layout and ",".join(
+                  part for part in layout.group(1).split(",") if part)
+              == "us,ara"
               and options and "grp:alt_shift_toggle" in options.group(1))
     vm.check("keyboard layout us,ara with Alt+Shift toggle", ok,
              out.replace("\n", " ")[:300] or "setxkbmap gave no output")
@@ -3639,12 +3641,17 @@ def test_enlightenment_extras(vm: VM) -> None:
 
     # Wallpaper + icon theme: the shipped Faseela background and the
     # Faseela icon theme must be what the session config names, not
-    # upstream defaults. e.cfg is a binary eet file; its strings
-    # carry the background/theme names the profile seeded.
+    # upstream defaults. e.cfg is a binary eet file and E rewrites
+    # it compressed on first boot, so strings alone finds nothing
+    # (GUI 49544708656: palm painted, check failed) — decode it
+    # with eet and also ask the running E for its default bg.
     rc, out = vm.run(
         "ls ~/.e/e/config/*/e.cfg 2>/dev/null | head -n1; "
-        "for f in ~/.e/e/config/*/e.cfg; do strings \"$f\" 2>/dev/null; done "
+        "for f in ~/.e/e/config/*/e.cfg; do strings \"$f\" 2>/dev/null; "
+        "eet -d \"$f\" config 2>/dev/null; done "
         "| grep -iE 'faseela' | sort -u | head -n5; "
+        + GUEST_ENV + "enlightenment_remote -default-bg-get 2>/dev/null "
+        "| head -n2; "
         "test -f /usr/share/backgrounds/faseela/default.png "
         "&& echo wallpaper-file-ok",
         timeout=60)
@@ -3681,9 +3688,11 @@ def test_enlightenment_extras(vm: VM) -> None:
 
     # Bluetooth: bluez service up and the blueman tray applet alive
     # in the shelf systray, manager installed for pairing.
+    # blueman-applet is a python script (comm=python3), so match
+    # the full command line, not pgrep -x (GUI 49544708656).
     rc, out = vm.run(
         "systemctl is-active bluetooth; "
-        "pgrep -u live -x blueman-applet >/dev/null "
+        "pgrep -u live -f '[b]lueman-applet' >/dev/null "
         "&& echo blueman-applet-ok || echo blueman-applet-missing; "
         "command -v blueman-manager || echo blueman-manager-missing",
         timeout=60)
@@ -3739,7 +3748,7 @@ def test_enlightenment_extras(vm: VM) -> None:
         ">/tmp/enlightenment-polkit.log 2>&1 &); echo launched",
         agent_probe=(GUEST_ENV +
                      "enlightenment_remote -module-list 2>/dev/null "
-                     "| grep -qiE '^polkit[[:space:]]+1' "
+                     "| grep -qiE 'polkit.*enabled' "
                      "&& echo agent-yes || echo agent-no"),
         agent_name="enlightenment polkit module",
         dialog_word="password",
@@ -3850,7 +3859,9 @@ def test_icewm_extras(vm: VM) -> None:
     rc, out = vm.run(GUEST_ENV + "setxkbmap -query 2>&1", timeout=60)
     layout = re.search(r"^layout:\s*(\S+)", out, re.M)
     options = re.search(r"^options:\s*(\S+)", out, re.M)
-    ok = bool(layout and layout.group(1) == "us,ara"
+    ok = bool(layout and ",".join(
+                  part for part in layout.group(1).split(",") if part)
+              == "us,ara"
               and options and "grp:alt_shift_toggle" in options.group(1))
     vm.check("keyboard layout us,ara with Alt+Shift toggle", ok,
              out.replace("\n", " ")[:300] or "setxkbmap gave no output")
@@ -3923,7 +3934,7 @@ def test_icewm_extras(vm: VM) -> None:
     # in the IceWM systray, manager installed for pairing.
     rc, out = vm.run(
         "systemctl is-active bluetooth; "
-        "pgrep -u live -x blueman-applet >/dev/null "
+        "pgrep -u live -f '[b]lueman-applet' >/dev/null "
         "&& echo blueman-applet-ok || echo blueman-applet-missing; "
         "command -v blueman-manager || echo blueman-manager-missing",
         timeout=60)

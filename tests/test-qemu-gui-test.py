@@ -3502,6 +3502,26 @@ class EnlightenmentExtrasTests(unittest.TestCase):
                     if c["name"] == "installer icon on live desktop")
         self.assertFalse(icon["ok"])
 
+    def test_trailing_comma_layout_passes(self):
+        # GUI 49544708656: E seeds an empty third xkb slot, so
+        # setxkbmap prints "layout: us,ara," — same layouts, the
+        # exact-match parse was the only failure.
+        outputs = ["rules:      evdev\nlayout:     us,ara,\n"
+                   "variant:    ,,\n"
+                   "options:    grp:alt_shift_toggle\n"] + self.GOOD[1:]
+        vm, polkit = self._run(outputs)
+        self.assertTrue(vm.checks[0]["ok"], vm.checks[0])
+        # The other three 49544708656 false failures stay fixed:
+        # wallpaper decodes the eet-compressed live e.cfg, blueman
+        # matches the python script's command line, and the polkit
+        # probe reads the real module-list shape.
+        cmds = "\n".join(vm.commands)
+        self.assertIn("eet -d", cmds)
+        self.assertIn("-default-bg-get", cmds)
+        self.assertIn("pgrep -u live -f '[b]lueman-applet'", cmds)
+        self.assertIn("polkit.*enabled",
+                      polkit.call_args[1]["agent_probe"])
+
     def test_flavor_registered(self):
         self.assertEqual(driver.FLAVORS["iso-enlightenment"],
                          ("enlightenment", None))
