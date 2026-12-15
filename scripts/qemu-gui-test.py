@@ -3318,6 +3318,41 @@ def test_xfce_extras(vm: VM) -> None:
 
 
 
+def _lxqt_polkit_dialog(words: list[dict]):
+    """Locate lxqt-policykit-agent's dialog in one frame, or None.
+
+    Returns the password-entry click point. GUI 49503532262: the
+    dialog painted plainly for the full 180 s poll (title
+    "Authentication Required", body "Authentication is needed to
+    run '/usr/bin/true' as the super user", Identity combo,
+    Password entry, OK/Cancel), and OCR read the body text fine —
+    but detection reused _cinnamon_polkit_dialog, which requires
+    an "Authenticate" word or a BLUE primary-button blob. The
+    LXQt agent's button says OK and is dark with a gold border,
+    so neither ever matched and the check failed on a working
+    agent. LXQt evidence is the body markers plus the Identity
+    (or Password) label; the entry field sits one row below the
+    Identity combo, spanning the dialog width (measured on that
+    run: Identity label at ~(418,326), entry centre ~(670,361)).
+    Markers alone (Firefox chrome) are not a dialog. The caller
+    clicks the entry, types the password and presses Return —
+    Return activates the dialog's default OK button, so no
+    button geometry is needed."""
+    text = " ".join(_norm_word(w["text"]) for w in words)
+    markers = ("authentication is needed" in text
+               or "super user" in text)
+    if not markers:
+        return None
+    password = find_word(words, "Password", pick="lowest")
+    if password is not None:
+        return (password["x"] + password["w"] + 180,
+                password["y"] + password["h"] // 2)
+    identity = find_word(words, "Identity", pick="lowest")
+    if identity is not None:
+        return (identity["x"] + 252, identity["y"] + 35)
+    return None
+
+
 def lxqt_polkit_check(vm: VM) -> tuple[bool, str]:
     """lxqt-policykit-agent authenticates a real pkexec dialog.
 
@@ -3328,9 +3363,9 @@ def lxqt_polkit_check(vm: VM) -> tuple[bool, str]:
     inside the graphical session, and the pkexec command is typed
     there — so this also proves the globalkeys daemon works. A serial
     launch would be a different logind session and polkitd would find
-    no agent. Dialog detection reuses _cinnamon_polkit_dialog (OCR
-    markers + blue-button blob; the LXQt agent's dialog carries the
-    same "Authentication is needed" text). Unlike Cinnamon there is
+    no agent. Dialog detection is _lxqt_polkit_dialog (the LXQt
+    agent's OK button is dark, not Cinnamon's blue Authenticate —
+    GUI 49503532262). Unlike Cinnamon there is
     no empty-password regression to prove: type the password,
     Authenticate, pkexec rc=0 is the end-to-end proof. Rule and
     empty passwords are restored in `finally`."""
@@ -3388,7 +3423,6 @@ def lxqt_polkit_check(vm: VM) -> tuple[bool, str]:
         vm.shot("lxqt-polkit-terminal")
         vm.type_text("pkexec true 2>/tmp/lxqt-polkit.log; "
                      "echo $? > /tmp/lxqt-polkit-rc\n")
-        auth_xy = None
         entry_xy = None
         seen = ""
         deadline = time.monotonic() + 180
@@ -3396,10 +3430,9 @@ def lxqt_polkit_check(vm: VM) -> tuple[bool, str]:
             vm.shot("lxqt-polkit-dialog")
             words = ocr_words(vm, "lxqt-polkit-dialog")
             seen = " ".join(w["text"] for w in words)[-300:]
-            found = _cinnamon_polkit_dialog(
-                vm, "lxqt-polkit-dialog", words)
+            found = _lxqt_polkit_dialog(words)
             if found is not None:
-                auth_xy, entry_xy = found
+                entry_xy = found
                 break
             rc, out = vm.run("cat /tmp/lxqt-polkit-rc "
                              "2>/dev/null; "
@@ -3417,14 +3450,13 @@ def lxqt_polkit_check(vm: VM) -> tuple[bool, str]:
                                "painted within 180s "
                                f"(ocr: {seen!r})")
             time.sleep(8)
-        if entry_xy is not None:
-            vm.mouse_click(*entry_xy)
-            time.sleep(1)
+        vm.mouse_click(*entry_xy)
+        time.sleep(1)
         vm.type_text(pw)
         time.sleep(1)
         vm.shot("lxqt-polkit-typed")
-        cx, cy = auth_xy
-        vm.mouse_click(cx, cy)
+        # Return activates the default OK button.
+        vm.sendkey("ret", 500)
         time.sleep(3)
         vm.shot("lxqt-polkit-after")
         deadline = time.monotonic() + 120
@@ -3435,13 +3467,13 @@ def lxqt_polkit_check(vm: VM) -> tuple[bool, str]:
                 ok = out.strip() == "0"
                 return ok, (f"agent alive; Ctrl+Alt+T opened "
                             f"QTerminal in-session; dialog painted; "
-                            f"typed password and clicked "
-                            f"Authenticate at ({cx},{cy}); "
+                            f"typed password into entry at "
+                            f"{entry_xy} and pressed Return (OK); "
                             f"pkexec rc={out.strip()}")
             if time.monotonic() >= deadline:
                 vm.shot("lxqt-polkit-after")
                 return False, ("dialog painted, password typed and "
-                               "Authenticate clicked, but pkexec "
+                               "Return pressed, but pkexec "
                                "never exited within 120s "
                                "(password rejected?)")
             time.sleep(8)
@@ -3457,20 +3489,29 @@ def test_lxqt_extras(vm: VM) -> None:
     shipped defaults on disk AND the live session state. No skips —
     a missing file/process/layout fails the check."""
     # Dark theme + Faseela icons as shipped defaults (lxqt-session
-    # recipe patches /etc/xdg/lxqt/lxqt.conf; theme_check in test_x11
-    # already read the GTK side via gsettings).
+    # recipe patches config/lxqt.conf, which upstream installs to
+    # /usr/share/lxqt/lxqt.conf — NOT /etc/xdg/lxqt/lxqt.conf;
+    # GUI 49503532262 grepped the /etc/xdg path, got nothing, and
+    # failed while the desktop painted dark with Faseela icons.
+    # Package contents verified: payload/usr/share/lxqt/lxqt.conf
+    # carries theme=dark/icon_theme=Faseela/[Palette]. theme_check
+    # in test_x11 already read the GTK side via gsettings).
     rc, out = vm.run(
         "grep -E '^(theme|icon_theme|window_color|highlight_color)=' "
-        "/etc/xdg/lxqt/lxqt.conf 2>/dev/null", timeout=60)
+        "/usr/share/lxqt/lxqt.conf 2>/dev/null", timeout=60)
     ok = ("theme=dark" in out and "icon_theme=Faseela" in out
           and "window_color=#2b2b2b" in out)
     vm.check("lxqt defaults: dark theme + Faseela icons", ok,
              out.replace("\n", " ")[:300])
     # Wallpaper: pcmanfm-qt desktop default points at the Faseela
     # lapis image and the image exists (desktop shot shows it).
+    # Upstream installs it to /usr/share/pcmanfm-qt/lxqt/
+    # settings.conf, not /etc/xdg/... (GUI 49503532262, same
+    # wrong-path failure as lxqt.conf above; package contents
+    # verified).
     rc, out = vm.run(
         "grep -E '^Wallpaper=' "
-        "/etc/xdg/pcmanfm-qt/lxqt/settings.conf 2>/dev/null; "
+        "/usr/share/pcmanfm-qt/lxqt/settings.conf 2>/dev/null; "
         "test -f /usr/share/backgrounds/faseela/default.png "
         "&& echo wallpaper-file-ok", timeout=60)
     vm.check("wallpaper is the Faseela lapis image",

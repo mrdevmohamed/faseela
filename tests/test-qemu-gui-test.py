@@ -2036,6 +2036,25 @@ class LxqtTests(unittest.TestCase):
         driver._deactivate_screensaver(vm, "iso-lxqt")
         self.assertEqual(vm.commands, [])
 
+    def test_polkit_dialog_detection(self):
+        # GUI 49503532262: dialog painted, OCR read the body and
+        # the Identity label, but the old Cinnamon detection
+        # (Authenticate word / blue blob) never matched LXQt's
+        # dark OK button. Markers + Identity -> entry point;
+        # markers alone or label alone -> no dialog.
+        def word(text, x, y, w=60, h=16):
+            return {"text": text, "x": x, "y": y, "w": w, "h": h,
+                    "conf": 90.0}
+        words = [word("Authentication", 498, 268, 110),
+                 word("is", 612, 268, 14), word("needed", 630, 268),
+                 word("super", 760, 268), word("user", 805, 268),
+                 word("Identity:", 418, 326, 55)]
+        self.assertEqual(driver._lxqt_polkit_dialog(words),
+                         (670, 361))
+        self.assertIsNone(driver._lxqt_polkit_dialog(words[:-1]))
+        self.assertIsNone(driver._lxqt_polkit_dialog(words[-1:]))
+        self.assertIsNone(driver._lxqt_polkit_dialog([]))
+
     def test_extras_fail_honestly_on_empty_guest(self):
         # Every extras check must FAIL (not skip/pass) when the guest
         # reports nothing: no defaults, no wallpaper, no layout, no
