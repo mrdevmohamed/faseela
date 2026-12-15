@@ -1628,7 +1628,20 @@ def session_procs_alive(vm: VM, procs: list[str], wait: int = 180,
                          ">/dev/null && echo yes || echo no")
             else:
                 probe = f"pgrep -u {user} -x {proc} >/dev/null && echo yes || echo no"
-            rc, out = vm.run(probe, timeout=60)
+            try:
+                rc, out = vm.run(probe, timeout=60)
+            except GuiTestError:
+                # A probe timeout (guest idle-suspended / serial
+                # unresponsive — iso-budgie GUI run 49473059430, where
+                # the panel painted but the wallpaper stayed black,
+                # desktop_paints polled for ~13 min, the guest then
+                # blanked/suspended and this probe's timeout aborted
+                # the whole test as an infra error before any session
+                # diagnostics could be captured) must not abort the
+                # test: treat the proc as missing, note the timeout in
+                # the detail, and let the caller dump diagnostics.
+                missing.append(f"{proc} (probe timed out)")
+                continue
             if "yes" not in out:
                 missing.append(proc)
         if not missing:
@@ -2683,7 +2696,9 @@ def dump_login_diagnostics(vm: VM) -> None:
     dump_probes(vm, probes, "login-diagnostics.txt")
 
 
-def dump_session_diagnostics(vm: VM, flavor: str, pattern: str) -> None:
+def dump_session_diagnostics(vm: VM, flavor: str, pattern: str,
+                             extra_probes: list[tuple[str, str]] | None = None
+                             ) -> None:
     """Why did the session components not start (or die)? Login can
     succeed and the compositor can paint apps while the panel/daemon
     never appear (iso-budgie GUI run 49455113043: labwc +
@@ -2710,6 +2725,8 @@ def dump_session_diagnostics(vm: VM, flavor: str, pattern: str) -> None:
         ("autostart dirs",
          "ls /etc/xdg/autostart 2>&1; ls ~/.config/autostart 2>&1"),
     ]
+    if extra_probes:
+        probes.extend(extra_probes)
     dump_probes(vm, probes, f"{flavor}-session-diagnostics.txt")
 
 
@@ -6901,6 +6918,106 @@ def test_hyprland(vm: VM) -> None:
 
 
 
+def _disable_budgie_idle(vm: VM) -> None:
+    """Disable every idle path for the Budgie live session.
+
+    Best effort and never fatal: each gsettings set is guarded with
+    || true so a missing schema (gnome-settings-daemon's power plugin
+    may not be installed in the Budgie session) never fails the test.
+
+    idle-delay 0 alone was not enough: iso-budgie GUI run
+    49473059430 painted the panel but not the wallpaper, so
+    desktop_paints polled for ~13 min, the guest then blanked /
+    idle-suspended (poll-desktop-14..17 pure black), the serial
+    shell stopped answering and no session diagnostics were ever
+    captured. Screensaver lock/activation and gsd-power's inactive
+    sleep/dim are therefore disabled too, so a long desktop_paints
+    wait can never idle the guest out from under the diagnostics.
+    The explicit lock check re-enables lock-enabled first (see
+    test_budgie), so the lock path is still exercised honestly."""
+    settings = [
+        ("org.gnome.desktop.session", "idle-delay", "0"),
+        ("org.gnome.desktop.screensaver", "lock-enabled", "false"),
+        ("org.gnome.desktop.screensaver",
+         "idle-activation-enabled", "false"),
+        ("org.gnome.settings-daemon.plugins.power",
+         "sleep-inactive-ac-timeout", "0"),
+        ("org.gnome.settings-daemon.plugins.power",
+         "sleep-inactive-battery-timeout", "0"),
+        ("org.gnome.settings-daemon.plugins.power",
+         "sleep-inactive-ac-type", "'nothing'"),
+        ("org.gnome.settings-daemon.plugins.power",
+         "sleep-inactive-battery-type", "'nothing'"),
+        ("org.gnome.settings-daemon.plugins.power", "idle-dim", "false"),
+    ]
+    cmd = GUEST_ENV + "command -v gsettings >/dev/null 2>&1 && { " + \
+        "; ".join(f"gsettings set {schema} {key} {value} "
+                  "2>/dev/null || true"
+                  for schema, key, value in settings) + \
+        "; } || true"
+    try:
+        vm.run(cmd, timeout=60)
+    except GuiTestError:
+        pass  # best effort only; the checks below judge the session
+
+
+def _budgie_diagnostic_probes() -> list[tuple[str, str]]:
+    """Extra probes for a Budgie session that does not fully paint.
+
+    Run 49473059430: panel painted, wallpaper pure black, no desktop
+    icons — budgie-daemon should spawn swaybg from
+    org.gnome.desktop.background picture-uri and budgie-desktop-view
+    should draw the icons, but neither painted and no diagnostics
+    survived. These probes capture exactly that evidence (processes,
+    wallpaper file + gsettings, failed user units, journal).
+    Diagnostics only — never masks the verdict."""
+    return [
+        ("budgie processes",
+         "ps -eo pid,etimes,user,args | grep -E "
+         "'budgie|labwc|swaybg|swayidle|swaylock|desktop-view' "
+         "| grep -v grep | cut -c1-200"),
+        ("wallpaper file",
+         "ls -l /usr/share/backgrounds/faseela/default.png 2>&1; "
+         "file /usr/share/backgrounds/faseela/default.png 2>&1"),
+        ("background gsettings",
+         GUEST_ENV +
+         "gsettings get org.gnome.desktop.background picture-uri 2>&1; "
+         "gsettings get org.gnome.desktop.background "
+         "picture-uri-dark 2>&1; "
+         "gsettings get org.gnome.desktop.background "
+         "picture-options 2>&1; "
+         "gsettings list-schemas 2>/dev/null | grep -i budgie"),
+        ("idle gsettings",
+         GUEST_ENV +
+         "gsettings get org.gnome.desktop.session idle-delay 2>&1; "
+         "gsettings get org.gnome.desktop.screensaver lock-enabled "
+         "2>&1; "
+         "gsettings get org.gnome.desktop.screensaver "
+         "idle-activation-enabled 2>&1; "
+         "gsettings get org.gnome.settings-daemon.plugins.power "
+         "sleep-inactive-ac-type 2>&1"),
+        ("user failed units",
+         GUEST_ENV +
+         "systemctl --user --failed 2>&1; "
+         "systemctl --user list-units --no-pager 2>&1 | "
+         "grep -aiE 'budgie|sway|labwc|desktop' | head -20"),
+        ("journal budgie/swaybg/labwc",
+         "journalctl -b --no-pager 2>&1 | "
+         "grep -aiE 'budgie|swaybg|labwc' | tail -80"),
+        ("budgie binaries and autostart",
+         "ls -l /usr/bin/budgie* /usr/bin/swaybg /usr/bin/swayidle "
+         "/usr/bin/swaylock 2>&1; "
+         "ls /etc/xdg/autostart 2>&1 | grep -iE 'budgie|sway'"),
+        ("session environ (daemon/panel)",
+         "for p in budgie-daemon budgie-panel swaybg; do "
+         "pid=$(pgrep -u live -x $p | head -n1); "
+         "echo \"== $p pid=$pid\"; "
+         "tr '\\0' '\\n' < /proc/$pid/environ 2>/dev/null | "
+         "grep -E '^(WAYLAND_DISPLAY|DISPLAY|XDG_RUNTIME_DIR|"
+         "XDG_SESSION_TYPE|XDG_CURRENT_DESKTOP)='; done"),
+    ]
+
+
 def budgie_polkit_check(vm: VM) -> tuple[bool, str]:
     """iso-budgie: pkexec launched into the session via systemd-run
     --user (labwc has no IPC exec like swaymsg/hyprctl; the user
@@ -6936,17 +7053,33 @@ def test_budgie(vm: VM) -> None:
     """
     if not greeter_login_x11(vm):
         return  # further checks are meaningless without a session
-    _set_gnome_idle_delay(vm, 0)
-    desktop_paints(vm)
+    # Idle fully off first, then probe the session processes BEFORE
+    # the long desktop_paints wait: run 49473059430 painted the
+    # panel over a black wallpaper, desktop_paints polled ~13 min,
+    # the guest idle-blanked/suspended and the serial shell died
+    # before any diagnostics ran. Probing first (and dumping
+    # diagnostics while the guest is still responsive) makes a
+    # failed run explain itself; desktop paints still requires a
+    # painted wallpaper, unchanged.
+    _disable_budgie_idle(vm)
     ok, d = session_procs_alive(
         vm, ["labwc", "budgie-panel", "budgie-daemon",
              "~budgie-polkit-dialog", "~org.buddiesofbudgie.Services"])
     vm.check("session processes alive", ok, d)
+    diag_dumped = False
     if not ok:
         dump_session_diagnostics(
             vm, "budgie",
             "budgie|labwc|gsd-|gnome-session|swaybg|swaylock|"
-            "xdg-desktop-portal|nm-applet|lightdm")
+            "xdg-desktop-portal|nm-applet|lightdm",
+            extra_probes=_budgie_diagnostic_probes())
+        diag_dumped = True
+    if not desktop_paints(vm) and not diag_dumped:
+        dump_session_diagnostics(
+            vm, "budgie",
+            "budgie|labwc|gsd-|gnome-session|swaybg|swaylock|"
+            "xdg-desktop-portal|nm-applet|lightdm",
+            extra_probes=_budgie_diagnostic_probes())
     ok, d = audio_check(vm)
     vm.check("audio stack answers (pactl/wpctl)", ok, d)
     ok, d = theme_check(vm)
@@ -7006,6 +7139,15 @@ def test_budgie(vm: VM) -> None:
         vm.check("firefox opens (firefox-bin alive)", ok, d)
     # Lock: loginctl lock-session, then unlock with Enter on the
     # empty password (live user is passwordless; KDE/GNOME shape).
+    # _disable_budgie_idle turned lock-enabled off so the guest
+    # could not idle-lock during the long waits; turn it back on so
+    # this explicit lock is exercised exactly as a user would hit it
+    # (idle-delay stays 0, so nothing auto-locks meanwhile).
+    try:
+        vm.run(GUEST_ENV + "gsettings set org.gnome.desktop.screensaver "
+               "lock-enabled true 2>/dev/null || true", timeout=60)
+    except GuiTestError:
+        pass
     rc, out = vm.run(
         "S=$(loginctl --no-legend list-sessions | "
         "awk '$3==\"live\" && $4==\"seat0\"{print $1}' | head -n1); "
