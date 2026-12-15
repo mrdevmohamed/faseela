@@ -2102,6 +2102,36 @@ class LxqtTests(unittest.TestCase):
         self.assertFalse(vm.checks[-1]["ok"])
         self.assertIn("not running", vm.checks[-1]["detail"])
 
+    def test_shortcut_help_fails_when_file_missing(self):
+        # iso-openbox GUI 49599722861: shortcuts.txt lived under
+        # /usr/share/doc, split into an uninstalled -doc subpackage.
+        # The LXQt check passed anyway because grep printed nothing
+        # and the first line was help-entry-ok. It must fail now.
+        vm = FakeVM(run_script=[
+            "theme=dark\nicon_theme=Faseela\nwindow_color=#2b2b2b\n",
+            "Wallpaper=/usr/share/backgrounds/faseela/default.png\n"
+            "wallpaper-file-ok\n",
+            "layout:     us,ara\noptions:    grp:alt_shift_toggle\n",
+            "plugins=fancymenu,kbindicator,worldclock\n"
+            "panelSize=40\n1\n",
+            "installer-icon-ok\nfaseela-install.desktop\n",
+            "help-entry-ok\n",
+            "/usr/bin/lpstat\n/usr/bin/system-config-printer\n"
+            "/usr/bin/blueman-manager\n/usr/bin/bluetoothctl\n"
+            "enabled\nenabled\ndone\n",
+            "<name>Faseela-Dark</name>\nthemerc-ok\n",
+            "agent-no\n",
+        ])
+        with mock.patch.object(driver.time, "sleep", lambda _s: None), \
+                mock.patch.object(
+                    driver, "session_procs_alive",
+                    return_value=(True, "all 4 session processes alive")):
+            driver.test_lxqt_extras(vm)
+        help_checks = [c for c in vm.checks
+                       if c["name"] == "keyboard-shortcut help (EN/AR) installed"]
+        self.assertEqual(len(help_checks), 1)
+        self.assertFalse(help_checks[0]["ok"])
+
 
 class QmlShellErrorsTests(unittest.TestCase):
     """Bug 12 (gui-test run 48636351052, iso-kde): the driver passed

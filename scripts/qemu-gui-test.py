@@ -3254,7 +3254,7 @@ def test_openbox_extras(vm: VM) -> None:
     rc, out = vm.run(
         "for f in ~/.config/openbox/rc.xml ~/.config/openbox/menu.xml "
         "~/.config/openbox/autostart ~/.config/tint2/tint2rc "
-        "/usr/share/doc/faseela-openbox/shortcuts.txt "
+        "/usr/share/faseela/openbox/shortcuts.txt "
         "/usr/share/themes/Faseela-Dark/openbox-3/themerc; do "
         "test -f \"$f\" && echo \"ok $f\" || echo \"missing $f\"; done",
         timeout=60)
@@ -3556,14 +3556,21 @@ def test_lxqt_extras(vm: VM) -> None:
              out.replace("\n", " ")[:300])
     # Bilingual shortcut help is installed and reachable from the menu.
     rc, out = vm.run(
-        "test -f /usr/share/doc/faseela-lxqt/shortcuts.txt "
+        "test -f /usr/share/faseela/lxqt/shortcuts.txt "
         "&& grep -c 'Alt+Shift' "
-        "/usr/share/doc/faseela-lxqt/shortcuts.txt; "
+        "/usr/share/faseela/lxqt/shortcuts.txt; "
         "test -f /usr/share/applications/"
         "faseela-lxqt-shortcuts.desktop && echo help-entry-ok",
         timeout=60)
+    # The grep count must actually be present: the old check passed
+    # when shortcuts.txt was missing entirely (grep printed nothing,
+    # first line was help-entry-ok) -- iso-openbox GUI 49599722861
+    # exposed the same -doc-split bug in Openbox.
+    _lines = out.splitlines()
+    _count_ok = (bool(_lines) and _lines[0].strip().isdigit()
+                 and int(_lines[0].strip()) > 0)
     vm.check("keyboard-shortcut help (EN/AR) installed",
-             "help-entry-ok" in out and "0" not in out.splitlines()[:1],
+             "help-entry-ok" in out and _count_ok,
              out.replace("\n", " ")[:300])
     # Printing + Bluetooth: tools present and services known to
     # systemd (cups is socket-activated, bluetooth has no adapter in
@@ -3904,12 +3911,16 @@ def test_awesome_extras(vm: VM) -> None:
              out.replace("\n", " ")[:300])
     # Keybind help EN/AR: file ships, and Mod4+s paints the popup.
     rc, out = vm.run(
-        "grep -c 'Mod4' /usr/share/doc/faseela-awesome/keybinds.txt; "
+        "grep -c 'Mod4' /usr/share/faseela/awesome/keybinds.txt; "
         "grep -q 'مساعدة الاختصارات' "
         "/usr/share/faseela/awesome/rc.lua && echo HELP-AR-OK",
         timeout=60)
+    _lines = out.splitlines()
+    _count_ok = (bool(_lines) and _lines[0].strip().isdigit()
+                 and int(_lines[0].strip()) > 0)
     vm.check("keybind help EN/AR shipped",
-             "HELP-AR-OK" in out, out.replace("\n", " ")[:300])
+             "HELP-AR-OK" in out and _count_ok,
+             out.replace("\n", " ")[:300])
     before = vm.shot("awesome-desktop")
     vm.sendkey("meta_l-s", 500)
     # The desktop already paints, so "painted" alone proves nothing:
