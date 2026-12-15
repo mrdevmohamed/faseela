@@ -2701,8 +2701,18 @@ def greeter_login_x11(vm: VM) -> bool:
         return False
     vm.shot("greeter")
     vm.sendkey("ret", 500)
-    deadline = time.monotonic() + 180
+    login_started_at = time.monotonic()
+    deadline = login_started_at + 180
     started = False
+    # The passwordless live user authenticates without a PAM prompt, so
+    # the greeter waits on its "Log In" button (authentication_complete
+    # only auto-starts after a prompt). A single Enter is not reliable:
+    # focus sits on the user combo, and iso-budgie GUI runs
+    # 49415357750 / 49427578077 both sat on the greeter for the full
+    # wait with "User live authorized" in lightdm.log and no start
+    # request ever reaching the daemon. Retry like a user would:
+    # click "Log In", then Tab+Enter, then Enter again.
+    login_retries = 0
     # Fallback when logind has no session yet: a `pgrep -f` over the session
     # binaries, bracketed so the probe cannot match its own command line
     # (see _self_match_proof).
@@ -2721,6 +2731,18 @@ def greeter_login_x11(vm: VM) -> bool:
         if "yes" in out:
             started = True
             break
+        elapsed = time.monotonic() - login_started_at
+        if login_retries == 0 and elapsed > 25:
+            login_retries = 1
+            click_text(vm, ["Log"], 20, "login-button",
+                       region=(400, 300, 900, 600), prefix="greeter")
+        elif login_retries == 1 and elapsed > 75:
+            login_retries = 2
+            vm.sendkey("tab", 300)
+            vm.sendkey("ret", 500)
+        elif login_retries == 2 and elapsed > 120:
+            login_retries = 3
+            vm.sendkey("ret", 500)
         time.sleep(10)
     vm.check("greeter login starts a session", started,
              "live session on seat0" if started else "no session after Enter")
