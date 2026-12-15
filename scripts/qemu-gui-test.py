@@ -3606,6 +3606,86 @@ def test_mate_extras(vm: VM, env: str | None = None) -> None:
              "'Faseela-Dark'" in out, out.strip())
 
 
+def _session_polkit_launch(slug: str) -> str:
+    """pkexec launch command that runs inside the graphical session.
+
+    Launching pkexec straight from the serial shell makes the
+    subject a member of the serial logind session, not the
+    graphical one: polkitd finds no graphical agent for it and
+    pkexec falls back to its tty text agent on the serial console
+    (GUI 49560688530: "==== AUTHENTICATING FOR
+    org.freedesktop.policykit.exec ====" in serial.log, rc=127, no
+    dialog ever painted — Enlightenment's polkit module was loaded
+    and enabled the whole time). systemd-run --user runs the
+    command under the user manager of the graphical session, so
+    polkitd routes the request to the session's agent — the exact
+    shape budgie_polkit_check proves on iso-budgie. DISPLAY is set
+    explicitly because the user manager's environment is not
+    guaranteed to carry the X11 display. Subshell-backgrounded so
+    the interactive serial shell prints no "[1]+ Done" job
+    notification into a later probe (run 49491870347)."""
+    return (GUEST_ENV + "(systemd-run --user --scope --quiet "
+            "--setenv=DISPLAY=:0 sh -c 'pkexec true; "
+            f"echo $? > /tmp/{slug}-polkit-rc' "
+            f">/tmp/{slug}-polkit.log 2>&1 &); echo launched")
+
+
+def _enlightenment_blueman_diagnostics(vm: VM) -> None:
+    """Why is blueman-applet not running on Enlightenment?
+
+    GUI 49544708656 + 49560688530: bluetooth service active,
+    blueman-manager installed, nm-applet (same E startup .order
+    mechanism, same wrapper shape) alive, blueman-applet missing
+    both times. Nothing in blueman 2.4.6 exits on
+    XDG_CURRENT_DESKTOP=Enlightenment, and no guest evidence was
+    captured, so the failure could not explain itself. Dump, into
+    the serial log: the startup .order files E actually read, the
+    wrapper entry, session processes, the environment E and
+    nm-applet run under, journal/xsession-errors blueman lines,
+    the org.blueman.Applet bus name owner, and a manual
+    blueman-applet launch under the session env with its output
+    captured (alive after 6s = the applet runs fine in-session
+    and E's startup path is at fault; dead + traceback = the
+    applet itself). The manual instance is killed afterwards and
+    never turns the failed check into a pass: autostart is the
+    gate, not manual launchability."""
+    vm.run(
+        "echo blueman-diag-begin; "
+        "ls -la ~/.e/e/applications/startup/ "
+        "/usr/share/enlightenment/data/applications/startup/ 2>&1; "
+        "cat ~/.e/e/applications/startup/.order "
+        "/usr/share/enlightenment/data/applications/startup/.order "
+        "2>/dev/null; "
+        "cat /usr/share/applications/faseela-blueman-applet.desktop "
+        "2>/dev/null; "
+        "ps -u live -o pid,comm,args | grep -iE "
+        "'blueman|nm-applet|enlightenment|faseela-audio' "
+        "| grep -v grep; "
+        "for p in enlightenment nm-applet; do "
+        "pid=$(pgrep -u live -x $p | head -n1); "
+        "echo env-$p-$pid; "
+        "tr '\\0' '\\n' < /proc/$pid/environ 2>/dev/null "
+        "| grep -E '^(DISPLAY|DBUS_SESSION_BUS_ADDRESS|"
+        "XDG_RUNTIME_DIR|XDG_CURRENT_DESKTOP|XDG_SESSION_DESKTOP|"
+        "DESKTOP_SESSION)='; done; "
+        "loginctl list-sessions --no-legend 2>&1; "
+        "journalctl --user -b --no-pager 2>/dev/null "
+        "| grep -i blueman | tail -n 20; "
+        "grep -i blueman ~/.xsession-errors 2>/dev/null | tail -n 20; "
+        + GUEST_ENV +
+        "busctl --user status org.blueman.Applet 2>&1 | head -n 5; "
+        "echo blueman-diag-manual-launch; "
+        "(blueman-applet --loglevel debug "
+        ">/tmp/blueman-manual.log 2>&1 & "
+        "echo $! > /tmp/blueman-manual.pid); "
+        "sleep 6; "
+        "pgrep -u live -af '[b]lueman' || echo blueman-manual-dead; "
+        "cat /tmp/blueman-manual.log 2>/dev/null | tail -n 40; "
+        "kill $(cat /tmp/blueman-manual.pid) 2>/dev/null; "
+        "echo blueman-diag-end",
+        timeout=90)
+
+
 def test_enlightenment_extras(vm: VM) -> None:
     """Enlightenment-specific gates: the Faseela defaults a first
     boot must already have, with no config editing and no skips.
@@ -3698,6 +3778,12 @@ def test_enlightenment_extras(vm: VM) -> None:
         timeout=60)
     ok = ("active" in out and "blueman-applet-ok" in out
           and "blueman-manager-missing" not in out)
+    if not ok:
+        # Missing on every Enlightenment run so far while
+        # nm-applet (same .order mechanism) lives: capture why
+        # before recording the failure, so the next run's serial
+        # log root-causes it instead of repeating the mystery.
+        _enlightenment_blueman_diagnostics(vm)
     vm.check("bluetooth service + blueman applet", ok,
              out.replace("\n", " ")[:300])
 
@@ -3743,9 +3829,7 @@ def test_enlightenment_extras(vm: VM) -> None:
     # restores throwaway passwords.
     ok, d = _wlroots_polkit_check(
         vm, "enlightenment",
-        GUEST_ENV + "(sh -c 'pkexec true; "
-        "echo $? > /tmp/enlightenment-polkit-rc' "
-        ">/tmp/enlightenment-polkit.log 2>&1 &); echo launched",
+        _session_polkit_launch("enlightenment"),
         agent_probe=(GUEST_ENV +
                      "enlightenment_remote -module-list 2>/dev/null "
                      "| grep -qiE 'polkit.*enabled' "
@@ -3981,11 +4065,15 @@ def test_icewm_extras(vm: VM) -> None:
     # accept the typed password and exit 0 — the same proof
     # iso-sway/iso-hyprland run. Runs last: it sets and restores
     # throwaway passwords.
+    # Same serial-launch trap as Enlightenment (GUI 49560688530):
+    # pkexec from the serial shell belongs to the serial logind
+    # session, polkitd finds no graphical agent for it and the
+    # tty text agent answers instead of mate-polkit's dialog.
+    # _session_polkit_launch runs it under the graphical
+    # session's user manager (budgie precedent).
     ok, d = _wlroots_polkit_check(
         vm, "icewm",
-        GUEST_ENV + "(sh -c 'pkexec true; "
-        "echo $? > /tmp/icewm-polkit-rc' "
-        ">/tmp/icewm-polkit.log 2>&1 &); echo launched")
+        _session_polkit_launch("icewm"))
     vm.check("polkit agent authenticates", ok, d)
 
 
