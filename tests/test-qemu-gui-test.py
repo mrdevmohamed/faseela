@@ -3342,6 +3342,26 @@ class FirefoxCheckTests(unittest.TestCase):
         self.assertIn("lock-enabled false", blank[0])
         self.assertIn("lock-enabled true", blank[1])
 
+    def test_baseline_hash_taken_after_modal_dismissal(self):
+        # The re-probe after Enter re-raises/refocuses Firefox
+        # (iso-icewm GUI 49696263473: mapped behind the fullscreen
+        # Store, occluded hash unchanged by Ctrl+T) and its hash
+        # is the baseline: a hash equal to the POST-Enter frame
+        # is frozen even though it differs from the pre-Enter
+        # frame (the modal closing must not fake a response).
+        vm = FakeVM()
+        vm.probe_outputs = [
+            self.PROBE_FIREFOX,
+            self.PROBE_FIREFOX.replace("aaaa1111bbbb2222",
+                                       "bbbb2222cccc3333")]
+        vm.hash_outputs = [
+            "HASH 0x1a00010 map_state=2 hash=bbbb2222cccc3333"]
+        driver.firefox_x11_check(vm, "iso-icewm", wait=1,
+                                 poll_interval=0.01)
+        self.assertFalse(
+            self._check("firefox window responds to input", vm)["ok"])
+        self.assertEqual(vm.keys, ["ret", "ctrl-t"])
+
     def test_screensaver_deactivated_before_launch(self):
         # A saver that activated before the check holds the keyboard
         # grab even after the idle key is flipped off (Bug 6) — the
@@ -3662,6 +3682,11 @@ class IcewmExtrasTests(unittest.TestCase):
         # (Enlightenment GUI 49560688530; same flaw here).
         slug, launch = polkit.call_args[0][1], polkit.call_args[0][2]
         self.assertEqual(slug, "icewm")
+        # Enter submits, not a click on Authenticate: GUI
+        # 49696263473's button click raised the fullscreen
+        # Firefox over the dialog under IceWM stacking, leaving
+        # pkexec waiting behind it for the full 120s.
+        self.assertEqual(polkit.call_args[1]["submit"], "enter")
         self.assertIn("systemd-run --user --scope", launch)
         self.assertIn("--setenv=DISPLAY=:0", launch)
         self.assertIn("pkexec true", launch)
@@ -3799,6 +3824,10 @@ class XprobeRecursiveWalkTests(unittest.TestCase):
                 self.focused = w
                 return 1
 
+            def _impl_XRaiseWindow(self, d, w):
+                self.raised = w
+                return 1
+
             def _impl_XFlush(self, d):
                 return 1
 
@@ -3860,6 +3889,12 @@ class XprobeRecursiveWalkTests(unittest.TestCase):
         self.assertNotIn("NOFIREFOX", out)
         # The probe focused the window it found.
         self.assertEqual(lib.focused, 0x2000003)
+        # And raised its depth-1 frame (stacking is decided at
+        # frame level): iso-icewm GUI 49696263473 mapped Firefox
+        # behind the fullscreen Faseela Store, so the occluded
+        # hash never changed after Ctrl+T and a live Firefox
+        # read as frozen.
+        self.assertEqual(lib.raised, 0x801d80)
 
     def test_probe_reports_depth_on_window_lines(self):
         rc, out, _ = self._run_xprobe(self.TREE, ["xprobe.py", "probe"])

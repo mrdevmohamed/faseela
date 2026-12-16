@@ -665,6 +665,7 @@ Exit: 0 = mapped Firefox found (probe) / hash read (hash),
 """
 import ctypes
 import sys
+import time
 
 X = ctypes.CDLL("libX11.so.6")
 VP = ctypes.c_void_p
@@ -684,6 +685,8 @@ X.XFetchName.restype = I
 X.XFetchName.argtypes = [VP, UL, ctypes.POINTER(CP)]
 X.XSetInputFocus.restype = I
 X.XSetInputFocus.argtypes = [VP, UL, I, UL]
+X.XRaiseWindow.restype = I
+X.XRaiseWindow.argtypes = [VP, UL]
 X.XFlush.restype = I
 X.XFlush.argtypes = [VP]
 X.XGetImage.restype = VP
@@ -749,16 +752,21 @@ def _children(d, w):
     return [ch[i] for i in range(n.value)]
 
 
-def _walk(d, w, depth, out):
+def _walk(d, w, depth, out, top=None):
     """The whole subtree under w, depth-first. A window the WM
     reparented into a frame is no longer a root child — only a
-    recursive walk can see it (see the module docstring)."""
+    recursive walk can see it (see the module docstring). `top`
+    tracks the depth-1 ancestor (the WM frame, or the window
+    itself when unframed): stacking is decided at that level, so
+    raising a framed client inside its frame changes nothing."""
     a = _attrs(d, w)
     if a is None:
         return
-    out.append((w, depth, a, _name(d, w)))
+    if depth == 1:
+        top = w
+    out.append((w, depth, a, _name(d, w), top))
     for c in _children(d, w):
-        _walk(d, c, depth + 1, out)
+        _walk(d, c, depth + 1, out, top)
 
 
 def main():
@@ -780,20 +788,30 @@ def main():
     out = []
     _walk(d, root, 0, out)
     wins = []
-    for w, depth, a, nm in out:
+    for w, depth, a, nm, top in out:
         if w == root:
             continue
         print("WINDOW 0x%x %dx%d map_state=%d depth=%d name=%s"
               % (w, a.width, a.height, a.map_state, depth, nm))
-        wins.append((w, depth, a, nm))
-    cands = [(w, depth, a, nm) for (w, depth, a, nm) in wins
-             if "firefox" in nm.lower() and a.map_state == 2]
+        wins.append((w, depth, a, nm, top))
+    cands = [t for t in wins
+             if "firefox" in t[3].lower() and t[2].map_state == 2]
     if not cands:
         print("NOFIREFOX")
         return 1
-    w, depth, a, nm = max(cands, key=lambda t: t[2].width * t[2].height)
+    w, depth, a, nm, top = max(
+        cands, key=lambda t: t[2].width * t[2].height)
+    # Raise the frame before focus + hash: XSetInputFocus alone
+    # leaves the window occluded under whatever was active
+    # (iso-icewm GUI 49696263473: Firefox mapped behind the
+    # fullscreen Faseela Store; Ctrl+T did open a tab — two tabs
+    # in the later polkit shot — but XGetImage read the covering
+    # Store pixels, so the hash never changed and a live Firefox
+    # read as frozen).
+    X.XRaiseWindow(d, top or w)
     X.XSetInputFocus(d, w, 2, 0)
     X.XFlush(d)
+    time.sleep(0.5)  # WM restack + Firefox repaint uncovered
     h = _hash(d, w, a.width, a.height)
     print("FIREFOX 0x%x %dx%d map_state=2 depth=%d hash=%s"
           % (w, a.width, a.height, depth, h or "none"))
@@ -2603,6 +2621,18 @@ def firefox_x11_check(vm: VM, flavor: str, wait: int = APP_WAIT,
         # lands there.
         vm.sendkey("ret", 500)
         time.sleep(5)
+        # Re-probe before Ctrl+T: raises + refocuses Firefox (it
+        # can map behind the fullscreen Faseela Store, which then
+        # covers the pixels XGetImage hashes — iso-icewm GUI
+        # 49696263473) and takes the hash baseline AFTER the
+        # first-run modal dismissal, so the change judged below
+        # is the new tab, not the modal closing. A failed re-probe
+        # keeps the first probe's window/baseline.
+        rc, out = vm.run(GUEST_ENV + "python3 /tmp/xprobe.py probe",
+                         timeout=90)
+        xid2, h1b = _xprobe_firefox(out)
+        if xid2 and h1b:
+            xid, h1 = xid2, h1b
         # Usability: a new tab must change the pixels. The probe
         # already focused the Firefox toplevel, so Ctrl+T lands there.
         vm.sendkey("ctrl-t", 500)
@@ -4089,9 +4119,18 @@ def test_icewm_extras(vm: VM) -> None:
     # tty text agent answers instead of mate-polkit's dialog.
     # _session_polkit_launch runs it under the graphical
     # session's user manager (budgie precedent).
+    # submit="enter", not a click on Authenticate: GUI
+    # 49696263473 painted the dialog, typed the password, then
+    # the button click raised the fullscreen Firefox over the
+    # dialog (IceWM stacking) — the dialog stayed open behind
+    # it, pkexec never exited, and the taskbar still showed the
+    # Authenticate entry. mate-polkit focuses the password
+    # entry on map (blue border in the dialog shot), so Enter
+    # submits without touching the stacking order.
     ok, d = _wlroots_polkit_check(
         vm, "icewm",
-        _session_polkit_launch("icewm"))
+        _session_polkit_launch("icewm"),
+        submit="enter")
     vm.check("polkit agent authenticates", ok, d)
 
 
