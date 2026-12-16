@@ -5180,6 +5180,10 @@ class BudgieTests(unittest.TestCase):
             self.assertIn(name, src)
         self.assertIn("greeter_login_x11(vm)", src)
         self.assertIn("desktop_paints(vm)", src)
+        # Printing + Bluetooth gates (shared helper, same names
+        # Enlightenment/IceWM record): Budgie was proven 21/21
+        # (GUI 49494348224) without them.
+        self.assertIn("printing_bluetooth_checks(vm)", src)
 
     def test_session_binaries_cover_budgie(self):
         self.assertIn("budgie-panel", driver.SESSION_BINARIES)
@@ -5281,7 +5285,7 @@ class SucklessTests(unittest.TestCase):
 
     def test_check_list_matches_flow(self):
         import inspect
-        self.assertEqual(len(driver.SUCKLESS_CHECK_NAMES), 19)
+        self.assertEqual(len(driver.SUCKLESS_CHECK_NAMES), 21)
         src = inspect.getsource(driver.test_suckless)
         flat = " ".join(src.split())
         for name in driver.SUCKLESS_CHECK_NAMES:
@@ -5298,6 +5302,13 @@ class SucklessTests(unittest.TestCase):
                 # Recorded by firefox_x11_check(), not a literal here.
                 self.assertIn('firefox_x11_check(vm, "iso-suckless")',
                               src)
+                continue
+            if name in ("bluetooth service + blueman applet",
+                        "printing stack (cups + system-config-printer)"):
+                # Recorded by printing_bluetooth_checks(), not a
+                # literal here (suckless was proven 19/19, GUI
+                # 49731858684, without either gate).
+                self.assertIn("printing_bluetooth_checks(vm)", src)
                 continue
             self.assertIn(" ".join(name.split())[:40], flat, name)
 
@@ -5342,6 +5353,39 @@ class SucklessTests(unittest.TestCase):
         vm = FakeVM(run_script=["launcher-ok\n"])
         ok, _ = driver.suckless_installer_check(vm)
         self.assertFalse(ok)
+
+
+class PrintingBluetoothChecksTests(unittest.TestCase):
+    """Shared printing/Bluetooth gates for iso-budgie/iso-suckless:
+    same names Enlightenment/IceWM record, judged on canned guest
+    output. An inactive unit must fail — "inactive" contains
+    "active", so a substring test would pass a dead service."""
+
+    GOOD = ["active\nblueman-applet-ok\n/usr/bin/blueman-manager\n",
+            "active\n/usr/bin/system-config-printer\n/usr/bin/lpstat\n"]
+
+    def test_both_pass_on_healthy_guest(self):
+        vm = FakeVM(run_script=list(self.GOOD))
+        driver.printing_bluetooth_checks(vm)
+        self.assertEqual([c["name"] for c in vm.checks],
+                         ["bluetooth service + blueman applet",
+                          "printing stack (cups + system-config-printer)"])
+        self.assertTrue(all(c["ok"] for c in vm.checks), vm.checks)
+
+    def test_inactive_units_fail(self):
+        vm = FakeVM(run_script=[
+            "inactive\nblueman-applet-ok\n/usr/bin/blueman-manager\n",
+            "inactive\n/usr/bin/system-config-printer\n/usr/bin/lpstat\n"])
+        driver.printing_bluetooth_checks(vm)
+        self.assertEqual(len(vm.checks), 2)
+        self.assertFalse(any(c["ok"] for c in vm.checks), vm.checks)
+
+    def test_missing_applet_and_tools_fail(self):
+        vm = FakeVM(run_script=[
+            "active\nblueman-applet-missing\nblueman-manager-missing\n",
+            "active\nprinting-tools-missing\n"])
+        driver.printing_bluetooth_checks(vm)
+        self.assertFalse(any(c["ok"] for c in vm.checks), vm.checks)
 
 
 class TabletFlavorTests(unittest.TestCase):
