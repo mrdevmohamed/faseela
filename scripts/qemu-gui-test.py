@@ -2444,13 +2444,17 @@ def _set_screensaver(vm: VM, flavor: str, enable: bool,
     only an explicit deactivate clears it (see
     _deactivate_screensaver). Best effort and never fatal: a missing
     schema must not fail a run."""
-    if flavor == "iso-enlightenment":
+    if flavor in ("iso-enlightenment", "iso-suckless"):
         # Enlightenment drives the X screensaver/DPMS from its own
         # config (600 s in the Faseela profile, no autolock); there
         # is no gsettings/xfconf key. xset after session start holds
         # until E reapplies its config, and the session only idles
         # minutes before Firefox under TCG — disable at session
         # start and restore the profile timeouts afterwards.
+        # iso-suckless (dwm) likewise has no saver daemon to switch:
+        # the X server's own DPMS blanked the display during the
+        # 600 s Firefox wait in GUI 49728317083 (app-firefox shot
+        # fully black), so xset is the only control there too.
         cmd = ("xset s 600 5 +dpms; xset dpms 600 600 600" if enable
                else "xset s off -dpms")
         vm.run((env or GUEST_ENV) +
@@ -2487,7 +2491,7 @@ def _deactivate_screensaver(vm: VM, flavor: str) -> None:
 
     Runs the flavor's `<saver>-command -d` when the command exists.
     Best effort and never fatal."""
-    if flavor == "iso-enlightenment":
+    if flavor in ("iso-enlightenment", "iso-suckless"):
         vm.run(GUEST_ENV + "command -v xset >/dev/null 2>&1 && "
                "xset s off -dpms || true", timeout=60)
         vm.sendkey("shift", 500)  # wake a blanked DPMS display
@@ -7424,6 +7428,7 @@ SUCKLESS_CHECK_NAMES = (
     "faseela store opens",
     "installer entry present (live)",
     "firefox opens a window",
+    "firefox window responds to input",
     "session survives firefox launch",
 )
 
@@ -7545,8 +7550,12 @@ def test_suckless(vm: VM) -> None:
            timeout=60)
     ok, d = suckless_installer_check(vm)
     vm.check("installer entry present (live)", ok, d)
-    ok, d = launch_x11_app(vm, "firefox", "firefox", "app-firefox")
-    vm.check("firefox opens a window", ok, d)
+    # Firefox judged by its mapped X window, like every other X11
+    # flavor: launch_x11_app probes `pgrep -x firefox`, but the main
+    # process comm is `firefox-bin`, so that probe can never match —
+    # iso-suckless GUI 49728317083 burned the full 600 s wait and
+    # failed 17/18 while Firefox itself was fine.
+    firefox_x11_check(vm, "iso-suckless")
     rc, out = vm.run(
         "pgrep -x dwm >/dev/null && echo yes || echo no", timeout=30)
     vm.check("session survives firefox launch", "yes" in out,
