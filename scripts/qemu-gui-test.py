@@ -7259,6 +7259,47 @@ def budgie_polkit_check(vm: VM) -> tuple[bool, str]:
     return _wlroots_polkit_check(vm, "budgie", launch)
 
 
+def printing_bluetooth_checks(vm: VM) -> None:
+    """Printing + Bluetooth gates shared by iso-budgie/iso-suckless.
+
+    Same checks (and names) Enlightenment and IceWM run in their
+    extras: bluez service up with the blueman tray applet alive
+    and its manager installed, CUPS up with the GTK printer tool
+    installed. Budgie (21/21, GUI 49494348224) and suckless
+    (19/19, GUI 49731858684) were proven without either gate even
+    though both session packages run-depend on bluez, blueman,
+    printing and system-config-printer — so a broken applet
+    autostart or a dead cups/bluetooth unit would have shipped
+    unnoticed. blueman-applet is a python script (comm=python3),
+    so match the full command line, not pgrep -x (Enlightenment
+    GUI 49544708656). The is-active verdict is matched as an
+    exact first line: "inactive" contains "active", so the
+    substring test the older extras use would pass a dead unit.
+    """
+    rc, out = vm.run(
+        "systemctl is-active bluetooth; "
+        "pgrep -u live -f '[b]lueman-applet' >/dev/null "
+        "&& echo blueman-applet-ok || echo blueman-applet-missing; "
+        "command -v blueman-manager || echo blueman-manager-missing",
+        timeout=60)
+    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    ok = (bool(lines) and lines[0] == "active"
+          and "blueman-applet-ok" in out
+          and "blueman-manager-missing" not in out)
+    vm.check("bluetooth service + blueman applet", ok,
+             out.replace("\n", " ")[:300])
+    rc, out = vm.run(
+        "systemctl is-active cups; "
+        "command -v system-config-printer lpstat "
+        "|| echo printing-tools-missing",
+        timeout=60)
+    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    ok = (bool(lines) and lines[0] == "active"
+          and "printing-tools-missing" not in out)
+    vm.check("printing stack (cups + system-config-printer)", ok,
+             out.replace("\n", " ")[:300])
+
+
 def test_budgie(vm: VM) -> None:
     """iso-budgie: LightDM greeter + Budgie 10.10 on Wayland (labwc).
 
@@ -7275,8 +7316,9 @@ def test_budgie(vm: VM) -> None:
     name, ~ form), org.buddiesofbudgie.Services the output-
     management service the session script starts by name.
     Honest checks, no skips: every standard (theme/icons/wallpaper,
-    us/ara Alt+Shift, audio, network, store, installer entry,
-    keybinds help, polkit dialog, lock/unlock, firefox) is gated.
+    us/ara Alt+Shift, audio, network, printing, Bluetooth, store,
+    installer entry, keybinds help, polkit dialog, lock/unlock,
+    firefox) is gated.
     """
     if not greeter_login_x11(vm):
         return  # further checks are meaningless without a session
@@ -7327,6 +7369,7 @@ def test_budgie(vm: VM) -> None:
     vm.check("systemd: 0 failed units", ok, d)
     ok, d = network_check(vm, "iso-budgie")
     vm.check("NetworkManager active + enabled, networkd inactive", ok, d)
+    printing_bluetooth_checks(vm)
     display = wayland_display(vm)
     ok, d = launch_wayland_app(vm, "thunar", "thunar", "app-thunar",
                                display=display,
@@ -7422,6 +7465,8 @@ SUCKLESS_CHECK_NAMES = (
     "theme Faseela-Dark / Faseela",
     "systemd: 0 failed units",
     "NetworkManager active + enabled, networkd inactive",
+    "bluetooth service + blueman applet",
+    "printing stack (cups + system-config-printer)",
     "Super+Return opens st",
     "suckless polkit agent authenticates",
     "file manager opens (pcmanfm)",
@@ -7515,6 +7560,7 @@ def test_suckless(vm: VM) -> None:
     vm.check("systemd: 0 failed units", ok, d)
     ok, d = network_check(vm, "iso-suckless")
     vm.check("NetworkManager active + enabled, networkd inactive", ok, d)
+    printing_bluetooth_checks(vm)
 
     # Super+Return is the terminal keybind a user presses first;
     # prove it with a real key event, then reuse that st for the
