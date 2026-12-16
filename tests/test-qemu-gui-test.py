@@ -5281,7 +5281,7 @@ class SucklessTests(unittest.TestCase):
 
     def test_check_list_matches_flow(self):
         import inspect
-        self.assertEqual(len(driver.SUCKLESS_CHECK_NAMES), 18)
+        self.assertEqual(len(driver.SUCKLESS_CHECK_NAMES), 19)
         src = inspect.getsource(driver.test_suckless)
         flat = " ".join(src.split())
         for name in driver.SUCKLESS_CHECK_NAMES:
@@ -5293,7 +5293,26 @@ class SucklessTests(unittest.TestCase):
             if name == "desktop paints":
                 self.assertIn("desktop_paints(vm)", src)
                 continue
+            if name in ("firefox opens a window",
+                        "firefox window responds to input"):
+                # Recorded by firefox_x11_check(), not a literal here.
+                self.assertIn('firefox_x11_check(vm, "iso-suckless")',
+                              src)
+                continue
             self.assertIn(" ".join(name.split())[:40], flat, name)
+
+    def test_firefox_judged_by_window_not_pgrep(self):
+        # Regression: iso-suckless GUI 49728317083 failed 17/18 on
+        # "firefox opens a window" after the full 600 s wait.
+        # test_suckless launched Firefox via launch_x11_app, which
+        # probes `pgrep -x firefox` — but the main process comm is
+        # `firefox-bin`, so the probe could never match. Every other
+        # X11 flavor judges Firefox by its mapped window through
+        # firefox_x11_check; suckless must too.
+        import inspect
+        src = inspect.getsource(driver.test_suckless)
+        self.assertIn('firefox_x11_check(vm, "iso-suckless")', src)
+        self.assertNotIn('launch_x11_app(vm, "firefox"', src)
 
     def test_status_check_requires_colour_codes(self):
         vm = FakeVM(run_script=[
