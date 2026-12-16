@@ -18,6 +18,7 @@ h2{color:var(--lapis);border-bottom:3px solid var(--gold);display:inline-block;p
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:1rem;margin:1rem 0}
 .card{background:#fff;border:1px solid var(--sand);border-top:4px solid var(--gold);border-radius:12px;padding:1rem}
 .card h3{margin:.2rem 0;color:var(--lapis)}
+.card img{width:100%;border-radius:8px;display:block;margin-bottom:.6rem}
 pre{background:var(--ink);color:var(--cream);padding:1rem;border-radius:12px;direction:ltr;text-align:left;overflow-x:auto}
 a{color:var(--lapis);font-weight:600}
 footer{background:var(--lapis);color:var(--cream);text-align:center;padding:2rem 1rem}
