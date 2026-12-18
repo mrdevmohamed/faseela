@@ -139,7 +139,7 @@ jobs:
               print(f"::notice::{note}", file=sys.stderr)
               with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as s:
                   s.write(f"### Skipped flavors\n\n{note}\n\n")
-          firmware_arg = sys.argv[3] if len(sys.argv) > 3 else "bios"
+          firmware_arg = (sys.argv[3] if len(sys.argv) > 3 else "") or "bios"  # automatic runs pass empty: BIOS-only
           firmwares = {"bios": ["bios"], "uefi": ["uefi"],
                        "both": ["bios", "uefi"]}.get(firmware_arg)
           if firmwares is None:
